@@ -8,7 +8,7 @@ pub fn show(request: FileDialog) -> Result<Option<FileSelection>> {
     let result = Rc::new(RefCell::new(None));
     let output = result.clone();
     let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Glow,
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_title(&request.title)
             .with_inner_size([720.0, 520.0])
