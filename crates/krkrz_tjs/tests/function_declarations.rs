@@ -70,7 +70,7 @@ fn storage_block_declarations_keep_their_definition_context() {
             .unwrap(),
         Value::Integer(4)
     );
-    assert!(!vm.globals.contains_key("soundUpdate"));
+    assert!(!vm.has_global("soundUpdate"));
 }
 
 #[test]

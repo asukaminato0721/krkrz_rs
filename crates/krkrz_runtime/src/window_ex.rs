@@ -194,9 +194,7 @@ impl Services {
         for namespace in api.exports.keys() {
             let mut parts = namespace.split('.');
             let mut object = vm
-                .globals
-                .get(parts.next().unwrap())
-                .cloned()
+                .global(parts.next().unwrap())
                 .context("Cannot convert the variable type ((void) to Object)")?;
             for part in parts {
                 object =
@@ -416,9 +414,7 @@ impl Services {
     }
     fn notification_dictionary(&mut self, vm: &mut Vm) -> Result<Value> {
         let class = vm
-            .globals
-            .get("Window")
-            .cloned()
+            .global("Window")
             .context("cache setup failed.")?;
         let key = Value::string("_Notifications");
         if vm.has_member(&class, &key)? {

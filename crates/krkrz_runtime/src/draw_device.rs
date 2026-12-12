@@ -32,7 +32,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<Value> {
         Some("BasicDrawDevice.get:interface"),
         None,
     )?;
-    let window = vm.globals["Window"].clone();
+    let window = vm.global("Window").context("Window class is missing")?;
     vm.register_native_static_value(&window, "BasicDrawDevice", class.clone())?;
     let legacy = vm.new_native_class("PassThroughDrawDevice", "BasicDrawDevice.@initialize")?;
     for method in ["PassThroughDrawDevice", "finalize", "recreate"] {

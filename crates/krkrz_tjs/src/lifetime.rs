@@ -107,14 +107,10 @@ impl Vm {
         }
         let object = &mut self.objects[id];
         object.members = None;
-        object.member_template = None;
-        if let ObjectKind::Array { items, template } = &mut object.kind {
+        object.template = None;
+        object.class_template_cache = None;
+        if let ObjectKind::Array(items) = &mut object.kind {
             items.clear();
-            *template = None;
-        }
-        if id == 0 {
-            self.globals.clear();
-            self.global_flags.clear();
         }
         Ok(())
     }

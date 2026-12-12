@@ -29,4 +29,4 @@ mod vm;
 pub use compiler::{compile, compile_expression, compile_with_preprocessor};
 pub use object::{Class, Function, Property, VmAbort, VmExit, unsupported};
 pub use value::{BinaryOp, ObjectRef, TjsOctet, TjsString, UnaryOp, Value};
-pub use vm::{Argument, Host, Instruction, LineCol, NameKey, Op, Program, SharedStr, Vm};
+pub use vm::{Argument, Host, Instruction, Op, Program, Vm};

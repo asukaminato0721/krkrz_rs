@@ -1,8 +1,8 @@
 use crate::{Program, Value, member_layout::MemberTable};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::sync::Arc;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Function {
     pub name: String,
     pub parameters: Vec<String>,
@@ -10,14 +10,14 @@ pub struct Function {
     pub program: Program,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Property {
     pub name: String,
     pub getter: Option<Function>,
     pub setter: Option<Function>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct Class {
     pub name: String,
     pub bases: Vec<Program>,
@@ -66,28 +66,6 @@ impl ArrayMethod {
             Self::GetCount => "get:count",
             Self::SetCount => "set:count",
         }
-    }
-
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "Array" => Self::Ctor,
-            "pack" => Self::Pack,
-            "add" => Self::Add,
-            "push" => Self::Push,
-            "pop" => Self::Pop,
-            "shift" => Self::Shift,
-            "unshift" => Self::Unshift,
-            "erase" => Self::Erase,
-            "remove" => Self::Remove,
-            "insert" => Self::Insert,
-            "clear" => Self::Clear,
-            "reverse" => Self::Reverse,
-            "join" => Self::Join,
-            "find" => Self::Find,
-            "get:count" => Self::GetCount,
-            "set:count" => Self::SetCount,
-            _ => return None,
-        })
     }
 }
 
@@ -222,38 +200,6 @@ pub(crate) enum MathOp {
 }
 
 impl MathOp {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "abs" => Self::Abs,
-            "acos" => Self::Acos,
-            "asin" => Self::Asin,
-            "atan" => Self::Atan,
-            "atan2" => Self::Atan2,
-            "ceil" => Self::Ceil,
-            "cos" => Self::Cos,
-            "exp" => Self::Exp,
-            "floor" => Self::Floor,
-            "log" => Self::Log,
-            "max" => Self::Max,
-            "min" => Self::Min,
-            "pow" => Self::Pow,
-            "random" => Self::Random,
-            "round" => Self::Round,
-            "sin" => Self::Sin,
-            "sqrt" => Self::Sqrt,
-            "tan" => Self::Tan,
-            "E" => Self::E,
-            "LOG2E" => Self::Log2E,
-            "LOG10E" => Self::Log10E,
-            "LN10" => Self::Ln10,
-            "LN2" => Self::Ln2,
-            "PI" => Self::Pi,
-            "SQRT1_2" => Self::Sqrt1_2,
-            "SQRT2" => Self::Sqrt2,
-            _ => return None,
-        })
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Abs => "abs",
@@ -305,119 +251,13 @@ pub(crate) enum BuiltinFn {
     RandomGenerator(&'static str),
     Math(MathOp),
     ScriptsEx(&'static str),
-    Serialization(&'static str),
+    Serialization { array: bool, method: &'static str },
 }
 
 impl BuiltinFn {
-    pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "Array" => Some(Self::ArrayCtor),
-            "Array.sort" => Some(Self::ArraySort),
-            "Array.assign" => Some(Self::ArrayAssign),
-            "Array.assignStruct" => Some(Self::ArrayAssignStruct),
-            "Array.split" => Some(Self::ArraySplit),
-            "Dictionary" => Some(Self::DictCtor),
-            "Dictionary.assign" => Some(Self::DictAssign),
-            "Dictionary.assignStruct" => Some(Self::DictAssignStruct),
-            "Dictionary.clear" => Some(Self::DictClear),
-            "RegExp" => Some(Self::RegExpCtor),
-            "Exception.construct" => Some(Self::ExceptionConstruct),
-            "Exception.finalize" => Some(Self::ExceptionFinalize),
-            _ => {
-                if let Some(method) = name.strip_prefix("Array.") {
-                    ArrayMethod::parse(method).map(Self::ArrayMethod)
-                } else if let Some(method) = name.strip_prefix("Math.") {
-                    MathOp::parse(method).map(Self::Math)
-                } else if let Some(method) = name.strip_prefix("Date.") {
-                    static_str_match(
-                        method,
-                        &[
-                            "Date",
-                            "finalize",
-                            "getYear",
-                            "getMonth",
-                            "getDate",
-                            "getDay",
-                            "getHours",
-                            "getMinutes",
-                            "getSeconds",
-                            "getTime",
-                            "setYear",
-                            "setMonth",
-                            "setDate",
-                            "setHours",
-                            "setMinutes",
-                            "setSeconds",
-                            "setTime",
-                            "parse",
-                            "getTimezoneOffset",
-                        ],
-                    )
-                    .map(Self::Date)
-                } else if let Some(method) = name.strip_prefix("RandomGenerator.") {
-                    static_str_match(
-                        method,
-                        &[
-                            "RandomGenerator",
-                            "randomize",
-                            "random",
-                            "random32",
-                            "random63",
-                            "random64",
-                            "serialize",
-                            "finalize",
-                        ],
-                    )
-                    .map(Self::RandomGenerator)
-                } else if let Some(method) = name.strip_prefix("ScriptsEx.") {
-                    static_str_match(
-                        method,
-                        &[
-                            "clone",
-                            "equalStruct",
-                            "equalStructNumericLoose",
-                            "foreach",
-                            "getObjectContext",
-                            "isNullContext",
-                            "getObjectCount",
-                            "getObjectKeys",
-                            "propGet",
-                            "propSet",
-                            "getMD5HashString",
-                            "rehash",
-                        ],
-                    )
-                    .map(Self::ScriptsEx)
-                } else if let Some(method) = name.strip_prefix("Serialization.") {
-                    static_str_match(
-                        method,
-                        &[
-                            "Array.save",
-                            "Array.load",
-                            "Array.saveStruct",
-                            "Array.save2",
-                            "Array.saveStruct2",
-                            "Array.toStructString",
-                            "Dictionary.saveStruct",
-                            "Dictionary.saveStruct2",
-                            "Dictionary.toStructString",
-                        ],
-                    )
-                    .map(Self::Serialization)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
     pub fn is_builtin_constructor(self) -> bool {
         matches!(self, Self::ArrayCtor | Self::DictCtor | Self::RegExpCtor)
     }
-}
-
-fn static_str_match(value: &str, candidates: &[&'static str]) -> Option<&'static str> {
-    candidates.iter().copied().find(|candidate| *candidate == value)
 }
 
 #[derive(Clone, Debug)]
@@ -426,27 +266,13 @@ pub(crate) enum NativeTarget {
     Host(Arc<str>),
 }
 
-impl NativeTarget {
-    pub fn from_name(name: &str) -> Self {
-        match BuiltinFn::parse(name) {
-            Some(builtin) => Self::Builtin(builtin),
-            None => Self::Host(Arc::from(name)),
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub(crate) enum ObjectKind {
     Global,
     Namespace,
     Dictionary,
     ReadOnly(crate::readonly::ReadOnlyView),
-    Array {
-        items: Vec<Value>,
-        /// Copy-on-write snapshot of the Array class's non-static members at
-        /// allocation time. Cleared once own `members` are materialized.
-        template: Option<Arc<MemberTable>>,
-    },
+    Array(Vec<Value>),
     Function(Arc<Function>),
     Class {
         definition: Arc<Class>,
@@ -476,10 +302,12 @@ pub(crate) enum ObjectKind {
 #[derive(Clone, Debug)]
 pub(crate) struct Object {
     pub kind: ObjectKind,
-    /// Lazily allocated unified member table (values + flags + hash layout).
+    /// Lazily allocated own member table (overlays `template` when present).
     pub members: Option<Box<MemberTable>>,
-    /// Cached non-static member snapshot for class objects (used by Array COW).
-    pub member_template: Option<Arc<MemberTable>>,
+    /// Immutable COW snapshot of base class members (shared across Array & Instance).
+    pub template: Option<Arc<MemberTable>>,
+    /// Cached non-static member snapshot for class objects (invalidated on mutation).
+    pub class_template_cache: Option<Arc<MemberTable>>,
     pub owner: Option<usize>,
     pub date: Option<i64>,
     pub random_generator: Option<Box<crate::random_generator::Generator>>,
@@ -499,7 +327,8 @@ impl Object {
         Self {
             kind,
             members: None,
-            member_template: None,
+            template: None,
+            class_template_cache: None,
             owner: None,
             date: None,
             random_generator: None,
@@ -521,7 +350,7 @@ impl Object {
 
     #[inline]
     pub fn members_mut(&mut self) -> &mut MemberTable {
-        self.member_template = None;
+        self.class_template_cache = None;
         self.members.get_or_insert_with(|| Box::new(MemberTable::default()))
     }
 

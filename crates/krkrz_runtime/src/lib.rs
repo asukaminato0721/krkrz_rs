@@ -420,9 +420,7 @@ impl Host for Services {
                 }
                 ensure!(!window.constructed, "Window constructor has already run");
                 let system = vm
-                    .globals
-                    .get("System")
-                    .cloned()
+                    .global("System")
                     .context("System namespace is missing")?;
                 window.caption = vm
                     .get_member(&system, &Value::string("title"), false)?

@@ -177,12 +177,7 @@ impl Vm {
         let mut pending = Vec::with_capacity(64);
         pending.push(0);
         pending.push(self.native_array_class);
-        for value in self
-            .globals
-            .values()
-            .chain(self.literal_objects.values())
-            .chain(roots)
-        {
+        for value in self.literal_objects.values().chain(roots) {
             references(value, &mut pending);
         }
         let mut scratch = Vec::new();
@@ -215,24 +210,20 @@ impl Vm {
                         references(value, &mut pending);
                     }
                 }
-                if let Some(template) = &object.member_template
-                    && template_seen.insert(Arc::as_ptr(template) as usize)
+                for template in [&object.template, &object.class_template_cache]
+                    .into_iter()
+                    .flatten()
                 {
-                    for value in template.values() {
-                        references(value, &mut pending);
+                    if template_seen.insert(Arc::as_ptr(template) as usize) {
+                        for value in template.values() {
+                            references(value, &mut pending);
+                        }
                     }
                 }
                 match &object.kind {
-                    ObjectKind::Array { items, template } => {
+                    ObjectKind::Array(items) => {
                         for value in items {
                             references(value, &mut pending);
-                        }
-                        if let Some(template) = template
-                            && template_seen.insert(Arc::as_ptr(template) as usize)
-                        {
-                            for value in template.values() {
-                                references(value, &mut pending);
-                            }
                         }
                     }
                     ObjectKind::Property { getter, setter } => {
@@ -269,9 +260,16 @@ impl Vm {
                     }
                     _ => {}
                 }
-                host.gc_trace_into(id, &mut scratch);
-                for value in scratch.drain(..) {
-                    references(&value, &mut pending);
+                // Only native instances and namespaces can carry host-owned outgoing edges;
+                // skipping plain Dictionaries/Arrays/Functions/script instances avoids
+                // probing host BTreeMaps for >90% of heap objects.
+                if !object.native_finalizers.is_empty()
+                    || matches!(object.kind, ObjectKind::Namespace)
+                {
+                    host.gc_trace_into(id, &mut scratch);
+                    for value in scratch.drain(..) {
+                        references(&value, &mut pending);
+                    }
                 }
             }
         }
@@ -414,13 +412,13 @@ mod tests {
             edge: eval(&mut vm, "[123]"),
         };
         vm.collect_garbage(&mut host, &[], &mut 1_000_000)?;
-        assert_eq!(vm.globals["done"], Value::Integer(1));
+        assert_eq!(vm.global("done"), Some(Value::Integer(1)));
         assert_eq!(
             vm.get_member(&host.edge, &Value::Integer(0), false)?,
             Value::Integer(123)
         );
         vm.collect_garbage(&mut host, &[], &mut 1_000_000)?;
-        assert_eq!(vm.globals["done"], Value::Integer(1));
+        assert_eq!(vm.global("done"), Some(Value::Integer(1)));
         Ok(())
     }
 
@@ -471,7 +469,7 @@ mod tests {
         vm.register_native("reenter")?;
         vm.execute(&compile("gc", "var retained=null;class C{function finalize(){reenter();global.retained=this;}} function f(){new C();}f();")?, &mut Reenter, &mut 1_000_000)?;
         vm.collect_garbage(&mut Reenter, &[], &mut 1_000_000)?;
-        let retained = vm.globals["retained"].clone();
+        let retained = vm.global("retained").unwrap();
         assert_eq!(vm.is_valid(&retained)?, Value::Integer(0));
         vm.collect_garbage(&mut Reenter, &[], &mut 1_000_000)?;
         assert_eq!(vm.is_valid(&retained)?, Value::Integer(0));

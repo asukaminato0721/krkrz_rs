@@ -1,11 +1,11 @@
 //! Unified member table for `tTJSCustomObject` (tjsObject.cpp / tjsHashSearch.h).
 //! Stores member values, flags, and exact Kirikiri bucket/chain enumeration order
-//! in a single hash table keyed by pre-hashed `TjsString`.
-use crate::value::{TjsString, Value};
+//! in a single hash table keyed by `HashedKey`.
+use crate::value::{HashedKey, TjsString, Value};
 
 #[derive(Clone, Debug)]
 pub(crate) struct MemberEntry {
-    pub key: TjsString,
+    pub key: HashedKey,
     pub value: Value,
     pub flags: u32,
 }
@@ -24,22 +24,27 @@ pub(crate) struct MemberTable {
 
 impl Default for MemberTable {
     fn default() -> Self {
-        Self {
-            buckets: vec![Bucket::default(); 8],
-            count: 0,
-        }
+        Self::with_buckets(8)
     }
 }
 
 impl MemberTable {
+    pub fn with_buckets(size: usize) -> Self {
+        debug_assert!(size.is_power_of_two());
+        Self {
+            buckets: vec![Bucket::default(); size],
+            count: 0,
+        }
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.count
     }
 
     #[inline]
-    fn bucket_index(&self, key: &TjsString) -> usize {
-        key.tjs_hash() as usize & (self.buckets.len() - 1)
+    fn bucket_index(&self, hash: u32) -> usize {
+        hash as usize & (self.buckets.len() - 1)
     }
 
     pub fn rehash(&mut self, count: usize) {
@@ -48,15 +53,6 @@ impl MemberTable {
         if self.buckets.len() == size {
             return;
         }
-        let entries = self.take_entries();
-        self.buckets = vec![Bucket::default(); size];
-        self.count = 0;
-        for entry in entries {
-            self.insert(entry.key, entry.value, entry.flags);
-        }
-    }
-
-    fn take_entries(&mut self) -> Vec<MemberEntry> {
         let mut entries = Vec::with_capacity(self.count);
         for bucket in &mut self.buckets {
             entries.extend(bucket.chain.drain(..));
@@ -64,38 +60,42 @@ impl MemberTable {
                 entries.push(head);
             }
         }
-        entries
+        self.buckets = vec![Bucket::default(); size];
+        self.count = 0;
+        for entry in entries {
+            self.insert(entry.key, entry.value, entry.flags);
+        }
     }
 
     #[inline]
-    pub fn get(&self, key: &TjsString) -> Option<&MemberEntry> {
-        let bucket = &self.buckets[self.bucket_index(key)];
+    pub fn get(&self, key: &HashedKey) -> Option<&MemberEntry> {
+        let bucket = &self.buckets[self.bucket_index(key.hash)];
         if let Some(head) = &bucket.head
-            && &head.key == key
+            && head.key == *key
         {
             return Some(head);
         }
-        bucket.chain.iter().find(|entry| &entry.key == key)
+        bucket.chain.iter().find(|entry| entry.key == *key)
     }
 
     #[inline]
-    pub fn get_mut(&mut self, key: &TjsString) -> Option<&mut MemberEntry> {
-        let index = self.bucket_index(key);
+    pub fn get_mut(&mut self, key: &HashedKey) -> Option<&mut MemberEntry> {
+        let index = self.bucket_index(key.hash);
         let bucket = &mut self.buckets[index];
-        if bucket.head.as_ref().is_some_and(|head| &head.key == key) {
+        if bucket.head.as_ref().is_some_and(|head| head.key == *key) {
             return bucket.head.as_mut();
         }
-        bucket.chain.iter_mut().find(|entry| &entry.key == key)
+        bucket.chain.iter_mut().find(|entry| entry.key == *key)
     }
 
     #[inline]
-    pub fn get_touch(&mut self, key: &TjsString) -> Option<&MemberEntry> {
-        let index = self.bucket_index(key);
+    pub fn get_touch(&mut self, key: &HashedKey) -> Option<&MemberEntry> {
+        let index = self.bucket_index(key.hash);
         let bucket = &mut self.buckets[index];
-        if bucket.head.as_ref().is_some_and(|head| &head.key == key) {
+        if bucket.head.as_ref().is_some_and(|head| head.key == *key) {
             return bucket.head.as_ref();
         }
-        let pos = bucket.chain.iter().position(|entry| &entry.key == key)?;
+        let pos = bucket.chain.iter().position(|entry| entry.key == *key)?;
         if pos > 2 {
             let entry = bucket.chain.remove(pos);
             bucket.chain.insert(0, entry);
@@ -106,16 +106,16 @@ impl MemberTable {
     }
 
     #[inline]
-    pub fn contains_key(&self, key: &TjsString) -> bool {
+    pub fn contains_key(&self, key: &HashedKey) -> bool {
         self.get(key).is_some()
     }
 
     #[inline]
-    pub fn flags(&self, key: &TjsString) -> u32 {
+    pub fn flags(&self, key: &HashedKey) -> u32 {
         self.get(key).map_or(0, |entry| entry.flags)
     }
 
-    pub fn set_flags(&mut self, key: &TjsString, flags: u32) -> bool {
+    pub fn set_flags(&mut self, key: &HashedKey, flags: u32) -> bool {
         if let Some(entry) = self.get_mut(key) {
             entry.flags = flags;
             true
@@ -124,8 +124,8 @@ impl MemberTable {
         }
     }
 
-    pub fn insert(&mut self, key: TjsString, value: Value, flags: u32) {
-        let index = self.bucket_index(&key);
+    pub fn insert(&mut self, key: HashedKey, value: Value, flags: u32) {
+        let index = self.bucket_index(key.hash);
         let bucket = &mut self.buckets[index];
         if let Some(head) = &mut bucket.head
             && head.key == key
@@ -155,14 +155,14 @@ impl MemberTable {
         self.count += 1;
     }
 
-    pub fn remove(&mut self, key: &TjsString) -> bool {
-        let index = self.bucket_index(key);
+    pub fn remove(&mut self, key: &HashedKey) -> bool {
+        let index = self.bucket_index(key.hash);
         let bucket = &mut self.buckets[index];
-        if bucket.head.as_ref().is_some_and(|head| &head.key == key) {
+        if bucket.head.as_ref().is_some_and(|head| head.key == *key) {
             bucket.head = None;
             self.count -= 1;
             true
-        } else if let Some(pos) = bucket.chain.iter().position(|entry| &entry.key == key) {
+        } else if let Some(pos) = bucket.chain.iter().position(|entry| entry.key == *key) {
             bucket.chain.remove(pos);
             self.count -= 1;
             true
@@ -179,7 +179,7 @@ impl MemberTable {
     }
 
     pub fn keys(&self) -> Vec<TjsString> {
-        self.iter_entries().map(|entry| entry.key.clone()).collect()
+        self.iter_entries().map(|entry| entry.key.text.clone()).collect()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {

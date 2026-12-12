@@ -154,12 +154,10 @@ fn class(vm: &mut Vm) -> Result<Value> {
 pub(crate) fn register(vm: &mut Vm) -> Result<State> {
     let root_class = class(vm)?;
     let public_class = class(vm)?;
-    vm.globals.insert("MenuItem".into(), public_class);
+    vm.set_global("MenuItem", public_class);
     let window = vm
-        .globals
-        .get("Window")
-        .context("Window class is missing")?
-        .clone();
+        .global("Window")
+        .context("Window class is missing")?;
     vm.register_native_property(&window, "menu", Some("Window.get:menu"), None)?;
     let text_to_key = vm.new_dictionary()?;
     let key_to_text = vm.new_native_array(vec![Value::Void; 256])?;

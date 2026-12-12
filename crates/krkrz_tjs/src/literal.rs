@@ -1,8 +1,8 @@
 use crate::{Value, Vm};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub enum Literal {
     Value(Value),
     Array(Vec<Literal>),

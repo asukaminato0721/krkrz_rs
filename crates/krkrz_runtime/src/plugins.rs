@@ -123,7 +123,7 @@ pub(crate) fn layer_save(vm: &mut Vm) -> Result<()> {
 
 pub(crate) fn packinone(vm: &mut Vm) -> Result<()> {
     // Layer is normally registered as a core class before loading plugins.
-    if !vm.globals.contains_key("Layer") {
+    if !vm.has_global("Layer") {
         declare_class(vm, "Layer")?;
     }
     for class in ["Process", "TemporaryFiles"] {
@@ -162,7 +162,7 @@ pub(crate) fn packinone(vm: &mut Vm) -> Result<()> {
     ] {
         vm.register_native(&format!("Storages.{method}"))?;
     }
-    let storages = vm.globals["Storages"].clone();
+    let storages = vm.global("Storages").expect("Storages namespace is missing");
     vm.register_native_property(
         &storages,
         "currentPath",
@@ -193,8 +193,7 @@ pub(crate) fn packinone(vm: &mut Vm) -> Result<()> {
         ("NORMAL", 128),
         ("TEMPORARY", 256),
     ] {
-        vm.globals
-            .insert(format!("FILE_ATTRIBUTE_{name}"), Value::Integer(value));
+        vm.set_global(&format!("FILE_ATTRIBUTE_{name}"), Value::Integer(value));
     }
     Ok(())
 }

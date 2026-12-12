@@ -80,6 +80,7 @@ impl Generator {
 impl Vm {
     pub(crate) fn register_random_generator(&mut self, math: &Value) -> Result<()> {
         let class = self.new_native_class("RandomGenerator", "RandomGenerator.@initialize")?;
+        let class_id = self.object_id(&class)?;
         for name in [
             "RandomGenerator",
             "randomize",
@@ -90,7 +91,13 @@ impl Vm {
             "serialize",
             "finalize",
         ] {
-            self.register_native_method(&class, name, &format!("RandomGenerator.{name}"))?;
+            self.register_builtin(
+                class_id,
+                name,
+                crate::object::BuiltinFn::RandomGenerator(name),
+                0,
+                false,
+            )?;
         }
         self.set_member(math, &Value::string("RandomGenerator"), class)
     }

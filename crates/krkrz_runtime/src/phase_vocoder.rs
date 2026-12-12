@@ -41,7 +41,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
                 .as_deref(),
         )?;
     }
-    let sound = vm.globals["WaveSoundBuffer"].clone();
+    let sound = vm.global("WaveSoundBuffer").expect("WaveSoundBuffer class is missing");
     vm.register_native_static_value(&sound, "PhaseVocoder", class)
 }
 

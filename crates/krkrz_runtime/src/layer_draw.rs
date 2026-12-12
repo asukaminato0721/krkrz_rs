@@ -92,10 +92,10 @@ pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
         vm.set_member(&root, &Value::string(&name), class.clone())?;
         state.classes.insert(name, class);
     }
-    if !vm.globals.contains_key("Layer") {
+    if !vm.has_global("Layer") {
         plugins::declare_class(vm, "Layer")?;
     }
-    let layer = vm.globals["Layer"].clone();
+    let layer = vm.global("Layer").expect("Layer class is missing");
     for method in exports.layer.methods {
         vm.register_native_method(&layer, &method, &format!("Layer.{method}"))?;
     }

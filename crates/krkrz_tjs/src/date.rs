@@ -47,6 +47,7 @@ fn normalize(parts: [i32; 6], daylight: i32) -> Result<i64> {
 impl Vm {
     pub(crate) fn register_date(&mut self) -> Result<()> {
         let class = self.register_native_class("Date")?;
+        let class_id = self.object_id(&class)?;
         for method in [
             "Date",
             "finalize",
@@ -68,7 +69,7 @@ impl Vm {
             "parse",
             "getTimezoneOffset",
         ] {
-            self.register_native_method(&class, method, &format!("Date.{method}"))?;
+            self.register_builtin(class_id, method, crate::object::BuiltinFn::Date(method), 0, false)?;
         }
         Ok(())
     }

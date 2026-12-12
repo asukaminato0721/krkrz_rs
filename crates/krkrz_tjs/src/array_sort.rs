@@ -10,10 +10,7 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value> {
         let id = self.object_id(receiver)?;
-        let ObjectKind::Array {
-            items: original, ..
-        } = &self.objects[id].kind
-        else {
+        let ObjectKind::Array(original) = &self.objects[id].kind else {
             anyhow::bail!("Array.sort requires an Array receiver");
         };
         *budget = budget
@@ -105,10 +102,7 @@ impl Vm {
             width *= 2;
         }
         self.object_id(receiver)?; // A comparison callback may invalidate it.
-        let ObjectKind::Array {
-            items: current, ..
-        } = &mut self.objects[id].kind
-        else {
+        let ObjectKind::Array(current) = &mut self.objects[id].kind else {
             unreachable!()
         };
         ensure!(

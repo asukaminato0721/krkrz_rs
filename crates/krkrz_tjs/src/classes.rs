@@ -1,7 +1,8 @@
 use crate::{
     Class, Host, Property, Value, Vm,
+    dispatch::MemberLookup,
     object::{NativeTarget, ObjectKind},
-    value::TjsString,
+    value::HashedKey,
     vm::Frame,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -22,7 +23,7 @@ impl Vm {
                     let object = &self.objects[self.object_id(value)?];
                     object.classes.iter().any(|n| n == name)
                         || match &object.kind {
-                            ObjectKind::Array { .. } => name == "Array",
+                            ObjectKind::Array(_) => name == "Array",
                             ObjectKind::Dictionary => name == "Dictionary",
                             ObjectKind::ReadOnly(view) => match view.data.as_ref() {
                                 crate::ReadOnlyData::Array(_) => name == "Array",
@@ -50,7 +51,7 @@ impl Vm {
         let mut names: Vec<Value> = object.classes.iter().map(|n| Value::string(n)).collect();
         if names.is_empty() {
             let native = match &object.kind {
-                ObjectKind::Array { .. } => Some("Array"),
+                ObjectKind::Array(_) => Some("Array"),
                 ObjectKind::Dictionary => Some("Dictionary"),
                 ObjectKind::RegExp { .. } => Some("RegExp"),
                 ObjectKind::ReadOnly(view) => match view.data.as_ref() {
@@ -97,11 +98,11 @@ impl Vm {
             let method = self.allocate(ObjectKind::Function(Arc::new(function.clone())))?;
             let mid = self.object_id(&method)?;
             self.objects[mid].owner = Some(id);
-            self.set_member_key(id, TjsString::from_str_value(&function.name), method, 0)?;
+            self.set_member_key(id, HashedKey::from_str(&function.name), method, 0)?;
         }
         for property in &definition.properties {
             let member = self.define_property(property, Some(id))?;
-            self.set_member_key(id, TjsString::from_str_value(&property.name), member, 0)?;
+            self.set_member_key(id, HashedKey::from_str(&property.name), member, 0)?;
         }
         Ok(value)
     }
@@ -109,7 +110,7 @@ impl Vm {
     pub(crate) fn class_member(
         &self,
         class: usize,
-        key: &TjsString,
+        key: &HashedKey,
         depth: usize,
     ) -> Result<Option<Value>> {
         ensure!(depth < 128, "class inheritance depth exceeded");
@@ -123,7 +124,7 @@ impl Vm {
     fn resolve_class_member(
         &mut self,
         class: usize,
-        key: &TjsString,
+        key: &HashedKey,
         host: &mut impl Host,
         budget: &mut u64,
         depth: usize,
@@ -151,34 +152,52 @@ impl Vm {
         Ok(None)
     }
 
-    pub(crate) fn resolve_member(
+    /// Unified member lookup primitive: handles all value kinds, COW templates,
+    /// and dynamic Class/Super base resolution in one pass.
+    pub(crate) fn lookup_member(
         &mut self,
         receiver: &Value,
         key: &Value,
-        optional: bool,
+        hashed_hint: Option<&HashedKey>,
         host: &mut impl Host,
         budget: &mut u64,
-    ) -> Result<Value> {
+    ) -> Result<MemberLookup> {
         if let Value::Object(_) = receiver {
             let id = self.object_id(receiver)?;
-            let resolved = match &self.objects[id].kind {
+            match &self.objects[id].kind {
                 ObjectKind::Class { .. } => {
-                    let key_str = key.to_tjs_string()?;
-                    Some(self.resolve_class_member(id, &key_str, host, budget, 0)?)
+                    let owned_key;
+                    let hashed = if let Some(h) = hashed_hint {
+                        h
+                    } else {
+                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                        &owned_key
+                    };
+                    return Ok(
+                        match self.resolve_class_member(id, hashed, host, budget, 0)? {
+                            Some(v) => MemberLookup::Found(v),
+                            None => MemberLookup::Missing {
+                                default_void: false,
+                            },
+                        },
+                    );
                 }
                 ObjectKind::Super { bases, context } => {
-                    let key_str = key.to_tjs_string()?;
+                    let owned_key;
+                    let hashed = if let Some(h) = hashed_hint {
+                        h
+                    } else {
+                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                        &owned_key
+                    };
                     let bases = bases.clone();
                     let context = *context;
                     let mut found = None;
                     for base in bases.iter().rev() {
                         if found.is_none()
                             && let Some(mut value) =
-                                self.resolve_class_member(*base, &key_str, host, budget, 0)?
+                                self.resolve_class_member(*base, hashed, host, budget, 0)?
                         {
-                            // A superclass method remains an unbound closure.
-                            // Only property dispatch receives the current this;
-                            // caching a method must not retain this instance.
                             if let Value::Object(reference) = &mut value
                                 && reference.context().is_none()
                                 && reference.object().is_some_and(|oid| {
@@ -194,19 +213,17 @@ impl Vm {
                             found = Some(value);
                         }
                     }
-                    Some(found)
+                    return Ok(match found {
+                        Some(v) => MemberLookup::Found(v),
+                        None => MemberLookup::Missing {
+                            default_void: false,
+                        },
+                    });
                 }
-                _ => None,
-            };
-            if let Some(value) = resolved {
-                return match value {
-                    Some(value) => Ok(value),
-                    None if optional => Ok(Value::Void),
-                    None => bail!("member not found: {}", key.text()),
-                };
+                _ => {}
             }
         }
-        self.get_member(receiver, key, optional)
+        self.lookup_member_local(receiver, key, hashed_hint)
     }
 
     fn initialize_instance(
@@ -251,23 +268,22 @@ impl Vm {
             ));
             self.objects[context].native_finalizers.push(finalizer_name);
         }
-        let mut class_members: Vec<(TjsString, Value, u32)> = self.objects[class]
-            .members_ref()
-            .map(|table| {
-                table
-                    .iter_entries()
-                    .filter(|entry| entry.flags & crate::scripts_ex::STATIC == 0)
-                    .map(|entry| (entry.key.clone(), entry.value.clone(), entry.flags))
-                    .collect()
-            })
-            .unwrap_or_default();
-        // Match deterministic sorted insertion order of prior BTreeMap copy.
-        class_members.sort_by(|a, b| a.0.cmp(&b.0));
-        for (key, mut value, flags) in class_members {
-            if let Value::Object(object) = &mut value {
-                object.set_context(Some(context));
+        // Unified COW class member installation: the base class attaches its
+        // cached non-static snapshot in O(1); derived classes overlay only
+        // their own members into `instance.members`.
+        let template = self.class_template(class);
+        if template.len() > 0 {
+            if self.objects[context].members.is_none() && self.objects[context].template.is_none() {
+                self.objects[context].template = Some(template);
+            } else {
+                for entry in template.iter_entries() {
+                    let mut value = entry.value.clone();
+                    if let Value::Object(object) = &mut value {
+                        object.set_context(Some(context));
+                    }
+                    self.set_member_key(context, entry.key.clone(), value, entry.flags)?;
+                }
             }
-            self.set_member_key(context, key, value, flags)?;
         }
         if let Some(initializer) = &definition.initializer {
             let mut frame = Frame::global();
@@ -298,7 +314,7 @@ impl Vm {
             Some(Ok(definition)) => {
                 let instance = self.allocate(ObjectKind::Instance)?;
                 self.initialize_instance(class, &instance, host, budget, 0)?;
-                let key = TjsString::from_str_value(&definition.name);
+                let key = HashedKey::from_str(&definition.name);
                 if let Some(constructor) =
                     self.resolve_class_member(class, &key, host, budget, 0)?
                 {
@@ -320,22 +336,8 @@ impl Vm {
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<Value> {
-        // Fast path: non-missing non-Class/Super objects skip presence double-check.
-        if let Value::Object(reference) = receiver
-            && let Some(id) = reference.object()
-            && let Some(obj) = self.objects.get(id)
-            && obj.valid
-            && !obj.call_missing
-            && !matches!(obj.kind, ObjectKind::Class { .. } | ObjectKind::Super { .. })
-        {
-            let mut value = self.get_member(receiver, key, optional)?;
-            if !raw {
-                value = self.maybe_read_property(value, receiver, host, budget)?;
-            }
-            return Ok(value);
-        }
         Ok(self
-            .get_property_presence(receiver, key, optional, raw, host, budget)?
+            .get_property_hashed(receiver, key, None, optional, raw, host, budget)?
             .0)
     }
 
@@ -370,28 +372,46 @@ impl Vm {
         Ok(value)
     }
 
-    pub(crate) fn get_property_presence(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_property_hashed(
         &mut self,
         receiver: &Value,
         key: &Value,
+        hashed_hint: Option<&HashedKey>,
         optional: bool,
         raw: bool,
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<(Value, bool)> {
-        let missing = self.missing_get(receiver, key, host, budget)?;
-        let handled = missing.is_some();
-        let mut value = if let Some(value) = missing {
-            value
-        } else {
-            self.resolve_member(receiver, key, optional, host, budget)?
-        };
-        let found = handled || !matches!(value, Value::Void) || self.has_member(receiver, key)?;
-        // IGNOREPROP preserves the stored closure and its original context.
-        if !raw {
-            value = self.maybe_read_property(value, receiver, host, budget)?;
+        match self.lookup_member(receiver, key, hashed_hint, host, budget)? {
+            MemberLookup::Found(value) => {
+                let value = if raw {
+                    value
+                } else {
+                    self.maybe_read_property(value, receiver, host, budget)?
+                };
+                Ok((value, true))
+            }
+            MemberLookup::Missing { default_void } => {
+                if let Value::Object(reference) = receiver
+                    && let Some(id) = reference.object()
+                    && self.objects[id].call_missing
+                    && let Some(value) = self.call_missing(receiver, key, None, host, budget)?
+                {
+                    let value = if raw {
+                        value
+                    } else {
+                        self.maybe_read_property(value, receiver, host, budget)?
+                    };
+                    return Ok((value, true));
+                }
+                if default_void || optional {
+                    Ok((Value::Void, false))
+                } else {
+                    bail!("member not found: {}", key.text())
+                }
+            }
         }
-        Ok((value, found))
     }
 
     pub fn set_property(
@@ -417,46 +437,76 @@ impl Vm {
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<()> {
+        self.set_property_hashed(receiver, key, None, value, raw, flags, host, budget)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_property_hashed(
+        &mut self,
+        receiver: &Value,
+        key: &Value,
+        hashed_hint: Option<&HashedKey>,
+        value: Value,
+        raw: bool,
+        flags: u32,
+        host: &mut impl Host,
+        budget: &mut u64,
+    ) -> Result<()> {
         let id = self.object_id(receiver)?;
-        // Fast path: Array numeric write skips string key conversion and missing check.
-        if matches!(self.objects[id].kind, ObjectKind::Array { .. })
+        // Fast path: Array numeric write skips string conversion and missing check.
+        if matches!(self.objects[id].kind, ObjectKind::Array(_))
             && crate::dispatch::index(key).is_some()
         {
             return self.set_member(receiver, key, value);
         }
-        if self.objects[id].call_missing
-            && self.missing_candidate(receiver, key, host, budget)?
-            && self
-                .call_missing(receiver, key, Some(value.clone()), host, budget)?
-                .is_some()
-        {
-            return Ok(());
-        }
-        let key_str = key.to_tjs_string()?;
-        if !raw {
-            let existing = self.resolve_member(receiver, key, true, host, budget)?;
-            if let Value::Object(object) = &existing
-                && let Some(prop_id) = object.object()
-                && self.objects.get(prop_id).is_some_and(|o| {
-                    matches!(
-                        o.kind,
-                        ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                    )
-                })
-            {
-                if id == 0 {
-                    if flags == 0 {
-                        self.global_flags.remove(&key_str);
-                    } else {
-                        self.global_flags.insert(key_str, flags);
+        let owned_key;
+        let hashed = if let Some(h) = hashed_hint {
+            h
+        } else {
+            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+            &owned_key
+        };
+        match self.lookup_member(receiver, key, Some(hashed), host, budget)? {
+            MemberLookup::Found(existing) => {
+                if !raw
+                    && let Value::Object(object) = &existing
+                    && let Some(prop_id) = object.object()
+                    && self.objects.get(prop_id).is_some_and(|o| {
+                        matches!(
+                            o.kind,
+                            ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
+                        )
+                    })
+                {
+                    if let Some(table) = self.objects[id].members.as_deref_mut()
+                        && table.set_flags(hashed, flags)
+                    {
+                        self.objects[id].class_template_cache = None;
+                    } else if self.objects[id]
+                        .template
+                        .as_ref()
+                        .is_some_and(|t| t.flags(hashed) != flags)
+                    {
+                        self.materialize_template(id);
+                        if let Some(table) = self.objects[id].members.as_deref_mut() {
+                            table.set_flags(hashed, flags);
+                        }
                     }
-                } else if let Some(table) = self.objects[id].members.as_deref_mut() {
-                    table.set_flags(&key_str, flags);
+                    return self.write_property(&existing, receiver, value, host, budget);
                 }
-                return self.write_property(&existing, receiver, value, host, budget);
+                self.set_member_key(id, hashed.clone(), value, flags)
+            }
+            MemberLookup::Missing { .. } => {
+                if self.objects[id].call_missing
+                    && self
+                        .call_missing(receiver, key, Some(value.clone()), host, budget)?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                self.set_member_key(id, hashed.clone(), value, flags)
             }
         }
-        self.set_member_key(id, key_str, value, flags)
     }
 
     pub(crate) fn read_property(

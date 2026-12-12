@@ -30,7 +30,7 @@ impl Default for State {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.globals["WaveSoundBuffer"].clone();
+    let class = vm.global("WaveSoundBuffer").expect("WaveSoundBuffer class is missing");
     for name in ["getSample", "setDefaultCounts", "setDefaultAheads"] {
         vm.register_native(&format!("WaveSoundBuffer.{name}"))?;
     }

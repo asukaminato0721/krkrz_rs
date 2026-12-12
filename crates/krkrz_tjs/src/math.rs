@@ -1,4 +1,7 @@
-use crate::{Class, Value, Vm, object::MathOp};
+use crate::{
+    Class, Value, Vm,
+    object::{BuiltinFn, MathOp},
+};
 use anyhow::{Result, ensure};
 use std::{f64::consts, sync::Arc};
 
@@ -11,17 +14,53 @@ impl Vm {
             properties: vec![],
             initializer: None,
         }))?;
-        self.globals.insert("Math".into(), math.clone());
-        for method in [
-            "abs", "acos", "asin", "atan", "atan2", "ceil", "cos", "exp", "floor", "log", "max",
-            "min", "pow", "random", "round", "sin", "sqrt", "tan",
+        let math_id = self.object_id(&math)?;
+        self.set_global("Math", math.clone());
+        for (name, op) in [
+            ("abs", MathOp::Abs),
+            ("acos", MathOp::Acos),
+            ("asin", MathOp::Asin),
+            ("atan", MathOp::Atan),
+            ("atan2", MathOp::Atan2),
+            ("ceil", MathOp::Ceil),
+            ("cos", MathOp::Cos),
+            ("exp", MathOp::Exp),
+            ("floor", MathOp::Floor),
+            ("log", MathOp::Log),
+            ("max", MathOp::Max),
+            ("min", MathOp::Min),
+            ("pow", MathOp::Pow),
+            ("random", MathOp::Random),
+            ("round", MathOp::Round),
+            ("sin", MathOp::Sin),
+            ("sqrt", MathOp::Sqrt),
+            ("tan", MathOp::Tan),
         ] {
-            self.register_native_static_method(&math, method, &format!("Math.{method}"))?;
+            self.register_builtin(
+                math_id,
+                name,
+                BuiltinFn::Math(op),
+                crate::scripts_ex::STATIC,
+                false,
+            )?;
         }
-        for name in [
-            "E", "LOG2E", "LOG10E", "LN10", "LN2", "PI", "SQRT1_2", "SQRT2",
+        for (name, op) in [
+            ("E", MathOp::E),
+            ("LOG2E", MathOp::Log2E),
+            ("LOG10E", MathOp::Log10E),
+            ("LN10", MathOp::Ln10),
+            ("LN2", MathOp::Ln2),
+            ("PI", MathOp::Pi),
+            ("SQRT1_2", MathOp::Sqrt1_2),
+            ("SQRT2", MathOp::Sqrt2),
         ] {
-            self.register_native_static_property(&math, name, Some(&format!("Math.{name}")), None)?;
+            self.register_builtin_property(
+                math_id,
+                name,
+                Some(BuiltinFn::Math(op)),
+                None,
+                crate::scripts_ex::STATIC,
+            )?;
         }
         self.register_random_generator(&math)?;
         Ok(())

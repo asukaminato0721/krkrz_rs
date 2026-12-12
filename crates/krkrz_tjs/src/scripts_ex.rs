@@ -2,11 +2,12 @@
 //! Registration is explicit: these are plugin extensions, not TJS built-ins.
 use crate::{
     Host, ObjectRef, Value, Vm,
-    object::{NativeTarget, ObjectKind},
+    object::{BuiltinFn, ObjectKind},
     unsupported,
-    value::TjsString,
+    value::{HashedKey, TjsString},
 };
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
 
 pub(crate) const ENSURE: u32 = 0x200;
 const MUST_EXIST: u32 = 0x400;
@@ -27,6 +28,7 @@ fn charge(budget: &mut u64, depth: usize) -> Result<()> {
 impl Vm {
     pub fn register_scripts_ex(&mut self) -> Result<()> {
         let scripts = self.register_namespace("Scripts")?;
+        let scripts_id = self.object_id(&scripts)?;
         for name in [
             "clone",
             "equalStruct",
@@ -41,13 +43,7 @@ impl Vm {
             "getMD5HashString",
             "rehash",
         ] {
-            let function =
-                self.allocate(ObjectKind::Native(NativeTarget::from_name(&format!(
-                    "ScriptsEx.{name}"
-                ))))?;
-            let id = self.object_id(&function)?;
-            self.objects[id].native_static = true;
-            self.set_member(&scripts, &Value::string(name), function)?;
+            self.register_builtin(scripts_id, name, BuiltinFn::ScriptsEx(name), 0, true)?;
         }
         for (name, value) in [
             ("pfMemberEnsure", ENSURE),
@@ -56,54 +52,43 @@ impl Vm {
             ("pfHiddenMember", HIDDEN),
             ("pfStaticMember", STATIC),
         ] {
-            self.set_member(&scripts, &Value::string(name), Value::Integer(value.into()))?;
+            self.set_member_key(scripts_id, HashedKey::from_str(name), Value::Integer(value.into()), 0)?;
         }
         Ok(())
     }
 
     fn reflection_keys(&self, value: &Value, visible_only: bool) -> Result<Vec<TjsString>> {
         let id = self.object_id(value)?;
-        if let ObjectKind::ReadOnly(view) = &self.objects[id].kind {
+        let object = &self.objects[id];
+        if let ObjectKind::ReadOnly(view) = &object.kind {
             return view
                 .keys()?
                 .into_iter()
                 .map(|key| key.to_tjs_string())
                 .collect();
         }
-        if visible_only && matches!(self.objects[id].kind, ObjectKind::Array { .. }) {
+        if visible_only && matches!(object.kind, ObjectKind::Array(_)) {
             // tTJSArrayObject::EnumMembers returns TJS_E_NOTIMPL. ScriptsEx
             // ignores that status and returns its initially empty key array.
             return Ok(Vec::new());
         }
-        let mut keys: Vec<TjsString> = if id == 0 {
-            self.globals
-                .keys()
-                .map(|key| TjsString::from_str_value(key))
-                .filter(|key| {
-                    !visible_only || self.global_flags.get(key).copied().unwrap_or(0) & HIDDEN == 0
-                })
-                .collect()
-        } else if let Some(table) = self.objects[id].members_ref() {
-            table
-                .iter_entries()
-                .filter(|entry| !visible_only || entry.flags & HIDDEN == 0)
-                .map(|entry| entry.key.clone())
-                .collect()
-        } else if let ObjectKind::Array {
-            template: Some(template),
-            ..
-        } = &self.objects[id].kind
-        {
-            template
-                .iter_entries()
-                .filter(|entry| !visible_only || entry.flags & HIDDEN == 0)
-                .map(|entry| entry.key.clone())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        keys.sort();
-        Ok(keys)
+        // Merge template and own members (own members shadow template flags).
+        let mut merged: BTreeMap<TjsString, u32> = BTreeMap::new();
+        if let Some(template) = &object.template {
+            for entry in template.iter_entries() {
+                merged.insert(entry.key.text.clone(), entry.flags);
+            }
+        }
+        if let Some(table) = object.members_ref() {
+            for entry in table.iter_entries() {
+                merged.insert(entry.key.text.clone(), entry.flags);
+            }
+        }
+        Ok(merged
+            .into_iter()
+            .filter(|(_, flags)| !visible_only || flags & HIDDEN == 0)
+            .map(|(key, _)| key)
+            .collect())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -219,9 +204,12 @@ impl Vm {
                 let receiver = arg(0)?;
                 let callback = arg(1)?;
                 let id = self.object_id(receiver)?;
+                if matches!(self.objects[id].kind, ObjectKind::Instance) {
+                    self.materialize_template(id);
+                }
                 let keys: Vec<Value> = match &self.objects[id].kind {
                     ObjectKind::ReadOnly(view) => view.keys()?,
-                    ObjectKind::Array { items, .. } => (0..items.len())
+                    ObjectKind::Array(items) => (0..items.len())
                         .map(|index| Value::Integer(index as i64))
                         .collect(),
                     ObjectKind::Dictionary | ObjectKind::Instance => self.objects[id]
@@ -236,20 +224,23 @@ impl Vm {
                 };
                 for key in keys {
                     charge(budget, 0)?;
-                    let hidden = if let Value::String(key_str) = &key {
+                    let hashed = if let Value::String(s) = &key {
+                        Some(HashedKey::from_tjs_string(s.clone()))
+                    } else {
+                        None
+                    };
+                    let hidden = hashed.as_ref().is_some_and(|k| {
                         self.objects[id]
                             .members_ref()
-                            .is_some_and(|table| table.flags(key_str) == HIDDEN)
-                    } else {
-                        false
-                    };
+                            .is_some_and(|table| table.flags(k) == HIDDEN)
+                    });
                     if !hidden {
                         let value = if matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)) {
                             self.get_member(receiver, &key, false)?
-                        } else if let Value::String(key_str) = &key {
+                        } else if let Some(k) = &hashed {
                             self.objects[id]
                                 .members_ref()
-                                .and_then(|table| table.get(key_str))
+                                .and_then(|table| table.get(k))
                                 .map(|entry| entry.value.clone())
                                 .unwrap_or(Value::Void)
                         } else {
@@ -298,10 +289,8 @@ impl Vm {
                 let right = self.clone_structure(right, host, budget, depth + 1)?;
                 return self.equal_structure(&left, &right, numeric_loose, host, budget, depth + 1);
             }
-            if let (
-                ObjectKind::Array { items: a_items, .. },
-                ObjectKind::Array { items: b_items, .. },
-            ) = (&self.objects[aid].kind, &self.objects[bid].kind)
+            if let (ObjectKind::Array(a_items), ObjectKind::Array(b_items)) =
+                (&self.objects[aid].kind, &self.objects[bid].kind)
             {
                 if a_items.len() != b_items.len() {
                     return Ok(false);
@@ -327,7 +316,7 @@ impl Vm {
                     .map(|table| {
                         table
                             .iter_entries()
-                            .map(|entry| (entry.key.clone(), entry.value.clone(), entry.flags))
+                            .map(|entry| (entry.key.text.clone(), entry.value.clone(), entry.flags))
                             .collect()
                     })
                     .unwrap_or_default();
@@ -379,12 +368,12 @@ impl Vm {
             enum ClonePlan {
                 ReadOnly(crate::readonly::ReadOnlyView),
                 Array(Vec<Value>),
-                Dictionary(Vec<(TjsString, Value, u32)>),
+                Dictionary(Vec<(HashedKey, Value, u32)>),
                 Other,
             }
             let plan = match &self.objects[id].kind {
                 ObjectKind::ReadOnly(view) => ClonePlan::ReadOnly(view.clone()),
-                ObjectKind::Array { items, .. } => ClonePlan::Array(items.clone()),
+                ObjectKind::Array(items) => ClonePlan::Array(items.clone()),
                 ObjectKind::Dictionary => ClonePlan::Dictionary(
                     self.objects[id]
                         .members_ref()

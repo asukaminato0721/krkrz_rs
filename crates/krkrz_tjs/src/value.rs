@@ -3,13 +3,13 @@ use serde::{Deserialize, Serialize};
 use std::{
     cmp::Ordering,
     fmt,
-    hash::{Hash, Hasher},
     num::NonZeroU64,
     ops::Deref,
     sync::{Arc, OnceLock},
 };
 
 /// Compute Kirikiri's `tTJSCustomObject` member hash (stops at embedded NUL).
+#[inline]
 pub(crate) fn tjs_hash(key: &[u16]) -> u32 {
     let mut hash = 0u32;
     for unit in key.iter().take_while(|unit| **unit != 0) {
@@ -23,122 +23,55 @@ pub(crate) fn tjs_hash(key: &[u16]) -> u32 {
     if hash == 0 { u32::MAX } else { hash }
 }
 
-const INLINE_STRING_CAP: usize = 16;
-
-#[derive(Debug)]
-enum StringRepr {
-    Inline {
-        len: u8,
-        buf: [u16; INLINE_STRING_CAP],
-    },
-    Heap(Box<[u16]>),
-}
-
-#[derive(Debug)]
-struct TjsStringData {
-    hash: u32,
-    repr: StringRepr,
-}
-
-/// Immutable, O(1)-clonable UTF-16 TJS string with a precomputed TJS hash.
+/// Immutable, O(1)-clonable UTF-16 TJS string (single allocation for all lengths).
 /// Preserves isolated UTF-16 surrogates and embedded NULs.
-#[derive(Clone)]
-pub struct TjsString(Arc<TjsStringData>);
+#[derive(Clone, Eq, PartialOrd, Ord, Hash)]
+pub struct TjsString(Arc<[u16]>);
 
 impl TjsString {
     pub fn empty() -> Self {
         static EMPTY: OnceLock<TjsString> = OnceLock::new();
         EMPTY
-            .get_or_init(|| Self::from_units_slice(&[]))
+            .get_or_init(|| Self(Arc::from([] as [u16; 0])))
             .clone()
     }
 
     pub fn from_units_slice(units: &[u16]) -> Self {
-        if units.len() <= INLINE_STRING_CAP {
-            let mut buf = [0u16; INLINE_STRING_CAP];
-            buf[..units.len()].copy_from_slice(units);
-            Self(Arc::new(TjsStringData {
-                hash: tjs_hash(units),
-                repr: StringRepr::Inline {
-                    len: units.len() as u8,
-                    buf,
-                },
-            }))
+        if units.is_empty() {
+            Self::empty()
         } else {
-            Self(Arc::new(TjsStringData {
-                hash: tjs_hash(units),
-                repr: StringRepr::Heap(units.into()),
-            }))
+            Self(Arc::from(units))
         }
     }
 
     pub fn from_units(units: Vec<u16>) -> Self {
         if units.is_empty() {
             Self::empty()
-        } else if units.len() <= INLINE_STRING_CAP {
-            Self::from_units_slice(&units)
         } else {
-            let hash = tjs_hash(&units);
-            Self(Arc::new(TjsStringData {
-                hash,
-                repr: StringRepr::Heap(units.into_boxed_slice()),
-            }))
+            Self(Arc::from(units))
         }
     }
 
     pub fn from_str_value(text: &str) -> Self {
         if text.is_empty() {
-            return Self::empty();
-        }
-        let mut inline = [0u16; INLINE_STRING_CAP];
-        let mut len = 0usize;
-        let mut iter = text.encode_utf16();
-        let mut overflow = None;
-        while overflow.is_none() {
-            if let Some(unit) = iter.next() {
-                if len < INLINE_STRING_CAP {
-                    inline[len] = unit;
-                    len += 1;
-                } else {
-                    overflow = Some(unit);
-                }
-            } else {
-                return Self(Arc::new(TjsStringData {
-                    hash: tjs_hash(&inline[..len]),
-                    repr: StringRepr::Inline {
-                        len: len as u8,
-                        buf: inline,
-                    },
-                }));
-            }
-        }
-        let mut vec = Vec::with_capacity(len + 1 + iter.size_hint().0);
-        vec.extend_from_slice(&inline[..len]);
-        if let Some(unit) = overflow {
-            vec.push(unit);
-        }
-        vec.extend(iter);
-        let hash = tjs_hash(&vec);
-        Self(Arc::new(TjsStringData {
-            hash,
-            repr: StringRepr::Heap(vec.into_boxed_slice()),
-        }))
-    }
-
-    pub fn as_slice(&self) -> &[u16] {
-        match &self.0.repr {
-            StringRepr::Inline { len, buf } => &buf[..usize::from(*len)],
-            StringRepr::Heap(slice) => slice,
+            Self::empty()
+        } else {
+            Self(Arc::from(text.encode_utf16().collect::<Vec<u16>>()))
         }
     }
 
     #[inline]
+    pub fn as_slice(&self) -> &[u16] {
+        &self.0
+    }
+
+    #[inline]
     pub(crate) fn tjs_hash(&self) -> u32 {
-        self.0.hash
+        tjs_hash(&self.0)
     }
 
     pub fn to_utf8_lossy(&self) -> String {
-        String::from_utf16_lossy(self.as_slice())
+        String::from_utf16_lossy(&self.0)
     }
 }
 
@@ -152,14 +85,14 @@ impl Deref for TjsString {
     type Target = [u16];
     #[inline]
     fn deref(&self) -> &[u16] {
-        self.as_slice()
+        &self.0
     }
 }
 
 impl AsRef<[u16]> for TjsString {
     #[inline]
     fn as_ref(&self) -> &[u16] {
-        self.as_slice()
+        &self.0
     }
 }
 
@@ -172,45 +105,13 @@ impl fmt::Debug for TjsString {
 impl PartialEq for TjsString {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-            || (self.0.hash == other.0.hash && self.as_slice() == other.as_slice())
+        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
     }
 }
-
-impl Eq for TjsString {}
 
 impl PartialEq<[u16]> for TjsString {
     fn eq(&self, other: &[u16]) -> bool {
         self.as_slice() == other
-    }
-}
-
-impl PartialEq<Vec<u16>> for TjsString {
-    fn eq(&self, other: &Vec<u16>) -> bool {
-        self.as_slice() == other.as_slice()
-    }
-}
-
-impl PartialOrd for TjsString {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for TjsString {
-    fn cmp(&self, other: &Self) -> Ordering {
-        if Arc::ptr_eq(&self.0, &other.0) {
-            Ordering::Equal
-        } else {
-            self.as_slice().cmp(other.as_slice())
-        }
-    }
-}
-
-impl Hash for TjsString {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.0.hash.hash(state);
-        self.as_slice().hash(state);
     }
 }
 
@@ -239,14 +140,62 @@ impl Serialize for TjsString {
 }
 
 impl<'de> Deserialize<'de> for TjsString {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let units = Vec::<u16>::deserialize(deserializer)?;
-        Ok(Self::from_units(units))
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Self::from_units(Vec::<u16>::deserialize(deserializer)?))
+    }
+}
+
+/// Pre-hashed UTF-16 member key stored in bytecode constants and `MemberTable`.
+/// Fields are crate-private so `hash` is guaranteed to match `text` by construction.
+#[derive(Clone, Debug, Eq)]
+pub struct HashedKey {
+    pub(crate) text: TjsString,
+    pub(crate) hash: u32,
+}
+
+impl Serialize for HashedKey {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        self.text.serialize(serializer)
+    }
+}
+
+impl HashedKey {
+    pub fn from_str(name: &str) -> Self {
+        Self::from_tjs_string(TjsString::from_str_value(name))
+    }
+
+    pub fn from_tjs_string(text: TjsString) -> Self {
+        let hash = text.tjs_hash();
+        Self { text, hash }
+    }
+}
+
+impl PartialEq for HashedKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.hash == other.hash && self.text == other.text
+    }
+}
+
+impl PartialOrd for HashedKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HashedKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.text.cmp(&other.text)
     }
 }
 
 /// Immutable, O(1)-clonable TJS octet buffer.
-#[derive(Clone, PartialEq, Eq, Default)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct TjsOctet(Arc<[u8]>);
 
 impl TjsOctet {
@@ -273,8 +222,15 @@ impl TjsOctet {
         }
     }
 
+    #[inline]
     pub fn as_slice(&self) -> &[u8] {
         &self.0
+    }
+}
+
+impl Default for TjsOctet {
+    fn default() -> Self {
+        Self::empty()
     }
 }
 
@@ -318,9 +274,10 @@ impl Serialize for TjsOctet {
 }
 
 impl<'de> Deserialize<'de> for TjsOctet {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let bytes = Vec::<u8>::deserialize(deserializer)?;
-        Ok(Self::from_bytes(bytes))
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        Ok(Self::from_bytes(Vec::<u8>::deserialize(deserializer)?))
     }
 }
 
@@ -344,8 +301,7 @@ const fn decode_handle(encoded: Option<NonZeroU64>) -> Option<usize> {
     }
 }
 
-/// An arena-owned dispatch object and its optional bound `this` context.
-/// Packed into 16 bytes so `Value` fits in 24 bytes.
+/// An arena-owned dispatch object and its optional bound `this` context (16 bytes).
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "ObjectRefSerde", into = "ObjectRefSerde")]
 pub struct ObjectRef {
@@ -435,7 +391,7 @@ impl From<ObjectRef> for ObjectRefSerde {
 }
 
 /// Strongly typed unary operator for bytecode dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum UnaryOp {
     Plus,
     Neg,
@@ -472,7 +428,7 @@ impl UnaryOp {
 }
 
 /// Strongly typed binary operator for bytecode dispatch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub enum BinaryOp {
     LogicalAnd,
     LogicalOr,
@@ -544,7 +500,7 @@ pub enum Value {
 }
 
 const _: () = assert!(std::mem::size_of::<ObjectRef>() == 16);
-const _: () = assert!(std::mem::size_of::<TjsString>() == 8);
+const _: () = assert!(std::mem::size_of::<TjsString>() == 16);
 const _: () = assert!(std::mem::size_of::<Value>() == 24);
 
 impl Value {
@@ -599,13 +555,10 @@ impl Value {
                     .collect::<Vec<_>>()
                     .join(" ")
             ),
-            Self::Object(o) => {
-                if o.object().is_none() {
-                    "(object)(0x00000000)".into()
-                } else {
-                    format!("(object)({:?})", o.object())
-                }
-            }
+            Self::Object(o) => match o.object() {
+                None => "(object)(0x00000000)".into(),
+                Some(id) => format!("(object)(Some({id}))"),
+            },
         }
     }
 
@@ -718,10 +671,10 @@ impl Value {
                 Self::Octet(_) => bail!("cannot convert TJS Octet to String"),
                 _ => Self::Integer(self.text().encode_utf16().next().unwrap_or(0) as i64),
             },
-            UnaryOp::CharFromCode => Self::String(TjsString::from_units_slice(&[self.integer()? as u16])),
-            UnaryOp::IsValid | UnaryOp::Invalidate => {
-                bail!("operator {op:?} requires VM context")
+            UnaryOp::CharFromCode => {
+                Self::String(TjsString::from_units_slice(&[self.integer()? as u16]))
             }
+            UnaryOp::IsValid | UnaryOp::Invalidate => bail!("operator {op:?} requires VM context"),
         })
     }
 
@@ -731,52 +684,24 @@ impl Value {
 
     #[inline]
     pub fn binary_op(&self, op: BinaryOp, b: &Self) -> Result<Self> {
-        // Fast path for the most common integer arithmetic and comparison ops.
         if let (Self::Integer(lhs), Self::Integer(rhs)) = (self, b) {
             match op {
                 BinaryOp::Add => return Ok(Self::Integer(lhs.wrapping_add(*rhs))),
                 BinaryOp::Sub => return Ok(Self::Integer(lhs.wrapping_sub(*rhs))),
                 BinaryOp::Mul => return Ok(Self::Integer(lhs.wrapping_mul(*rhs))),
-                BinaryOp::Div => return Ok(Self::Real(*lhs as f64 / *rhs as f64)),
                 BinaryOp::Eq | BinaryOp::StrictEq => return Ok(Self::Integer(i64::from(lhs == rhs))),
                 BinaryOp::Ne | BinaryOp::StrictNe => return Ok(Self::Integer(i64::from(lhs != rhs))),
                 BinaryOp::Lt => return Ok(Self::Integer(i64::from(lhs < rhs))),
                 BinaryOp::Gt => return Ok(Self::Integer(i64::from(lhs > rhs))),
                 BinaryOp::Le => return Ok(Self::Integer(i64::from(lhs <= rhs))),
                 BinaryOp::Ge => return Ok(Self::Integer(i64::from(lhs >= rhs))),
-                BinaryOp::BitAnd => return Ok(Self::Integer(lhs & rhs)),
-                BinaryOp::BitOr => return Ok(Self::Integer(lhs | rhs)),
-                BinaryOp::BitXor => return Ok(Self::Integer(lhs ^ rhs)),
-                BinaryOp::Shl => return Ok(Self::Integer(lhs.wrapping_shl(*rhs as u32))),
-                BinaryOp::Shr => return Ok(Self::Integer(lhs.wrapping_shr(*rhs as u32))),
-                BinaryOp::Ushr => {
-                    return Ok(Self::Integer((*lhs as u64).wrapping_shr(*rhs as u32) as i64));
-                }
-                BinaryOp::IntDiv | BinaryOp::Rem => {
-                    if *rhs == 0 {
-                        bail!("TJS integer division by zero");
-                    }
-                    return Ok(Self::Integer(if op == BinaryOp::Rem {
-                        lhs.wrapping_rem(*rhs)
-                    } else {
-                        lhs.wrapping_div(*rhs)
-                    }));
-                }
-                BinaryOp::LogicalAnd => {
-                    return Ok(Self::Integer(i64::from(*lhs != 0 && *rhs != 0)));
-                }
-                BinaryOp::LogicalOr => {
-                    return Ok(Self::Integer(i64::from(*lhs != 0 || *rhs != 0)));
-                }
-                BinaryOp::InContextOf | BinaryOp::InstanceOf => {
-                    bail!("operator {op:?} requires VM context");
-                }
+                _ => {}
             }
         }
-        self.binary_op_slow(op, b)
+        self.binary_op_general(op, b)
     }
 
-    fn binary_op_slow(&self, op: BinaryOp, b: &Self) -> Result<Self> {
+    fn binary_op_general(&self, op: BinaryOp, b: &Self) -> Result<Self> {
         let boolean = |v| Ok(Self::Integer(i64::from(v)));
         match op {
             BinaryOp::LogicalAnd => boolean(self.truth()? && b.truth()?),
@@ -799,9 +724,7 @@ impl Value {
                     Ok(Self::String(TjsString::from_units(units)))
                 }
             }
-            BinaryOp::Add
-                if matches!((self, b), (Self::Octet(_), Self::Octet(_))) =>
-            {
+            BinaryOp::Add if matches!((self, b), (Self::Octet(_), Self::Octet(_))) => {
                 let (Self::Octet(a), Self::Octet(b)) = (self, b) else {
                     unreachable!()
                 };

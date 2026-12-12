@@ -42,7 +42,7 @@ impl ReadOnlyView {
             ReadOnlyData::Scalar(_) => unreachable!(),
         })
     }
-    fn lookup(&self, key: &Value) -> Result<Option<Arc<ReadOnlyData>>> {
+    pub(crate) fn lookup(&self, key: &Value) -> Result<Option<Arc<ReadOnlyData>>> {
         self.check()?;
         Ok(match self.data.as_ref() {
             ReadOnlyData::Array(items) => {
@@ -85,23 +85,6 @@ impl Vm {
         match data.as_ref() {
             ReadOnlyData::Scalar(v) => Ok(v.clone()),
             _ => self.allocate(ObjectKind::ReadOnly(ReadOnlyView { data, alive })),
-        }
-    }
-    pub(crate) fn readonly_member(
-        &mut self,
-        view: ReadOnlyView,
-        key: &Value,
-        optional: bool,
-    ) -> Result<Value> {
-        match view.lookup(key)? {
-            Some(data) => self.new_readonly_data(data, view.alive),
-            None if optional
-                || matches!(view.data.as_ref(), ReadOnlyData::Dictionary(_))
-                || key.text().parse::<u64>().is_ok() =>
-            {
-                Ok(Value::Void)
-            }
-            None => bail!("native data member not found: {}", key.text()),
         }
     }
 }

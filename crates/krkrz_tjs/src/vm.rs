@@ -1,153 +1,38 @@
 use crate::{
     BinaryOp, Class, Function, Property, UnaryOp, Value, VmAbort,
+    dispatch::MemberLookup,
     gc::ObjectArena,
     member_layout::MemberTable,
-    object::{BuiltinFn, NativeTarget, Object, ObjectKind, RegExpMethod, StringMethod, Thrown},
+    object::{
+        ArrayMethod, BuiltinFn, NativeTarget, Object, ObjectKind, RegExpMethod, StringMethod,
+        Thrown,
+    },
     unsupported,
-    value::TjsString,
+    value::{HashedKey, TjsString},
 };
 use anyhow::{Context, Result, bail, ensure};
 use krkrz_core::SourceLocation;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     collections::{BTreeMap, HashMap},
-    ops::Deref,
     sync::Arc,
 };
 
-/// O(1)-clonable immutable UTF-8 string (e.g. script storage name).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct SharedStr(Arc<str>);
-
-impl SharedStr {
-    pub fn new(s: &str) -> Self {
-        Self(Arc::from(s))
-    }
-    #[inline]
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl Deref for SharedStr {
-    type Target = str;
-    #[inline]
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<&str> for SharedStr {
-    fn from(s: &str) -> Self {
-        Self::new(s)
-    }
-}
-
-impl From<String> for SharedStr {
-    fn from(s: String) -> Self {
-        Self(Arc::from(s))
-    }
-}
-
-impl Serialize for SharedStr {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-impl<'de> Deserialize<'de> for SharedStr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let s = String::deserialize(deserializer)?;
-        Ok(Self(Arc::from(s)))
-    }
-}
-
-/// Precomputed identifier carrying both UTF-8 (for `globals` lookup) and
-/// pre-hashed UTF-16 `TjsString` (for `MemberTable` lookup) with zero runtime allocation.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NameKey {
-    pub utf8: SharedStr,
-    pub utf16: TjsString,
-}
-
-impl NameKey {
-    pub fn new(name: &str) -> Self {
-        Self {
-            utf8: SharedStr::new(name),
-            utf16: TjsString::from_str_value(name),
-        }
-    }
-
-    pub fn from_tjs_string(utf16: TjsString) -> Self {
-        let utf8 = SharedStr::from(utf16.to_utf8_lossy());
-        Self { utf8, utf16 }
-    }
-}
-
-impl Serialize for NameKey {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.utf16.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for NameKey {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        let utf16 = TjsString::deserialize(deserializer)?;
-        Ok(Self::from_tjs_string(utf16))
-    }
-}
-
-/// O(1)-clonable immutable shared payload for nested bytecode definitions
-/// (`Function`, `Class`, `Property`) with transparent serde support.
-#[derive(Clone, Debug)]
-pub struct SharedArc<T>(Arc<T>);
-
-impl<T> SharedArc<T> {
-    pub fn new(value: T) -> Self {
-        Self(Arc::new(value))
-    }
-
-    #[inline]
-    pub fn arc(&self) -> Arc<T> {
-        Arc::clone(&self.0)
-    }
-
-    pub fn make_mut(&mut self) -> &mut T
-    where
-        T: Clone,
-    {
-        Arc::make_mut(&mut self.0)
-    }
-}
-
-impl<T> Deref for SharedArc<T> {
-    type Target = T;
-    #[inline]
-    fn deref(&self) -> &T {
-        &self.0
-    }
-}
-
-impl<T: Serialize> Serialize for SharedArc<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de, T: Deserialize<'de>> Deserialize<'de> for SharedArc<T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
-        Ok(Self(Arc::new(T::deserialize(deserializer)?)))
-    }
+fn serialize_arc<T: Serialize + ?Sized, S: serde::Serializer>(
+    value: &Arc<T>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
 }
 
 /// Compact line/column entry stored in `Program::locations` side-table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineCol {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LineCol {
     pub line: u32,
     pub column: u32,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub enum Argument {
     Value(usize),
     Spread(usize),
@@ -155,7 +40,7 @@ pub enum Argument {
     ForwardFrom(usize),
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub enum Op {
     ParameterRest {
         out: usize,
@@ -168,7 +53,7 @@ pub enum Op {
     },
     DeleteName {
         out: usize,
-        name: NameKey,
+        name: HashedKey,
     },
     DeleteLocalError,
     DeleteMember {
@@ -191,17 +76,17 @@ pub enum Op {
     },
     Load {
         out: usize,
-        name: NameKey,
+        name: HashedKey,
         optional: bool,
         raw: bool,
     },
     Store {
-        name: NameKey,
+        name: HashedKey,
         input: usize,
         raw: bool,
     },
     Declare {
-        name: NameKey,
+        name: HashedKey,
         input: usize,
     },
     Move {
@@ -233,7 +118,7 @@ pub enum Op {
     GetConst {
         out: usize,
         object: usize,
-        key: TjsString,
+        key: HashedKey,
         optional: bool,
         raw: bool,
     },
@@ -250,7 +135,7 @@ pub enum Op {
     },
     SetConst {
         object: usize,
-        key: TjsString,
+        key: HashedKey,
         input: usize,
         raw: bool,
     },
@@ -264,7 +149,8 @@ pub enum Op {
     },
     Function {
         out: usize,
-        function: SharedArc<Function>,
+        #[serde(serialize_with = "serialize_arc")]
+        function: Arc<Function>,
     },
     Call {
         out: usize,
@@ -276,7 +162,7 @@ pub enum Op {
     CallMethod {
         out: usize,
         object: usize,
-        method: NameKey,
+        method: HashedKey,
         args: Vec<Argument>,
         result_needed: bool,
     },
@@ -287,11 +173,13 @@ pub enum Op {
     },
     Class {
         out: usize,
-        definition: SharedArc<Class>,
+        #[serde(serialize_with = "serialize_arc")]
+        definition: Arc<Class>,
     },
     Property {
         out: usize,
-        definition: SharedArc<Property>,
+        #[serde(serialize_with = "serialize_arc")]
+        definition: Arc<Property>,
     },
     ReadProperty {
         out: usize,
@@ -342,265 +230,33 @@ pub enum Op {
 }
 
 /// Constructed on demand for `Host::trace` when instruction tracing is enabled.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug)]
 pub struct Instruction {
     pub location: SourceLocation,
     pub op: Op,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Compiled TJS bytecode program. Opaque to external callers so invariants
+/// (valid register indices, jump targets, and limits) hold by construction.
+#[derive(Clone, Debug, Serialize)]
 pub struct Program {
-    pub storage: SharedStr,
-    pub registers: usize,
-    pub param_count: usize,
-    pub code: Vec<Op>,
-    pub locations: Vec<LineCol>,
-    #[serde(skip)]
-    validated: bool,
+    #[serde(serialize_with = "serialize_arc")]
+    pub(crate) storage: Arc<str>,
+    pub(crate) registers: usize,
+    pub(crate) param_count: usize,
+    pub(crate) code: Vec<Op>,
+    pub(crate) locations: Vec<LineCol>,
 }
 
 impl Program {
-    pub(crate) fn new(storage: SharedStr, param_count: usize) -> Self {
+    pub(crate) fn new(storage: Arc<str>, param_count: usize) -> Self {
         Self {
             storage,
             registers: 0,
             param_count,
             code: Vec::new(),
             locations: Vec::new(),
-            validated: false,
         }
-    }
-
-    pub fn validate(&self) -> Result<()> {
-        self.validate_depth(0)
-    }
-
-    pub(crate) fn mark_validated(&mut self) {
-        self.validated = true;
-        for op in &mut self.code {
-            match op {
-                Op::Function { function, .. } => function.make_mut().program.mark_validated(),
-                Op::Property { definition, .. } => {
-                    let def = definition.make_mut();
-                    if let Some(f) = &mut def.getter {
-                        f.program.mark_validated();
-                    }
-                    if let Some(f) = &mut def.setter {
-                        f.program.mark_validated();
-                    }
-                }
-                Op::Class { definition, .. } => {
-                    let def = definition.make_mut();
-                    for base in &mut def.bases {
-                        base.mark_validated();
-                    }
-                    for f in &mut def.methods {
-                        f.program.mark_validated();
-                    }
-                    if let Some(p) = &mut def.initializer {
-                        p.mark_validated();
-                    }
-                    for p in &mut def.properties {
-                        if let Some(f) = &mut p.getter {
-                            f.program.mark_validated();
-                        }
-                        if let Some(f) = &mut p.setter {
-                            f.program.mark_validated();
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    fn validate_depth(&self, depth: usize) -> Result<()> {
-        ensure!(
-            depth < 128
-                && self.registers <= 1_000_000
-                && self.code.len() <= 1_000_000
-                && self.code.len() == self.locations.len()
-                && self.param_count <= self.registers
-                && self.param_count <= 1024,
-            "TJS program exceeds limit"
-        );
-        let check = |r: usize| -> Result<()> {
-            ensure!(r < self.registers, "invalid TJS register operand");
-            Ok(())
-        };
-        for op in &self.code {
-            match op {
-                Op::ParameterRest { out, index } => {
-                    ensure!(*index <= 1024, "invalid TJS parameter index");
-                    check(*out)?;
-                }
-                Op::Constant { out, value } => {
-                    ensure!(
-                        !matches!(value, Value::Object(o) if o.object().is_some() || o.context().is_some()),
-                        "live object handle in TJS constant pool"
-                    );
-                    check(*out)?;
-                }
-                Op::LoadGlobal { out }
-                | Op::LoadThis { out }
-                | Op::LoadSuper { out }
-                | Op::Load { out, .. }
-                | Op::DeleteName { out, .. }
-                | Op::With { out } => check(*out)?,
-                Op::Store { input, .. }
-                | Op::Declare { input, .. }
-                | Op::Return { input }
-                | Op::Throw { input }
-                | Op::EnterWith { input } => check(*input)?,
-                Op::ReadProperty { out, input }
-                | Op::Move { out, input }
-                | Op::Unary { out, input, .. }
-                | Op::ToBool { out, input }
-                | Op::Eval { out, input, .. } => {
-                    check(*out)?;
-                    check(*input)?;
-                }
-                Op::Binary {
-                    out, left, right, ..
-                } => {
-                    check(*out)?;
-                    check(*left)?;
-                    check(*right)?;
-                }
-                Op::Get {
-                    out, object, key, ..
-                }
-                | Op::TypeOfMember { out, object, key }
-                | Op::DeleteMember { out, object, key } => {
-                    check(*out)?;
-                    check(*object)?;
-                    check(*key)?;
-                }
-                Op::GetConst { out, object, .. } => {
-                    check(*out)?;
-                    check(*object)?;
-                }
-                Op::Set {
-                    object, key, input, ..
-                } => {
-                    check(*object)?;
-                    check(*key)?;
-                    check(*input)?;
-                }
-                Op::SetConst { object, input, .. } => {
-                    check(*object)?;
-                    check(*input)?;
-                }
-                Op::ConstantObject { out, literal, .. } => {
-                    check(*out)?;
-                    literal.validate(0)?;
-                }
-                Op::Array { out, items } => {
-                    check(*out)?;
-                    for &r in items {
-                        check(r)?;
-                    }
-                }
-                Op::Dictionary { out, items } => {
-                    check(*out)?;
-                    for &(key, value) in items {
-                        check(key)?;
-                        check(value)?;
-                    }
-                }
-                Op::Function { out, function } => {
-                    check(*out)?;
-                    ensure!(function.parameters.len() <= 1024, "too many TJS parameters");
-                    function.program.validate_depth(depth + 1)?;
-                }
-                Op::WriteProperty { property, input } => {
-                    check(*property)?;
-                    check(*input)?;
-                }
-                Op::Property { out, definition } => {
-                    check(*out)?;
-                    for f in [&definition.getter, &definition.setter]
-                        .into_iter()
-                        .flatten()
-                    {
-                        f.program.validate_depth(depth + 1)?;
-                    }
-                }
-                Op::Class { out, definition } => {
-                    check(*out)?;
-                    for base in &definition.bases {
-                        base.validate_depth(depth + 1)?;
-                    }
-                    for f in &definition.methods {
-                        f.program.validate_depth(depth + 1)?;
-                    }
-                    if let Some(p) = &definition.initializer {
-                        p.validate_depth(depth + 1)?;
-                    }
-                    for p in &definition.properties {
-                        for f in [&p.getter, &p.setter].into_iter().flatten() {
-                            f.program.validate_depth(depth + 1)?;
-                        }
-                    }
-                }
-                Op::Construct { out, callee, args } => {
-                    check(*out)?;
-                    check(*callee)?;
-                    for arg in args {
-                        if let Argument::Value(r) | Argument::Spread(r) = arg {
-                            check(*r)?;
-                        }
-                    }
-                }
-                Op::Call {
-                    out,
-                    callee,
-                    context,
-                    args,
-                    ..
-                } => {
-                    ensure!(args.len() <= 1024, "too many TJS arguments");
-                    check(*out)?;
-                    check(*callee)?;
-                    if let Some(c) = context {
-                        check(*c)?;
-                    }
-                    for arg in args {
-                        if let Argument::Value(r) | Argument::Spread(r) = arg {
-                            check(*r)?;
-                        }
-                    }
-                }
-                Op::CallMethod {
-                    out, object, args, ..
-                } => {
-                    ensure!(args.len() <= 1024, "too many TJS arguments");
-                    check(*out)?;
-                    check(*object)?;
-                    for arg in args {
-                        if let Argument::Value(r) | Argument::Spread(r) = arg {
-                            check(*r)?;
-                        }
-                    }
-                }
-                Op::JumpUnless { input, target } | Op::JumpIf { input, target } => {
-                    check(*input)?;
-                    ensure!(*target <= self.code.len(), "invalid TJS branch target");
-                }
-                Op::Jump { target } => {
-                    ensure!(*target <= self.code.len(), "invalid TJS branch target");
-                }
-                Op::Try { target, exception } => {
-                    check(*exception)?;
-                    ensure!(*target <= self.code.len(), "invalid TJS handler target");
-                }
-                Op::DeleteLocalError
-                | Op::LeaveWith
-                | Op::EndTry
-                | Op::Unwind { .. } => (),
-            }
-        }
-        Ok(())
     }
 }
 
@@ -666,7 +322,7 @@ impl Host for () {
 }
 
 struct StackFrameLoc {
-    storage: SharedStr,
+    storage: Arc<str>,
     line: u32,
 }
 
@@ -680,11 +336,31 @@ struct EvalCacheKey {
 
 const EVAL_CACHE_LIMIT: usize = 256;
 
+/// Zero-allocation UTF-16 ASCII matcher for built-in string/regexp method names.
+#[inline]
+fn match_ascii_utf16<T>(units: &[u16], parse: fn(&str) -> Option<T>) -> Option<T> {
+    if units.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    let mut ascii = true;
+    for (dst, &u) in buf.iter_mut().zip(units.iter()) {
+        if u >= 128 {
+            ascii = false;
+        }
+        *dst = u as u8;
+    }
+    if !ascii {
+        return None;
+    }
+    std::str::from_utf8(&buf[..units.len()])
+        .ok()
+        .and_then(parse)
+}
+
 pub struct Vm {
     pub preprocessor: crate::Preprocessor,
-    pub globals: HashMap<String, Value>,
     pub executed: u64,
-    pub(crate) global_flags: HashMap<TjsString, u32>,
     pub(crate) objects: ObjectArena,
     pub(crate) allocations_since_gc: usize,
     pub(crate) collecting: bool,
@@ -701,12 +377,12 @@ pub struct Vm {
 
 impl Default for Vm {
     fn default() -> Self {
+        let mut global_obj = Object::new(ObjectKind::Global);
+        global_obj.members = Some(Box::new(MemberTable::with_buckets(128)));
         let mut vm = Self {
             preprocessor: crate::Preprocessor::default(),
-            globals: HashMap::with_capacity(64),
-            global_flags: HashMap::new(),
             executed: 0,
-            objects: ObjectArena::new(Object::new(ObjectKind::Global)),
+            objects: ObjectArena::new(global_obj),
             allocations_since_gc: 0,
             collecting: false,
             hash_generation: 0,
@@ -719,8 +395,15 @@ impl Default for Vm {
             stack_locations: Vec::with_capacity(32),
             eval_cache: HashMap::new(),
         };
-        for name in ["Array", "Dictionary", "RegExp"] {
-            vm.register_native(name).expect("initial TJS heap");
+        for (name, ctor) in [
+            ("Array", BuiltinFn::ArrayCtor),
+            ("Dictionary", BuiltinFn::DictCtor),
+            ("RegExp", BuiltinFn::RegExpCtor),
+        ] {
+            let val = vm
+                .allocate(ObjectKind::Native(NativeTarget::Builtin(ctor)))
+                .expect("initial TJS heap");
+            vm.set_global(name, val);
         }
         let exception = vm
             .define_class(Arc::new(Class {
@@ -731,58 +414,75 @@ impl Default for Vm {
                 initializer: None,
             }))
             .expect("initial Exception class");
-        vm.register_native_method(&exception, "Exception", "Exception.construct")
-            .expect("Exception constructor");
-        vm.register_native_method(&exception, "finalize", "Exception.finalize")
-            .expect("Exception finalizer");
-        vm.globals.insert("Exception".into(), exception);
+        let exception_id = vm.object_id(&exception).expect("Exception class id");
+        vm.register_builtin(
+            exception_id,
+            "Exception",
+            BuiltinFn::ExceptionConstruct,
+            0,
+            false,
+        )
+        .expect("Exception constructor");
+        vm.register_builtin(
+            exception_id,
+            "finalize",
+            BuiltinFn::ExceptionFinalize,
+            0,
+            false,
+        )
+        .expect("Exception finalizer");
+        vm.set_global("Exception", exception);
         vm.register_serialization(false)
             .expect("initial serialization members");
-        let array = vm.globals["Array"].clone();
-        for method in [
-            "Array",
-            "pack",
-            "assign",
-            "assignStruct",
-            "split",
-            "sort",
-            "add",
-            "push",
-            "pop",
-            "shift",
-            "unshift",
-            "erase",
-            "remove",
-            "insert",
-            "clear",
-            "reverse",
-            "join",
-            "find",
+
+        let array = vm.global("Array").expect("Array class");
+        let array_id = vm.object_id(&array).expect("Array class id");
+        for (name, builtin) in [
+            ("Array", BuiltinFn::ArrayMethod(ArrayMethod::Ctor)),
+            ("pack", BuiltinFn::ArrayMethod(ArrayMethod::Pack)),
+            ("assign", BuiltinFn::ArrayAssign),
+            ("assignStruct", BuiltinFn::ArrayAssignStruct),
+            ("split", BuiltinFn::ArraySplit),
+            ("sort", BuiltinFn::ArraySort),
+            ("add", BuiltinFn::ArrayMethod(ArrayMethod::Add)),
+            ("push", BuiltinFn::ArrayMethod(ArrayMethod::Push)),
+            ("pop", BuiltinFn::ArrayMethod(ArrayMethod::Pop)),
+            ("shift", BuiltinFn::ArrayMethod(ArrayMethod::Shift)),
+            ("unshift", BuiltinFn::ArrayMethod(ArrayMethod::Unshift)),
+            ("erase", BuiltinFn::ArrayMethod(ArrayMethod::Erase)),
+            ("remove", BuiltinFn::ArrayMethod(ArrayMethod::Remove)),
+            ("insert", BuiltinFn::ArrayMethod(ArrayMethod::Insert)),
+            ("clear", BuiltinFn::ArrayMethod(ArrayMethod::Clear)),
+            ("reverse", BuiltinFn::ArrayMethod(ArrayMethod::Reverse)),
+            ("join", BuiltinFn::ArrayMethod(ArrayMethod::Join)),
+            ("find", BuiltinFn::ArrayMethod(ArrayMethod::Find)),
         ] {
-            vm.register_native_method(&array, method, &format!("Array.{method}"))
+            vm.register_builtin(array_id, name, builtin, 0, false)
                 .expect("initial Array member");
         }
         for property in ["count", "length"] {
-            vm.register_native_property(
-                &array,
+            vm.register_builtin_property(
+                array_id,
                 property,
-                Some("Array.get:count"),
-                Some("Array.set:count"),
+                Some(BuiltinFn::ArrayMethod(ArrayMethod::GetCount)),
+                Some(BuiltinFn::ArrayMethod(ArrayMethod::SetCount)),
+                0,
             )
             .expect("initial Array property");
         }
-        let dictionary = vm.globals["Dictionary"].clone();
-        for method in ["assign", "assignStruct", "clear"] {
-            vm.register_native_static_method(&dictionary, method, &format!("Dictionary.{method}"))
-                .expect("initial Dictionary members");
-            let function = vm
-                .get_member(&dictionary, &Value::string(method), false)
-                .expect("Dictionary method");
-            let id = vm.object_id(&function).expect("Dictionary method object");
-            vm.objects[id].native_static = true;
+
+        let dictionary = vm.global("Dictionary").expect("Dictionary class");
+        let dict_id = vm.object_id(&dictionary).expect("Dictionary class id");
+        for (name, builtin) in [
+            ("assign", BuiltinFn::DictAssign),
+            ("assignStruct", BuiltinFn::DictAssignStruct),
+            ("clear", BuiltinFn::DictClear),
+        ] {
+            vm.register_builtin(dict_id, name, builtin, crate::scripts_ex::STATIC, true)
+                .expect("initial Dictionary member");
         }
-        let id = vm.object_id(&array).expect("Array class");
-        let native_array_clone = vm.objects[id].clone();
+
+        let native_array_clone = vm.objects[array_id].clone();
         vm.native_array_class = vm.objects.alloc(native_array_clone);
         vm.register_math().expect("initial Math members");
         vm.register_date().expect("initial Date members");
@@ -817,6 +517,30 @@ impl Frame {
 }
 
 impl Vm {
+    /// Read a global binding directly (without invoking property getters).
+    pub fn global(&self, name: &str) -> Option<Value> {
+        let key = HashedKey::from_str(name);
+        self.objects[0]
+            .members_ref()
+            .and_then(|table| table.get(&key))
+            .map(|entry| entry.value.clone())
+    }
+
+    /// Set a global binding directly on the `global` object (`objects[0]`).
+    pub fn set_global(&mut self, name: &str, value: Value) {
+        self.objects[0]
+            .members_mut()
+            .insert(HashedKey::from_str(name), value, 0);
+    }
+
+    /// Check whether a global binding exists on the `global` object.
+    pub fn has_global(&self, name: &str) -> bool {
+        let key = HashedKey::from_str(name);
+        self.objects[0]
+            .members_ref()
+            .is_some_and(|table| table.contains_key(&key))
+    }
+
     // TJS GPD/GPI/SPD/SPI use the current `this` when the receiver closure
     // has no bound context. This also applies to properties on class objects.
     #[inline]
@@ -830,8 +554,10 @@ impl Vm {
         }
     }
 
-    pub(crate) fn array_template_for_class(&mut self, class_id: usize) -> Arc<MemberTable> {
-        if let Some(template) = &self.objects[class_id].member_template {
+    /// Return (and cache) the immutable non-static member snapshot of a class.
+    /// Shared across both `Array` and `Instance` objects via COW `Object.template`.
+    pub(crate) fn class_template(&mut self, class_id: usize) -> Arc<MemberTable> {
+        if let Some(template) = &self.objects[class_id].class_template_cache {
             return Arc::clone(template);
         }
         let snapshot = self.objects[class_id]
@@ -839,7 +565,7 @@ impl Vm {
             .map(|table| table.non_static_snapshot(crate::scripts_ex::STATIC))
             .unwrap_or_default();
         let template = Arc::new(snapshot);
-        self.objects[class_id].member_template = Some(Arc::clone(&template));
+        self.objects[class_id].class_template_cache = Some(Arc::clone(&template));
         template
     }
 
@@ -849,7 +575,7 @@ impl Vm {
         }
         let bound = matches!(
             kind,
-            ObjectKind::Array { .. }
+            ObjectKind::Array(_)
                 | ObjectKind::Dictionary
                 | ObjectKind::ReadOnly(_)
                 | ObjectKind::Instance
@@ -886,33 +612,63 @@ impl Vm {
         Ok(id)
     }
 
+    pub(crate) fn register_builtin(
+        &mut self,
+        receiver_id: usize,
+        name: &str,
+        builtin: BuiltinFn,
+        flags: u32,
+        native_static: bool,
+    ) -> Result<()> {
+        let value = self.allocate(ObjectKind::Native(NativeTarget::Builtin(builtin)))?;
+        if native_static {
+            let fn_id = self.object_id(&value)?;
+            self.objects[fn_id].native_static = true;
+        }
+        self.set_member_key(receiver_id, HashedKey::from_str(name), value, flags)
+    }
+
+    pub(crate) fn register_builtin_property(
+        &mut self,
+        receiver_id: usize,
+        name: &str,
+        getter: Option<BuiltinFn>,
+        setter: Option<BuiltinFn>,
+        flags: u32,
+    ) -> Result<()> {
+        let getter = getter
+            .map(|b| self.allocate(ObjectKind::Native(NativeTarget::Builtin(b))))
+            .transpose()?;
+        let setter = setter
+            .map(|b| self.allocate(ObjectKind::Native(NativeTarget::Builtin(b))))
+            .transpose()?;
+        let prop = self.allocate(ObjectKind::Property { getter, setter })?;
+        self.set_member_key(receiver_id, HashedKey::from_str(name), prop, flags)
+    }
+
     pub fn register_namespace(&mut self, name: &str) -> Result<Value> {
-        if let Some(value) = self.globals.get(name) {
-            return Ok(value.clone());
+        if let Some(value) = self.global(name) {
+            return Ok(value);
         }
         let value = self.allocate(ObjectKind::Namespace)?;
-        self.globals.insert(name.into(), value.clone());
+        self.set_global(name, value.clone());
         Ok(value)
     }
 
     pub fn new_array(&mut self, items: Vec<Value>) -> Result<Value> {
-        let class = self
-            .globals
-            .get("Array")
-            .cloned()
-            .context("Array class is missing")?;
+        let class = self.global("Array").context("Array class is missing")?;
         let class_id = self.object_id(&class)?;
-        let template = self.array_template_for_class(class_id);
-        self.allocate(ObjectKind::Array {
-            items,
-            template: Some(template),
-        })
+        let template = self.class_template(class_id);
+        let value = self.allocate(ObjectKind::Array(items))?;
+        let id = self.object_id(&value)?;
+        self.objects[id].template = Some(template);
+        Ok(value)
     }
 
     /// Read native elements without invoking replaceable script properties.
     pub fn array_items(&self, array: &Value) -> Result<&[Value]> {
         let id = self.object_id(array)?;
-        let ObjectKind::Array { items, .. } = &self.objects[id].kind else {
+        let ObjectKind::Array(items) = &self.objects[id].kind else {
             bail!("Array native instance required");
         };
         Ok(items)
@@ -921,7 +677,7 @@ impl Vm {
     /// Clear native elements without invoking replaceable script properties.
     pub fn clear_array(&mut self, array: &Value) -> Result<()> {
         let id = self.object_id(array)?;
-        let ObjectKind::Array { items, .. } = &mut self.objects[id].kind else {
+        let ObjectKind::Array(items) = &mut self.objects[id].kind else {
             bail!("Array native instance required");
         };
         items.clear();
@@ -931,11 +687,11 @@ impl Vm {
     /// TVPCreateArrayObject uses the engine's private builtin class, not the
     /// script-visible Array class that plugins can extend.
     pub fn new_native_array(&mut self, items: Vec<Value>) -> Result<Value> {
-        let template = self.array_template_for_class(self.native_array_class);
-        self.allocate(ObjectKind::Array {
-            items,
-            template: Some(template),
-        })
+        let template = self.class_template(self.native_array_class);
+        let value = self.allocate(ObjectKind::Array(items))?;
+        let id = self.object_id(&value)?;
+        self.objects[id].template = Some(template);
+        Ok(value)
     }
 
     pub fn new_dictionary(&mut self) -> Result<Value> {
@@ -943,7 +699,7 @@ impl Vm {
     }
 
     pub fn register_native(&mut self, name: &str) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::from_name(name)))?;
+        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(name))))?;
         if let Some((namespace, member)) = name.split_once('.') {
             ensure!(
                 !member.contains('.'),
@@ -952,7 +708,7 @@ impl Vm {
             let receiver = self.register_namespace(namespace)?;
             self.set_member(&receiver, &Value::string(member), value)?;
         } else {
-            self.globals.insert(name.into(), value);
+            self.set_global(name, value);
         }
         Ok(())
     }
@@ -961,11 +717,11 @@ impl Vm {
     /// The host receives `NAME.@initialize` before the derived class's field initializers.
     pub fn register_native_class(&mut self, name: &str) -> Result<Value> {
         ensure!(
-            !self.globals.contains_key(name),
+            !self.has_global(name),
             "class is already registered: {name}"
         );
         let value = self.new_native_class(name, &format!("{name}.@initialize"))?;
-        self.globals.insert(name.into(), value.clone());
+        self.set_global(name, value.clone());
         Ok(value)
     }
 
@@ -1002,7 +758,7 @@ impl Vm {
         let id = self.object_id(receiver)?;
         self.set_member_key(
             id,
-            TjsString::from_str_value(member),
+            HashedKey::from_str(member),
             value,
             crate::scripts_ex::STATIC,
         )
@@ -1015,9 +771,9 @@ impl Vm {
         member: &str,
         operation: &str,
     ) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::from_name(operation)))?;
+        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(operation))))?;
         let id = self.object_id(receiver)?;
-        self.set_member_key(id, TjsString::from_str_value(member), value, 0)
+        self.set_member_key(id, HashedKey::from_str(member), value, 0)
     }
 
     /// Install an accessor descriptor. Host operation names are explicit to avoid
@@ -1029,15 +785,15 @@ impl Vm {
         getter: Option<&str>,
         setter: Option<&str>,
     ) -> Result<()> {
-        let mut accessor = |name: Option<&str>| -> Result<Option<Value>> {
-            name.map(|name| self.allocate(ObjectKind::Native(NativeTarget::from_name(name))))
-                .transpose()
-        };
-        let getter = accessor(getter)?;
-        let setter = accessor(setter)?;
+        let getter = getter
+            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
+            .transpose()?;
+        let setter = setter
+            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
+            .transpose()?;
         let property = self.allocate(ObjectKind::Property { getter, setter })?;
         let id = self.object_id(receiver)?;
-        self.set_member_key(id, TjsString::from_str_value(name), property, 0)
+        self.set_member_key(id, HashedKey::from_str(name), property, 0)
     }
 
     /// Register a class method that is not copied into instances.
@@ -1047,11 +803,11 @@ impl Vm {
         name: &str,
         operation: &str,
     ) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::from_name(operation)))?;
+        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(operation))))?;
         let id = self.object_id(receiver)?;
         self.set_member_key(
             id,
-            TjsString::from_str_value(name),
+            HashedKey::from_str(name),
             value,
             crate::scripts_ex::STATIC,
         )
@@ -1065,17 +821,17 @@ impl Vm {
         getter: Option<&str>,
         setter: Option<&str>,
     ) -> Result<()> {
-        let mut accessor = |name: Option<&str>| -> Result<Option<Value>> {
-            name.map(|name| self.allocate(ObjectKind::Native(NativeTarget::from_name(name))))
-                .transpose()
-        };
-        let getter = accessor(getter)?;
-        let setter = accessor(setter)?;
+        let getter = getter
+            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
+            .transpose()?;
+        let setter = setter
+            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
+            .transpose()?;
         let property = self.allocate(ObjectKind::Property { getter, setter })?;
         let id = self.object_id(receiver)?;
         self.set_member_key(
             id,
-            TjsString::from_str_value(name),
+            HashedKey::from_str(name),
             property,
             crate::scripts_ex::STATIC,
         )
@@ -1185,17 +941,12 @@ impl Vm {
         budget: &mut u64,
         frame: Frame,
     ) -> Result<Value> {
-        if !program.validated {
-            program
-                .validate()
-                .map_err(|e| unsupported(format!("invalid TJS program: {e}")))?;
-        }
         if self.depth >= 128 {
             return Err(unsupported("TJS call stack depth exceeded"));
         }
         self.depth += 1;
         self.stack_locations.push(StackFrameLoc {
-            storage: program.storage.clone(),
+            storage: Arc::clone(&program.storage),
             line: 1,
         });
         let base = self.stack.len();
@@ -1221,7 +972,7 @@ impl Vm {
             .iter()
             .rev()
             .take(count)
-            .map(|at| format!("{}({})", at.storage.as_str(), at.line))
+            .map(|at| format!("{}({})", at.storage, at.line))
             .collect::<Vec<_>>()
             .join(" <-- ")
     }
@@ -1229,87 +980,42 @@ impl Vm {
     fn load_name(
         &mut self,
         frame: &Frame,
-        name: &NameKey,
+        name: &HashedKey,
         optional: bool,
         raw: bool,
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<Value> {
+        let key_val = Value::String(name.text.clone());
         if frame.context != 0 {
-            self.object_id(&Value::object(frame.context))?;
+            let ctx_val = Value::object(frame.context);
+            self.object_id(&ctx_val)?;
             // Dictionary PropGet succeeds with void for absent keys, so a
             // dictionary-bound function also shadows global names with void.
-            let in_context = self.objects[frame.context]
-                .members_ref()
-                .is_some_and(|table| table.contains_key(&name.utf16))
-                || matches!(self.objects[frame.context].kind, ObjectKind::Dictionary)
-                || match &self.objects[frame.context].kind {
-                    ObjectKind::Array {
-                        template: Some(template),
-                        ..
-                    } => template.contains_key(&name.utf16),
-                    _ => false,
-                };
-            if in_context {
-                return self.get_property(
-                    &Value::object(frame.context),
-                    &Value::String(name.utf16.clone()),
-                    optional,
-                    raw,
-                    host,
-                    budget,
-                );
-            }
-            if self.objects[frame.context].call_missing {
-                let (value, found) = self.get_property_presence(
-                    &Value::object(frame.context),
-                    &Value::String(name.utf16.clone()),
-                    true,
-                    raw,
-                    host,
-                    budget,
-                )?;
-                if found {
-                    return Ok(value);
-                }
+            let (value, found) = self.get_property_hashed(
+                &ctx_val,
+                &key_val,
+                Some(name),
+                true,
+                raw,
+                host,
+                budget,
+            )?;
+            if found || matches!(self.objects[frame.context].kind, ObjectKind::Dictionary) {
+                return Ok(value);
             }
         }
-        if let Some(value) = self.globals.get(name.utf8.as_str()).cloned() {
-            if !raw
-                && let Value::Object(object) = &value
-                && let Some(id) = object.object()
-                && self.objects.get(id).is_some_and(|o| {
-                    matches!(
-                        o.kind,
-                        ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                    )
-                })
-            {
-                let mut bound = value;
-                if let Value::Object(reference) = &mut bound
-                    && reference.context().is_none()
-                {
-                    reference.set_context(Some(0));
-                }
-                return self.read_property(&bound, &Value::object(0), host, budget);
-            }
-            return Ok(value);
-        }
-        if self.objects[0].call_missing {
-            return self.get_property(
+        Ok(self
+            .get_property_hashed(
                 &Value::object(0),
-                &Value::String(name.utf16.clone()),
+                &key_val,
+                Some(name),
                 optional,
                 raw,
                 host,
                 budget,
-            );
-        }
-        if optional {
-            Ok(Value::Void)
-        } else {
-            bail!("member not found: {}", name.utf8.as_str())
-        }
+            )?
+            .0)
     }
 
     fn take_arg_vec(&mut self) -> Vec<Value> {
@@ -1338,7 +1044,7 @@ impl Vm {
                 Argument::ForwardFrom(start) => forwarded.get(*start..).unwrap_or_default(),
                 Argument::Spread(r) => {
                     let id = self.object_id(&registers[*r])?;
-                    let ObjectKind::Array { items, .. } = &self.objects[id].kind else {
+                    let ObjectKind::Array(items) = &self.objects[id].kind else {
                         bail!("argument expansion requires Array");
                     };
                     items
@@ -1369,10 +1075,7 @@ impl Vm {
             if *budget == 0 {
                 return Err(unsupported(format!(
                     "{}:{}:{}: execution budget exhausted after {} instructions",
-                    program.storage.as_str(),
-                    loc.line,
-                    loc.column,
-                    self.executed
+                    program.storage, loc.line, loc.column, self.executed
                 )));
             }
             *budget -= 1;
@@ -1380,7 +1083,7 @@ impl Vm {
             if host.trace_enabled() {
                 let instruction = Instruction {
                     location: SourceLocation {
-                        storage: program.storage.as_str().to_owned(),
+                        storage: program.storage.to_string(),
                         line: loc.line as usize,
                         column: loc.column as usize,
                     },
@@ -1513,9 +1216,7 @@ impl Vm {
                 Err(error) => {
                     let error = error.context(format!(
                         "{}:{}:{} at VM instruction {executing}",
-                        program.storage.as_str(),
-                        loc.line,
-                        loc.column
+                        program.storage, loc.line, loc.column
                     ));
                     if error.downcast_ref::<VmAbort>().is_some()
                         || error.downcast_ref::<crate::VmExit>().is_some()
@@ -1563,7 +1264,7 @@ impl Vm {
                 ));
             }
             Op::DeleteName { out, name } => {
-                let key = Value::String(name.utf16.clone());
+                let key = Value::String(name.text.clone());
                 let context = if self.has_member(&Value::object(frame.context), &key)? {
                     frame.context
                 } else {
@@ -1608,35 +1309,54 @@ impl Vm {
             }
             Op::Declare { name, input } => {
                 let value = self.stack[base + *input].clone();
-                self.set_member_key(frame.context, name.utf16.clone(), value, 0)?;
+                self.set_member_key(frame.context, name.clone(), value, 0)?;
             }
             Op::Store { name, input, raw } => {
                 let value = self.stack[base + *input].clone();
-                self.object_id(&Value::object(frame.context))?;
-                let receiver = Value::object(frame.context);
-                let key = Value::String(name.utf16.clone());
-                if frame.context != 0
-                    && self.objects[frame.context].call_missing
-                    && self.missing_candidate(&receiver, &key, host, budget)?
-                    && self
-                        .call_missing(&receiver, &key, Some(value.clone()), host, budget)?
-                        .is_some()
-                {
-                    return Ok(None);
-                }
-                let in_context = frame.context != 0
-                    && (self.objects[frame.context]
-                        .members_ref()
-                        .is_some_and(|table| table.contains_key(&name.utf16))
-                        || match &self.objects[frame.context].kind {
-                            ObjectKind::Array {
-                                template: Some(template),
-                                ..
-                            } => template.contains_key(&name.utf16),
-                            _ => false,
-                        });
-                let context = if in_context { frame.context } else { 0 };
-                self.set_property(&Value::object(context), &key, value, *raw, host, budget)?;
+                let ctx_val = Value::object(frame.context);
+                self.object_id(&ctx_val)?;
+                let key_val = Value::String(name.text.clone());
+                let target = if frame.context != 0 {
+                    let obj = &self.objects[frame.context];
+                    let in_ctx = obj.members_ref().is_some_and(|t| t.contains_key(name))
+                        || obj.template.as_ref().is_some_and(|t| t.contains_key(name));
+                    if in_ctx {
+                        frame.context
+                    } else if obj.call_missing {
+                        match self.lookup_member(&ctx_val, &key_val, Some(name), host, budget)? {
+                            MemberLookup::Found(_) => frame.context,
+                            MemberLookup::Missing { .. } => {
+                                if self
+                                    .call_missing(
+                                        &ctx_val,
+                                        &key_val,
+                                        Some(value.clone()),
+                                        host,
+                                        budget,
+                                    )?
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                0
+                            }
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.set_property_hashed(
+                    &Value::object(target),
+                    &key_val,
+                    Some(name),
+                    value,
+                    *raw,
+                    0,
+                    host,
+                    budget,
+                )?;
             }
             Op::Unary {
                 out,
@@ -1703,15 +1423,16 @@ impl Vm {
                 raw,
             } => {
                 let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
-                let k = Value::String(key.clone());
-                self.stack[base + *out] =
-                    self.get_property(&receiver, &k, *optional, *raw, host, budget)?;
+                let k = Value::String(key.text.clone());
+                self.stack[base + *out] = self
+                    .get_property_hashed(&receiver, &k, Some(key), *optional, *raw, host, budget)?
+                    .0;
             }
             Op::TypeOfMember { out, object, key } => {
                 let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
                 let k = self.stack[base + *key].clone();
                 let (value, found) =
-                    self.get_property_presence(&receiver, &k, true, false, host, budget)?;
+                    self.get_property_hashed(&receiver, &k, None, true, false, host, budget)?;
                 self.stack[base + *out] = if !found {
                     Value::string("undefined")
                 } else {
@@ -1736,9 +1457,9 @@ impl Vm {
                 raw,
             } => {
                 let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
-                let k = Value::String(key.clone());
+                let k = Value::String(key.text.clone());
                 let val = self.stack[base + *input].clone();
-                self.set_property(&receiver, &k, val, *raw, host, budget)?;
+                self.set_property_hashed(&receiver, &k, Some(key), val, *raw, 0, host, budget)?;
             }
             Op::ConstantObject {
                 out,
@@ -1765,14 +1486,15 @@ impl Vm {
                 let value = self.allocate(ObjectKind::Dictionary)?;
                 let dict_id = self.object_id(&value)?;
                 for &(key, input) in items {
-                    let key_str = self.stack[base + key].to_tjs_string()?;
+                    let key_str = HashedKey::from_tjs_string(self.stack[base + key].to_tjs_string()?);
                     let val = self.stack[base + input].clone();
                     self.set_member_key(dict_id, key_str, val, 0)?;
                 }
                 self.stack[base + *out] = value;
             }
             Op::Function { out, function } => {
-                self.stack[base + *out] = self.allocate(ObjectKind::Function(function.arc()))?;
+                self.stack[base + *out] =
+                    self.allocate(ObjectKind::Function(Arc::clone(function)))?;
             }
             Op::Call {
                 out,
@@ -1847,7 +1569,7 @@ impl Vm {
                 self.stack[base + *out] = call_res?;
             }
             Op::Class { out, definition } => {
-                self.stack[base + *out] = self.define_class(definition.arc())?;
+                self.stack[base + *out] = self.define_class(Arc::clone(definition))?;
             }
             Op::Property { out, definition } => {
                 self.stack[base + *out] = self.define_property(definition, None)?;
@@ -1903,7 +1625,7 @@ impl Vm {
     fn call_method_direct(
         &mut self,
         obj_val: &Value,
-        method: &NameKey,
+        method: &HashedKey,
         frame_context: usize,
         args: &[Value],
         host: &mut impl Host,
@@ -1912,10 +1634,10 @@ impl Vm {
     ) -> Result<Value> {
         // Fast path: String built-in methods avoid allocating ObjectKind::Method.
         if let Value::String(s) = obj_val {
-            if let Some(m) = StringMethod::parse(method.utf8.as_str()) {
+            if let Some(m) = match_ascii_utf16(&method.text, StringMethod::parse) {
                 return self.string_method(s, m, args, host, budget, result_needed);
             }
-            bail!("string member not found: {}", method.utf8.as_str());
+            bail!("string member not found: {}", method.text.to_utf8_lossy());
         }
         // Fast path: RegExp built-in methods (when not shadowed by own members) avoid Method alloc.
         if let Value::Object(reference) = obj_val
@@ -1924,22 +1646,23 @@ impl Vm {
             && obj.valid
             && !obj.call_missing
             && matches!(obj.kind, ObjectKind::RegExp { .. })
-            && !obj
-                .members_ref()
-                .is_some_and(|table| table.contains_key(&method.utf16))
-            && let Some(m) = RegExpMethod::parse(method.utf8.as_str())
+            && !obj.members_ref().is_some_and(|t| t.contains_key(method))
+            && let Some(m) = match_ascii_utf16(&method.text, RegExpMethod::parse)
         {
             return self.regexp_method(obj_val, m, args, host, budget);
         }
         let receiver = Self::property_receiver(obj_val, frame_context);
-        let callee_val = self.get_property(
-            &receiver,
-            &Value::String(method.utf16.clone()),
-            false,
-            false,
-            host,
-            budget,
-        )?;
+        let callee_val = self
+            .get_property_hashed(
+                &receiver,
+                &Value::String(method.text.clone()),
+                Some(method),
+                false,
+                false,
+                host,
+                budget,
+            )?
+            .0;
         let static_call = self
             .object_id(&callee_val)
             .ok()
@@ -2078,9 +1801,9 @@ impl Vm {
                         let ctx = bound_ctx();
                         self.scripts_ex(name, &ctx, args, host, budget, result_needed)
                     }
-                    BuiltinFn::Serialization(name) => {
+                    BuiltinFn::Serialization { array, method } => {
                         let ctx = bound_ctx();
-                        self.serialization_call(name, &ctx, args, host, budget, result_needed)
+                        self.serialization_call(array, method, &ctx, args, host, budget, result_needed)
                     }
                 }
             }
@@ -2116,17 +1839,12 @@ impl Vm {
         let value = self.allocate(ObjectKind::Instance)?;
         let id = self.object_id(&value)?;
         self.objects[id].classes.push("Exception".into());
-        self.register_native_method(&value, "Exception", "Exception.construct")?;
-        self.register_native_method(&value, "finalize", "Exception.finalize")?;
+        self.register_builtin(id, "Exception", BuiltinFn::ExceptionConstruct, 0, false)?;
+        self.register_builtin(id, "finalize", BuiltinFn::ExceptionFinalize, 0, false)?;
+        self.set_member_key(id, HashedKey::from_str("message"), Value::string(message), 0)?;
         self.set_member_key(
             id,
-            TjsString::from_str_value("message"),
-            Value::string(message),
-            0,
-        )?;
-        self.set_member_key(
-            id,
-            TjsString::from_str_value("trace"),
+            HashedKey::from_str("trace"),
             Value::String(TjsString::empty()),
             0,
         )?;

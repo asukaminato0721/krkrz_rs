@@ -244,7 +244,7 @@ impl Vm {
                 Value::Integer(end_units as i64),
             )?;
         }
-        if let Some(class) = self.globals.get("RegExp").cloned() {
+        if let Some(class) = self.global("RegExp") {
             self.set_member(&class, &Value::string("lastRegExp"), receiver.clone())?;
         }
         if method == RegExpMethod::Test {

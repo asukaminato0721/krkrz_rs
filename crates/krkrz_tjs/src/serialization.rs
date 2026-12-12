@@ -1,7 +1,7 @@
 //! Native saveStruct and the older saveStruct plugin shipped in PackinOne.
 use crate::{
     Host, ReadOnlyData, Value, Vm,
-    object::{NativeTarget, ObjectKind},
+    object::{BuiltinFn, ObjectKind},
     unsupported,
     value::TjsString,
 };
@@ -9,59 +9,65 @@ use anyhow::{Context, Result, ensure};
 
 impl Vm {
     pub(crate) fn register_serialization(&mut self, plugin: bool) -> Result<()> {
-        for class in ["Array", "Dictionary"] {
-            let receiver = self.globals[class].clone();
+        for (class, is_array) in [("Array", true), ("Dictionary", false)] {
+            let receiver = self
+                .global(class)
+                .with_context(|| format!("{class} class is missing"))?;
             let receiver_id = self.object_id(&receiver)?;
-            let methods: &[&str] = if plugin {
-                if class == "Array" {
+            let methods: &[&'static str] = if plugin {
+                if is_array {
                     &["save2", "saveStruct2", "toStructString"]
                 } else {
                     &["saveStruct2", "toStructString"]
                 }
-            } else if class == "Array" {
+            } else if is_array {
                 &["save", "load", "saveStruct"]
             } else {
                 &["saveStruct"]
             };
-            for method in methods {
-                let value = self.allocate(ObjectKind::Native(NativeTarget::from_name(&format!(
-                    "Serialization.{class}.{method}"
-                ))))?;
-                let id = self.object_id(&value)?;
-                self.objects[id].native_static = class == "Dictionary";
-                let flags = if class == "Dictionary" {
-                    crate::scripts_ex::HIDDEN | crate::scripts_ex::STATIC
-                } else {
-                    0
-                };
-                self.set_member_key(receiver_id, TjsString::from_str_value(method), value, flags)?;
+            let flags = if is_array {
+                0
+            } else {
+                crate::scripts_ex::HIDDEN | crate::scripts_ex::STATIC
+            };
+            for &method in methods {
+                self.register_builtin(
+                    receiver_id,
+                    method,
+                    BuiltinFn::Serialization {
+                        array: is_array,
+                        method,
+                    },
+                    flags,
+                    !is_array,
+                )?;
             }
         }
         Ok(())
     }
+
     pub fn register_save_struct(&mut self) -> Result<()> {
         self.register_serialization(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn serialization_call(
         &mut self,
-        name: &str,
+        is_array_class: bool,
+        method: &str,
         receiver: &Value,
         args: &[Value],
         host: &mut impl Host,
         budget: &mut u64,
         needed: bool,
     ) -> Result<Value> {
-        let (class, method) = name
-            .split_once('.')
-            .context("invalid serialization method")?;
         if method == "toStructString" && !needed {
             return Ok(Value::Void);
         }
         let id = self.object_id(receiver)?;
-        let array = matches!(self.objects[id].kind, ObjectKind::Array { .. });
+        let array = matches!(self.objects[id].kind, ObjectKind::Array(_));
         let core = matches!(method, "save" | "load" | "saveStruct");
-        if class == "Array" {
+        if is_array_class {
             ensure!(array, "Array native instance required");
         } else if core {
             ensure!(
@@ -71,7 +77,7 @@ impl Vm {
         }
         let arg = |i| {
             args.get(i)
-                .with_context(|| format!("{name}: missing argument {i}"))
+                .with_context(|| format!("{method}: missing argument {i}"))
         };
         let result = Value::bound_object(id);
         if method == "load" {
@@ -102,11 +108,7 @@ impl Vm {
             if start < end {
                 items.push(Value::from_utf16(&content[start..end]));
             }
-            if let ObjectKind::Array {
-                items: target_items,
-                ..
-            } = &mut self.objects[id].kind
-            {
+            if let ObjectKind::Array(target_items) = &mut self.objects[id].kind {
                 *target_items = items;
             }
             return Ok(result);
@@ -128,7 +130,7 @@ impl Vm {
             budget,
         };
         if method == "save" || method == "save2" {
-            let ObjectKind::Array { items, .. } = &self.objects[id].kind else {
+            let ObjectKind::Array(items) = &self.objects[id].kind else {
                 unreachable!()
             };
             for item in items {
@@ -148,7 +150,7 @@ impl Vm {
                 writer.text(newline);
             }
         } else {
-            writer.object(self, id, 0, class == "Array")?;
+            writer.object(self, id, 0, is_array_class)?;
         }
         writer.check_limit()?;
         let units = Value::from_utf16(writer.units);
@@ -239,7 +241,7 @@ impl Writer<'_> {
         }
         self.text("\"");
     }
-    fn value(&mut self, vm: &Vm, value: &Value, indent: usize) -> Result<()> {
+    fn value(&mut self, vm: &mut Vm, value: &Value, indent: usize) -> Result<()> {
         self.charge()?;
         match value {
             Value::Void => self.text("void"),
@@ -289,22 +291,16 @@ impl Writer<'_> {
                     reference.object()
                 };
                 if let Some(id) = id {
+                    let is_array = matches!(vm.objects[id].kind, ObjectKind::Array(_));
                     if self.core
                         && !matches!(
                             vm.objects[id].kind,
-                            ObjectKind::Array { .. } | ObjectKind::Dictionary
+                            ObjectKind::Array(_) | ObjectKind::Dictionary
                         )
                     {
-                        // Native saves discard non-container object identities. Pointer
-                        // comments are diagnostic and cannot be portable across engines.
                         self.text("null /* non-container object */");
                     } else {
-                        self.object(
-                            vm,
-                            id,
-                            indent,
-                            matches!(vm.objects[id].kind, ObjectKind::Array { .. }),
-                        )?;
+                        self.object(vm, id, indent, is_array)?;
                     }
                 } else {
                     self.text("null");
@@ -313,12 +309,13 @@ impl Writer<'_> {
         }
         Ok(())
     }
-    fn object(&mut self, vm: &Vm, id: usize, indent: usize, array: bool) -> Result<()> {
+    fn object(&mut self, vm: &mut Vm, id: usize, indent: usize, array: bool) -> Result<()> {
         self.charge()?;
         if let ObjectKind::ReadOnly(view) = &vm.objects[id].kind {
             view.check()?;
             ensure!(vm.objects[id].valid, "invalid native data view");
-            return self.readonly(vm, &view.data, indent);
+            let data = view.data.clone();
+            return self.readonly(vm, &data, indent);
         }
         if self.stack.contains(&id) {
             if self.core {
@@ -338,7 +335,7 @@ impl Writer<'_> {
             self.text(self.newline);
         }
         let entries: Vec<(Option<TjsString>, Value)> = if array {
-            let ObjectKind::Array { items, .. } = &vm.objects[id].kind else {
+            let ObjectKind::Array(items) = &vm.objects[id].kind else {
                 unreachable!()
             };
             items.iter().map(|item| (None, item.clone())).collect()
@@ -347,13 +344,14 @@ impl Writer<'_> {
                 id != 0,
                 "global-object serialization requires complete global enumeration"
             );
+            vm.materialize_template(id);
             vm.objects[id]
                 .members_ref()
                 .map(|table| {
                     table
                         .iter_entries()
                         .filter(|entry| entry.flags & crate::scripts_ex::HIDDEN == 0)
-                        .map(|entry| (Some(entry.key.clone()), entry.value.clone()))
+                        .map(|entry| (Some(entry.key.text.clone()), entry.value.clone()))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -385,7 +383,7 @@ impl Writer<'_> {
         Ok(())
     }
 
-    fn readonly(&mut self, vm: &Vm, data: &ReadOnlyData, indent: usize) -> Result<()> {
+    fn readonly(&mut self, vm: &mut Vm, data: &ReadOnlyData, indent: usize) -> Result<()> {
         self.charge()?;
         ensure!(indent < 128, "serialization nesting limit exceeded");
         match data {

@@ -141,7 +141,7 @@ fn bound(id: usize) -> Value {
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     crate::plugins::declare_class(vm, "KAGParser")?;
-    let class = vm.globals["KAGParser"].clone();
+    let class = vm.global("KAGParser").expect("KAGParser class is missing");
     for key in [
         "curLine",
         "curPos",

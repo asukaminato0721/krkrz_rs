@@ -2,7 +2,7 @@ use krkrz_tjs::{Value, Vm, VmAbort, compile};
 
 fn run(input: Vec<u16>, source: &str, mut budget: u64) -> anyhow::Result<Value> {
     let mut vm = Vm::default();
-    vm.globals.insert("input".into(), Value::from_utf16(input));
+    vm.set_global("input", Value::from_utf16(input));
     vm.execute(&compile("escape-test", source)?, &mut (), &mut budget)
 }
 

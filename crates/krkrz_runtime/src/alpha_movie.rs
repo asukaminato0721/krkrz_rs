@@ -70,7 +70,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
                 .as_deref(),
         )?;
     }
-    vm.globals.insert("AlphaMovie".into(), class);
+    vm.set_global("AlphaMovie", class);
     Ok(())
 }
 impl Services {

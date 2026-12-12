@@ -104,7 +104,7 @@ impl State {
                 vm.register_native_static_value(&root, &name, class)?;
             }
         }
-        vm.globals.insert("WIN32Dialog".into(), root);
+        vm.set_global("WIN32Dialog", root);
         self.links.insert(spelling.into());
         Ok(())
     }

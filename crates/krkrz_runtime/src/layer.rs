@@ -157,7 +157,7 @@ impl Default for Layer {
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     crate::plugins::declare_class(vm, "Layer")?;
-    let class = vm.globals["Layer"].clone();
+    let class = vm.global("Layer").expect("Layer class is missing");
     for key in [
         "children",
         "window",
@@ -1053,7 +1053,7 @@ impl Services {
                 if let Some(font) = &self.layers[&id].font {
                     return Ok(font.clone());
                 }
-                let class = vm.globals["Font"].clone();
+                let class = vm.global("Font").expect("Font class is missing");
                 let font = vm.construct(&class, &[], self, budget)?;
                 self.layers
                     .get_mut(&id)

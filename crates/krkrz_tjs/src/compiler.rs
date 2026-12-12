@@ -2,11 +2,12 @@ use crate::{
     Argument, BinaryOp, Class, Function, Op, Program, Property, UnaryOp, Value,
     lexer::{Kind, Token, lex_with_preprocessor},
     unsupported,
-    value::TjsString,
-    vm::{LineCol, NameKey, SharedArc, SharedStr},
+    value::HashedKey,
+    vm::LineCol,
 };
 use anyhow::{Result, bail, ensure};
 use krkrz_core::SourceLocation;
+use std::sync::Arc;
 
 #[derive(Clone, Debug)]
 enum Expr {
@@ -146,6 +147,21 @@ impl Compiler {
         }
     }
 
+    fn with_temp_regs<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let saved = self.next_reg;
+        let result = f(self);
+        self.next_reg = saved;
+        result
+    }
+
+    fn check_program_limits(program: &Program) -> Result<()> {
+        ensure!(
+            program.registers <= 1_000_000 && program.code.len() <= 1_000_000,
+            "TJS program exceeds limit"
+        );
+        Ok(())
+    }
+
     fn emit(&mut self, op: Op, at: &SourceLocation) -> usize {
         let i = self.program.code.len();
         self.program.code.push(op);
@@ -222,7 +238,7 @@ impl Compiler {
             }
         }
         ensure!(self.is("{"), "expected function body");
-        let program = Program::new(self.program.storage.clone(), parameters.len());
+        let program = Program::new(Arc::clone(&self.program.storage), parameters.len());
         let parent = std::mem::replace(&mut self.program, program);
         let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
         let loops = std::mem::take(&mut self.loops);
@@ -249,26 +265,27 @@ impl Compiler {
                     .is_some_and(|(parameter, ..)| *parameter == index)
                 {
                     let (_, expression, at) = defaults.next().unwrap();
-                    let saved = self.next_reg;
-                    let input = self.compile_expr(
-                        Expr::Binary(
-                            "===".into(),
-                            Box::new(Expr::Name(param_name.clone())),
-                            Box::new(Expr::Value(Value::Void)),
-                        ),
-                        &at,
-                    )?;
-                    let end = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-                    self.compile_discard(
-                        Expr::Assign(
-                            Box::new(Expr::Name(param_name.clone())),
-                            "=".into(),
-                            Box::new(expression),
-                        ),
-                        &at,
-                    )?;
-                    self.patch(end);
-                    self.next_reg = saved;
+                    self.with_temp_regs(|c| {
+                        let input = c.compile_expr(
+                            Expr::Binary(
+                                "===".into(),
+                                Box::new(Expr::Name(param_name.clone())),
+                                Box::new(Expr::Value(Value::Void)),
+                            ),
+                            &at,
+                        )?;
+                        let end = c.emit(Op::JumpUnless { input, target: 0 }, &at);
+                        c.compile_discard(
+                            Expr::Assign(
+                                Box::new(Expr::Name(param_name.clone())),
+                                "=".into(),
+                                Box::new(expression),
+                            ),
+                            &at,
+                        )?;
+                        c.patch(end);
+                        Ok(())
+                    })?;
                 }
             }
             if let Some(rest_name) = &rest {
@@ -297,6 +314,7 @@ impl Compiler {
         self.unnamed_arguments = parent_unnamed;
         self.top_level = parent_top_level;
         result?;
+        Self::check_program_limits(&program)?;
         Ok(Function {
             name,
             parameters,
@@ -615,7 +633,7 @@ impl Compiler {
                     self.emit(
                         Op::Load {
                             out,
-                            name: NameKey::new(&name),
+                            name: HashedKey::from_str(&name),
                             optional,
                             raw,
                         },
@@ -632,7 +650,7 @@ impl Compiler {
                         Op::GetConst {
                             out,
                             object,
-                            key: key_str,
+                            key: HashedKey::from_tjs_string(key_str),
                             optional,
                             raw,
                         },
@@ -691,10 +709,7 @@ impl Compiler {
     }
 
     fn compile_discard(&mut self, e: Expr, at: &SourceLocation) -> Result<()> {
-        let saved = self.next_reg;
-        let result = self.compile_discard_inner(e, at);
-        self.next_reg = saved;
-        result
+        self.with_temp_regs(|c| c.compile_discard_inner(e, at))
     }
 
     fn compile_discard_inner(&mut self, e: Expr, at: &SourceLocation) -> Result<()> {
@@ -769,6 +784,7 @@ impl Compiler {
                 static NEXT_LITERAL: std::sync::atomic::AtomicU64 =
                     std::sync::atomic::AtomicU64::new(1);
                 let literal = constant_literal(*value)?;
+                literal.validate(0)?;
                 let identity = NEXT_LITERAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.emit(
                     Op::ConstantObject {
@@ -806,7 +822,7 @@ impl Compiler {
                 self.emit(
                     Op::Function {
                         out,
-                        function: SharedArc::new(*function),
+                        function: Arc::new(*function),
                     },
                     at,
                 );
@@ -869,7 +885,7 @@ impl Compiler {
                         self.emit(
                             Op::DeleteName {
                                 out,
-                                name: NameKey::new(&name),
+                                name: HashedKey::from_str(&name),
                             },
                             at,
                         );
@@ -954,7 +970,7 @@ impl Compiler {
                             Op::CallMethod {
                                 out,
                                 object,
-                                method: NameKey::from_tjs_string(method_name),
+                                method: HashedKey::from_tjs_string(method_name),
                                 args: compiled_args,
                                 result_needed: true,
                             },
@@ -968,7 +984,7 @@ impl Compiler {
                                 Op::GetConst {
                                     out: callee_reg,
                                     object,
-                                    key: key_str,
+                                    key: HashedKey::from_tjs_string(key_str),
                                     optional: false,
                                     raw: false,
                                 },
@@ -1058,13 +1074,17 @@ impl Compiler {
                 if let Some(local_reg) = self.resolve_local(&name) {
                     Ok(Target::Local(local_reg))
                 } else {
-                    Ok(Target::Name(NameKey::new(&name), false))
+                    Ok(Target::Name(HashedKey::from_str(&name), false))
                 }
             }
             Expr::Member(object, key) => {
                 let obj_reg = self.compile_expr(*object, at)?;
                 if let Expr::Value(Value::String(key_str)) = *key {
-                    Ok(Target::MemberConst(obj_reg, key_str, false))
+                    Ok(Target::MemberConst(
+                        obj_reg,
+                        HashedKey::from_tjs_string(key_str),
+                        false,
+                    ))
                 } else {
                     Ok(Target::Member(obj_reg, self.compile_expr(*key, at)?, false))
                 }
@@ -1146,7 +1166,7 @@ impl Compiler {
         if self.lexical_scopes.is_empty() {
             self.emit(
                 Op::Declare {
-                    name: NameKey::new(&name),
+                    name: HashedKey::from_str(&name),
                     input,
                 },
                 at,
@@ -1168,6 +1188,37 @@ impl Compiler {
         }
     }
 
+    fn emit_declaration(
+        &mut self,
+        name: String,
+        bind_context: bool,
+        build: impl FnOnce(&mut Self, usize),
+        at: &SourceLocation,
+    ) {
+        if self.top_level {
+            let start = self.program.code.len();
+            let saved = self.next_reg;
+            let out = self.reg();
+            build(self, out);
+            if bind_context {
+                self.bind_top_level_declaration(out, at);
+            }
+            self.emit(
+                Op::Declare {
+                    name: HashedKey::from_str(&name),
+                    input: out,
+                },
+                at,
+            );
+            self.next_reg = saved;
+            self.hoist_declaration(start);
+        } else {
+            let out = self.reg();
+            build(self, out);
+            self.declare_binding(name, out, at);
+        }
+    }
+
     fn variables(&mut self, at: &SourceLocation) -> Result<()> {
         let mut more = true;
         while more {
@@ -1178,42 +1229,45 @@ impl Compiler {
                 Expr::Value(Value::Void)
             };
             if self.lexical_scopes.is_empty() {
-                let saved = self.next_reg;
-                let input = self.compile_expr(e, at)?;
-                self.emit(
-                    Op::Declare {
-                        name: NameKey::new(&name),
-                        input,
-                    },
-                    at,
-                );
-                self.next_reg = saved;
+                self.with_temp_regs(|c| {
+                    let input = c.compile_expr(e, at)?;
+                    c.emit(
+                        Op::Declare {
+                            name: HashedKey::from_str(&name),
+                            input,
+                        },
+                        at,
+                    );
+                    Ok(())
+                })?;
             } else if let Some(existing) = self.current_scope_local(&name) {
-                let saved = self.next_reg;
-                let input = self.compile_expr(e, at)?;
-                self.emit(
-                    Op::Move {
-                        out: existing,
-                        input,
-                    },
-                    at,
-                );
-                self.next_reg = saved;
+                self.with_temp_regs(|c| {
+                    let input = c.compile_expr(e, at)?;
+                    c.emit(
+                        Op::Move {
+                            out: existing,
+                            input,
+                        },
+                        at,
+                    );
+                    Ok(())
+                })?;
             } else {
                 // Reserve the local register before compiling `e` so temps used by
                 // `e` sit above `local_reg` and are immediately reclaimed, while
                 // `name` is not yet visible in scope (matching `var x = x + 1`).
                 let local_reg = self.reg();
-                let saved = self.next_reg;
-                let input = self.compile_expr(e, at)?;
-                self.emit(
-                    Op::Move {
-                        out: local_reg,
-                        input,
-                    },
-                    at,
-                );
-                self.next_reg = saved;
+                self.with_temp_regs(|c| {
+                    let input = c.compile_expr(e, at)?;
+                    c.emit(
+                        Op::Move {
+                            out: local_reg,
+                            input,
+                        },
+                        at,
+                    );
+                    Ok(())
+                })?;
                 if let Some(scope) = self.lexical_scopes.last_mut() {
                     scope.bindings.push((name, local_reg));
                 }
@@ -1364,7 +1418,7 @@ impl Compiler {
             let mut more_bases = true;
             while more_bases {
                 let base = self.expression(0)?;
-                let program = Program::new(self.program.storage.clone(), 0);
+                let program = Program::new(Arc::clone(&self.program.storage), 0);
                 let parent = std::mem::replace(&mut self.program, program);
                 let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
                 let parent_scopes = std::mem::take(&mut self.lexical_scopes);
@@ -1376,12 +1430,13 @@ impl Compiler {
                 self.next_reg = parent_next_reg;
                 self.lexical_scopes = parent_scopes;
                 result?;
+                Self::check_program_limits(&program)?;
                 bases.push(program);
                 more_bases = self.eat(",");
             }
         }
         self.expect("{")?;
-        let initializer = Program::new(self.program.storage.clone(), 0);
+        let initializer = Program::new(Arc::clone(&self.program.storage), 0);
         let parent = std::mem::replace(&mut self.program, initializer);
         let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
         let parent_top_level = std::mem::replace(&mut self.top_level, false);
@@ -1434,36 +1489,22 @@ impl Compiler {
                 .any(|op| matches!(op, Op::LoadSuper { .. })),
             "super is not available in a class initializer"
         );
+        Self::check_program_limits(&initializer)?;
         definition.initializer = Some(initializer);
-        if self.top_level {
-            let saved = self.next_reg;
-            let out = self.reg();
-            self.emit(
-                Op::Class {
-                    out,
-                    definition: SharedArc::new(definition),
-                },
-                at,
-            );
-            self.emit(
-                Op::Declare {
-                    name: NameKey::new(&name),
-                    input: out,
-                },
-                at,
-            );
-            self.next_reg = saved;
-        } else {
-            let out = self.reg();
-            self.emit(
-                Op::Class {
-                    out,
-                    definition: SharedArc::new(definition),
-                },
-                at,
-            );
-            self.declare_binding(name, out, at);
-        }
+        self.emit_declaration(
+            name,
+            false,
+            |c, out| {
+                c.emit(
+                    Op::Class {
+                        out,
+                        definition: Arc::new(definition),
+                    },
+                    at,
+                );
+            },
+            at,
+        );
         Ok(())
     }
 
@@ -1511,46 +1552,25 @@ impl Compiler {
             return Ok(());
         }
         if self.eat("class") {
-            let start = self.program.code.len();
-            self.class(&at)?;
-            self.hoist_declaration(start);
-            return Ok(());
+            return self.class(&at);
         }
         if self.eat("property") {
             let definition = self.property()?;
             let name = definition.name.clone();
-            let start = self.program.code.len();
-            if self.top_level {
-                let saved = self.next_reg;
-                let out = self.reg();
-                self.emit(
-                    Op::Property {
-                        out,
-                        definition: SharedArc::new(definition),
-                    },
-                    &at,
-                );
-                self.bind_top_level_declaration(out, &at);
-                self.emit(
-                    Op::Declare {
-                        name: NameKey::new(&name),
-                        input: out,
-                    },
-                    &at,
-                );
-                self.next_reg = saved;
-                self.hoist_declaration(start);
-            } else {
-                let out = self.reg();
-                self.emit(
-                    Op::Property {
-                        out,
-                        definition: SharedArc::new(definition),
-                    },
-                    &at,
-                );
-                self.declare_binding(name, out, &at);
-            }
+            self.emit_declaration(
+                name,
+                true,
+                |c, out| {
+                    c.emit(
+                        Op::Property {
+                            out,
+                            definition: Arc::new(definition),
+                        },
+                        &at,
+                    );
+                },
+                &at,
+            );
             return Ok(());
         }
         if self.eat("var") || self.eat("const") {
@@ -1560,24 +1580,20 @@ impl Compiler {
         if self.eat("function") {
             let name = self.name()?;
             let function = self.function(name.clone())?;
-            let start = self.program.code.len();
-            if self.top_level {
-                let saved = self.next_reg;
-                let input = self.compile_expr(Expr::Function(Box::new(function)), &at)?;
-                self.bind_top_level_declaration(input, &at);
-                self.emit(
-                    Op::Declare {
-                        name: NameKey::new(&name),
-                        input,
-                    },
-                    &at,
-                );
-                self.next_reg = saved;
-                self.hoist_declaration(start);
-            } else {
-                let input = self.compile_expr(Expr::Function(Box::new(function)), &at)?;
-                self.declare_binding(name, input, &at);
-            }
+            self.emit_declaration(
+                name,
+                true,
+                |c, out| {
+                    c.emit(
+                        Op::Function {
+                            out,
+                            function: Arc::new(function),
+                        },
+                        &at,
+                    );
+                },
+                &at,
+            );
             return Ok(());
         }
         if self.eat("try") {
@@ -1796,9 +1812,9 @@ impl Compiler {
 
 enum Target {
     Local(usize),
-    Name(NameKey, bool),
+    Name(HashedKey, bool),
     Member(usize, usize, bool),
-    MemberConst(usize, TjsString, bool),
+    MemberConst(usize, HashedKey, bool),
     Property(usize),
 }
 
@@ -1811,7 +1827,7 @@ pub fn compile_with_preprocessor(
     let mut c = Compiler {
         tokens: lex_with_preprocessor(storage, source, state)?,
         pos: 0,
-        program: Program::new(SharedStr::new(storage), 0),
+        program: Program::new(Arc::from(storage), 0),
         next_reg: 0,
         depth: 0,
         expr_nodes: 0,
@@ -1872,8 +1888,7 @@ pub fn compile_with_preprocessor(
         c.program.code = decl_code;
         c.program.locations = decl_locs;
     }
-    c.program.validate()?;
-    c.program.mark_validated();
+    Compiler::check_program_limits(&c.program)?;
     Ok(c.program)
 }
 
@@ -2046,6 +2061,42 @@ mod tests {
         assert_eq!(
             vm.execute(&empty_catch, &mut (), &mut 10_000).unwrap(),
             Value::Void
+        );
+    }
+
+    #[test]
+    fn instance_cow_template_shares_base_members_and_isolates_mutations() {
+        let mut vm = Vm::default();
+        vm.register_scripts_ex().unwrap();
+        let p = compile(
+            "instance-cow",
+            r#"
+            class Base {
+                var baseVal = 10;
+                function f() { return baseVal + 1; }
+                function g() { return 100; }
+                property prop {
+                    getter() { return baseVal * 2; }
+                    setter(v) { baseVal = v; }
+                }
+            }
+            class Sub extends Base {
+                var subVal = 5;
+                function g() { return super.g() + subVal; }
+            }
+            var a = new Base();
+            var b = new Base();
+            var s = new Sub();
+            a.prop = 20;
+            delete a.g;
+            var keys = Scripts.getObjectKeys(b);
+            return [a.f(), b.f(), a.prop, b.prop, typeof a.g, b.g(), s.f(), s.g(), keys.find("f") >= 0].join(",");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            vm.execute(&p, &mut (), &mut 100_000).unwrap(),
+            Value::string("21,11,40,20,undefined,100,11,105,1")
         );
     }
 }

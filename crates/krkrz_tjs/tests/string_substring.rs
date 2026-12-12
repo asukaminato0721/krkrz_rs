@@ -40,8 +40,7 @@ fn substring_and_substr_use_the_same_start_and_count() {
 #[test]
 fn substring_counts_utf16_units_and_checks_argument_count() {
     let mut vm = Vm::default();
-    vm.globals
-        .insert("input".into(), Value::from_utf16(vec![65, 0xd83d, 0xde00, 66]));
+    vm.set_global("input", Value::from_utf16(vec![65, 0xd83d, 0xde00, 66]));
     assert_eq!(
         vm.execute(
             &compile("UTF-16 substring", "return input.substring(1,1);").unwrap(),
