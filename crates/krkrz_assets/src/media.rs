@@ -14,7 +14,43 @@ mod indexed;
 mod metadata;
 pub use indexed::IndexedImage;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngColor {
+    Rgba,
+    Rgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JpegQuality(u8);
+
+impl JpegQuality {
+    pub const DEFAULT: Self = Self(90);
+
+    pub fn clamped(quality: u32) -> Self {
+        Self(quality.clamp(1, 100) as u8)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl Image {
+    fn validate_rgba(&self) -> Result<()> {
+        ensure!(
+            self.rgba.len() == self.width as usize * self.height as usize * 4,
+            "invalid RGBA image size"
+        );
+        Ok(())
+    }
+    fn rgb_bytes(&self) -> Vec<u8> {
+        self.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| p[..3].iter().copied())
+            .collect()
+    }
     pub fn metadata(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
         metadata::metadata(bytes)
     }
@@ -40,11 +76,45 @@ impl Image {
             rgba: decoded.into_raw(),
         })
     }
+    pub fn encode_png(&self, color: PngColor) -> Result<Vec<u8>> {
+        self.validate_rgba()?;
+        use image::ImageEncoder;
+        let mut output = Vec::new();
+        match color {
+            PngColor::Rgba => {
+                image::codecs::png::PngEncoder::new(&mut output).write_image(
+                    &self.rgba,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            }
+            PngColor::Rgb => {
+                let rgb = self.rgb_bytes();
+                image::codecs::png::PngEncoder::new(&mut output).write_image(
+                    &rgb,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgb8,
+                )?;
+            }
+        }
+        Ok(output)
+    }
+    pub fn encode_jpeg(&self, quality: JpegQuality) -> Result<Vec<u8>> {
+        self.validate_rgba()?;
+        let rgb = self.rgb_bytes();
+        let mut output = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality.get()).encode(
+            &rgb,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        Ok(output)
+    }
     pub fn write_png(&self, path: &std::path::Path) -> Result<()> {
-        ensure!(
-            self.rgba.len() == self.width as usize * self.height as usize * 4,
-            "invalid RGBA image size"
-        );
+        self.validate_rgba()?;
         // Caller chooses an output; refuse to overwrite any existing file.
         let file = std::fs::OpenOptions::new()
             .write(true)

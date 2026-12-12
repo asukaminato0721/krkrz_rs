@@ -1,4 +1,4 @@
-//! Shared storage names, limits, diagnostics, and deterministic host input.
+//! Shared storage names, limits, and diagnostics.
 mod project;
 pub use project::project_executable;
 
@@ -97,18 +97,6 @@ pub struct SourceLocation {
     pub storage: String,
     pub line: usize,
     pub column: usize,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct InputEvent {
-    pub time_ms: u64,
-    pub action: InputAction,
-}
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InputAction {
-    Advance,
-    Pointer { x: i32, y: i32, pressed: bool },
-    Key { code: String, pressed: bool },
 }
 
 #[cfg(test)]

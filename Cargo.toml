@@ -13,7 +13,6 @@ anyhow = "1"
 async-executor = "1.14"
 audioadapter-buffers = "5.2"
 bitstream-io = "4.10"
-byteorder = "1"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0"
@@ -27,7 +26,6 @@ fontdb = "0.24"
 gilrs = "0.11.2"
 hound = "3.5.1"
 image = { version = "0.25.10", default-features = false }
-imageproc = { version = "0.27.0", default-features = false }
 jiff = "1"
 krkrz_assets = { path = "crates/krkrz_assets" }
 krkrz_core = { path = "crates/krkrz_core" }

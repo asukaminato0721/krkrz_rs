@@ -8,7 +8,6 @@ description = "Rust MPEG-1/2 decoder vendored from siglus_rs"
 [dependencies]
 thiserror.workspace = true
 log.workspace = true
-byteorder.workspace = true
 symphonia.workspace = true
 oxideav-ac3.workspace = true
 oxideav-core.workspace = true

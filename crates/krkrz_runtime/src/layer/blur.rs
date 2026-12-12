@@ -1,7 +1,44 @@
-//! Box blur using imageproc summed-area tables and clipped neighborhoods.
+//! Box blur using summed-area tables and clipped neighborhoods.
 use super::*;
-use image::{GrayImage, Luma};
-use imageproc::integral_image::{integral_image, sum_image_pixels};
+
+struct SummedAreaTable {
+    stride: usize,
+    width: usize,
+    height: usize,
+    prefix: Vec<u64>,
+}
+
+impl SummedAreaTable {
+    fn from_fn(width: usize, height: usize, mut sample: impl FnMut(usize, usize) -> u8) -> Self {
+        let stride = width + 1;
+        let mut prefix = vec![0u64; stride * (height + 1)];
+        for y in 0..height {
+            let prev_row = y * stride;
+            let curr_row = (y + 1) * stride;
+            let mut row_sum = 0u64;
+            for x in 0..width {
+                row_sum += u64::from(sample(x, y));
+                prefix[curr_row + x + 1] = prefix[prev_row + x + 1] + row_sum;
+            }
+        }
+        Self {
+            stride,
+            width,
+            height,
+            prefix,
+        }
+    }
+
+    fn rect_sum(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+        debug_assert!(x0 <= x1 && x1 <= self.width);
+        debug_assert!(y0 <= y1 && y1 <= self.height);
+        let top = y0 * self.stride;
+        let bottom = y1 * self.stride;
+        self.prefix[bottom + x1] + self.prefix[top + x0]
+            - self.prefix[top + x1]
+            - self.prefix[bottom + x0]
+    }
+}
 
 impl Services {
     pub(super) fn layer_box_blur(
@@ -36,7 +73,7 @@ impl Services {
         let (columns, rows) = (end - start, last - first);
         let pixels = (right - left) * (bottom - top);
         ensure!(
-            (columns + 1) * (rows + 1) * 8 + columns * rows + pixels * 4 <= MAX_LAYER_IMAGE_BYTES,
+            (columns + 1) * (rows + 1) * 8 + pixels * 4 <= MAX_LAYER_IMAGE_BYTES,
             "Layer.doBoxBlur temporary memory limit exceeded"
         );
         *budget = budget
@@ -44,19 +81,17 @@ impl Services {
             .ok_or_else(|| unsupported("Layer.doBoxBlur execution budget exceeded"))?;
         let alpha = layer.draw_face() == 0;
         let mut output = vec![0; pixels * 4];
-        // One channel at a time bounds table memory. imageproc owns the running
-        // sum algorithm; this adapter supplies alpha semantics and clipped edges.
+        // One channel at a time bounds table memory; clipped edges use only available pixels.
         for channel in 0..4 {
-            let input = GrayImage::from_fn(columns as u32, rows as u32, |x, y| {
-                let pos = (((first + y as usize) * width) + start + x as usize) * 4;
+            let table = SummedAreaTable::from_fn(columns, rows, |x, y| {
+                let pos = (((first + y) * width) + start + x) * 4;
                 let mut value = source.rgba[pos + channel] as u32;
                 if alpha && channel != 3 {
                     let a = source.rgba[pos + 3] as u32;
                     value = (value * (a + (a >> 7))) >> 8;
                 }
-                Luma([value as u8])
+                value as u8
             });
-            let integral = integral_image::<_, u64>(&input);
             for y in top..bottom {
                 for x in left..right {
                     let l = x.saturating_sub(rx);
@@ -64,13 +99,7 @@ impl Services {
                     let t = y.saturating_sub(ry);
                     let b = (y + ry + 1).min(height);
                     let count = ((r - l) * (b - t)) as u64;
-                    let sum = sum_image_pixels(
-                        &integral,
-                        (l - start) as u32,
-                        (t - first) as u32,
-                        (r - start - 1) as u32,
-                        (b - first - 1) as u32,
-                    )[0];
+                    let sum = table.rect_sum(l - start, t - first, r - start, b - first);
                     output[((y - top) * (right - left) + x - left) * 4 + channel] =
                         ((sum + count / 2) / count) as u8;
                 }

@@ -1,8 +1,8 @@
 //! Native BMP headers and ordered palette dithering from GraphicsLoaderIntf.cpp
-//! and tvpgl.c. PNG/JPEG use the image codecs. Writes use the save overlay or
-//! the exact destination explicitly chosen in a save dialog.
+//! and tvpgl.c. PNG/JPEG encoding delegates to krkrz_assets::media. Writes use
+//! the save overlay or the exact destination explicitly chosen in a save dialog.
 use super::*;
-use image::ImageEncoder;
+use krkrz_assets::media::{JpegQuality, PngColor};
 
 fn dither(pixel: &[u8], x: usize, y: usize) -> u8 {
     const MATRIX: [[u8; 4]; 4] = [[0, 12, 2, 14], [8, 4, 10, 6], [3, 15, 1, 13], [11, 7, 9, 5]];
@@ -101,53 +101,27 @@ impl Services {
             .ok_or_else(|| unsupported("saveLayerImage execution budget exceeded"))?;
         let output = if is_bmp {
             bmp(image, bytes)
-        } else {
-            let mut output = Vec::new();
-            if is_png && mode != "png24" {
-                image::codecs::png::PngEncoder::new(&mut output).write_image(
-                    &image.rgba,
-                    image.width,
-                    image.height,
-                    image::ExtendedColorType::Rgba8,
-                )?;
+        } else if is_png {
+            let color = if mode == "png24" {
+                PngColor::Rgb
             } else {
-                let rgb: Vec<u8> = image
-                    .rgba
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|p| p[..3].iter().copied())
-                    .collect();
-                if is_png {
-                    image::codecs::png::PngEncoder::new(&mut output).write_image(
-                        &rgb,
-                        image.width,
-                        image.height,
-                        image::ExtendedColorType::Rgb8,
-                    )?;
-                } else {
-                    let quality =
-                        mode.strip_prefix("jpg")
-                            .filter(|s| !s.is_empty())
-                            .map_or(90, |suffix| {
-                                let n = suffix
-                                    .bytes()
-                                    .filter(u8::is_ascii_digit)
-                                    .fold(0u32, |n, c| {
-                                        n.saturating_mul(10).saturating_add((c - b'0') as u32)
-                                    });
-                                if n == 0 { 10 } else { n.min(100) as u8 }
-                            });
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality)
-                        .encode(
-                            &rgb,
-                            image.width,
-                            image.height,
-                            image::ExtendedColorType::Rgb8,
-                        )?;
-                }
-            }
-            output
+                PngColor::Rgba
+            };
+            image.encode_png(color)?
+        } else {
+            let quality = mode
+                .strip_prefix("jpg")
+                .filter(|s| !s.is_empty())
+                .map_or(JpegQuality::DEFAULT, |suffix| {
+                    let n = suffix
+                        .bytes()
+                        .filter(u8::is_ascii_digit)
+                        .fold(0u32, |n, c| {
+                            n.saturating_mul(10).saturating_add((c - b'0') as u32)
+                        });
+                    JpegQuality::clamped(if n == 0 { 10 } else { n })
+                });
+            image.encode_jpeg(quality)?
         };
         crate::save_storage::write(&path, &output, None)?;
         self.image_cache.clear();

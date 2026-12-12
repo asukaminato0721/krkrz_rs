@@ -139,11 +139,11 @@ fn png_and_jpeg_exports_preserve_dimensions_color_and_png_alpha() {
         s.evaluate(&format!("s.saveLayerImage(options.name,'{mode}')"))
             .unwrap();
         let bytes = std::fs::read(external.path().join(name)).unwrap();
-        let image = image::load_from_memory(&bytes).unwrap().to_rgba8();
-        assert_eq!(image.dimensions(), (8, 8));
-        for pixel in image.pixels() {
+        let image = krkrz_assets::media::Image::decode(&bytes).unwrap();
+        assert_eq!((image.width, image.height), (8, 8));
+        for pixel in image.rgba.as_chunks::<4>().0 {
             assert_eq!(pixel[3], alpha);
-            for (actual, expected) in pixel.0[..3].iter().zip([0x12, 0x34, 0x56]) {
+            for (actual, expected) in pixel[..3].iter().zip([0x12, 0x34, 0x56]) {
                 assert!(actual.abs_diff(expected) <= if extension == "jpg" { 3 } else { 0 });
             }
         }
