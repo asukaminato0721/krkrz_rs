@@ -72,17 +72,14 @@ fn script_cursor_moves_update_hover_after_focus_and_use_client_coordinates() {
 
 #[test]
 fn image_cursors_are_cached_inherited_and_preserved_after_load_failure() {
-    use image::ImageEncoder;
     let (project, _save, mut s, window) = session(SETUP);
-    let mut png = Vec::new();
-    image::codecs::png::PngEncoder::new(&mut png)
-        .write_image(
-            &[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0],
-            2,
-            2,
-            image::ExtendedColorType::Rgba8,
-        )
-        .unwrap();
+    let png = krkrz_assets::media::Image {
+        width: 2,
+        height: 2,
+        rgba: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 0, 0, 0, 0],
+    }
+    .encode_png(krkrz_assets::media::PngColor::Rgba)
+    .unwrap();
     let mut cur = vec![0, 0, 2, 0, 1, 0, 2, 2, 0, 0, 1, 0, 1, 0];
     cur.extend_from_slice(&(png.len() as u32).to_le_bytes());
     cur.extend_from_slice(&22u32.to_le_bytes());

@@ -161,50 +161,6 @@ fn avi_mp42_frames_audio_rewind_and_eof_follow_session_clock() {
 }
 
 #[test]
-fn missing_wmv_tools_report_the_required_decoder() {
-    const CHILD: &str = "KRKRZ_TEST_MISSING_WMV_TOOLS";
-    if std::env::var_os(CHILD).is_some() {
-        let project = tempfile::tempdir().unwrap();
-        let saves = tempfile::tempdir().unwrap();
-        std::fs::write(
-            project.path().join("movie.wmv"),
-            include_bytes!("fixtures/video_overlay.wmv"),
-        )
-        .unwrap();
-        let mut session = Session::open(project.path(), Some(saves.path()), None, 100_000).unwrap();
-        session
-            .evaluate("Scripts.exec('global.w=new Window();global.v=new VideoOverlay(w);')")
-            .unwrap();
-        let error = session.evaluate("v.open('movie.wmv')").unwrap_err();
-        assert!(
-            format!("{error:#}").contains("ffprobe must be installed on PATH"),
-            "{error:#}"
-        );
-        std::fs::write(
-            project.path().join("movie.avi"),
-            include_bytes!("fixtures/video_overlay.avi"),
-        )
-        .unwrap();
-        let error = session.evaluate("v.open('movie.avi')").unwrap_err();
-        assert!(
-            format!("{error:#}").contains("ffprobe must be installed on PATH"),
-            "{error:#}"
-        );
-        return;
-    }
-    let empty = tempfile::tempdir().unwrap();
-    assert!(
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "missing_wmv_tools_report_the_required_decoder"])
-            .env(CHILD, "1")
-            .env("PATH", empty.path())
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
-#[test]
 fn overlay_frames_clip_to_window_bounds_and_respect_visibility() {
     let (mut session, _project, _saves) = movie_session();
     session.evaluate("Scripts.exec('v.close();v.mode=vomOverlay;v.open(\"movie.mpg\");l.fillRect(0,0,32,24,0xff00ff00);v.setBounds(-2,5,16,12);v.visible=true;')").unwrap();

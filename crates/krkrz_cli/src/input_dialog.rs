@@ -104,8 +104,6 @@ pub fn run_child() -> Result<()> {
 }
 
 pub(super) fn install_fonts(ctx: &egui::Context) {
-    let mut database = fontdb::Database::new();
-    database.load_system_fonts();
     let families = [
         "Noto Sans CJK JP",
         "Noto Sans JP",
@@ -115,28 +113,19 @@ pub(super) fn install_fonts(ctx: &egui::Context) {
         "MS Gothic",
         "Yu Gothic",
     ];
-    let names: Vec<_> = families
-        .iter()
-        .map(|name| fontdb::Family::Name(name))
-        .collect();
-    if let Some(id) = database.query(&fontdb::Query {
-        families: &names,
-        ..Default::default()
-    }) {
-        database.with_face_data(id, |bytes, index| {
-            let mut data = egui::FontData::from_owned(bytes.to_vec());
-            data.index = index;
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert("dialog-cjk".into(), data.into());
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("dialog-cjk".into());
-            }
-            ctx.set_fonts(fonts);
-        });
+    if let Some(face) = krkrz_runtime::fonts::load_system_font(&families) {
+        let mut data = egui::FontData::from_owned(face.data);
+        data.index = face.index;
+        let mut fonts = egui::FontDefinitions::default();
+        fonts.font_data.insert("dialog-cjk".into(), data.into());
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("dialog-cjk".into());
+        }
+        ctx.set_fonts(fonts);
     }
 }
 

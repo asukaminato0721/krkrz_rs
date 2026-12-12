@@ -1,81 +1,37 @@
 use anyhow::{Context, Result, bail, ensure};
-use audioadapter_buffers::direct::InterleavedSlice;
 use cpal::{
     FromSample, SampleFormat, SizedSample, Stream, StreamConfig,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
+use krkrz_runtime::audio::OutputResampler;
 use rtrb::{Consumer, Producer, RingBuffer};
-use rubato::{
-    Async, FixedAsync, Resampler, Resizable, SincInterpolationParameters, WindowFunction,
-};
 use std::sync::mpsc::{self, Receiver, SyncSender};
-
-const INPUT_RATE: u32 = 48_000;
-const CHUNK: usize = 1024;
 
 struct OutputQueue {
     producer: Producer<[f32; 2]>,
-    resampler: Option<Async<f32>>,
-    output: Vec<f32>,
+    resampler: OutputResampler,
 }
 impl OutputQueue {
     fn new(rate: u32) -> Result<(Self, Consumer<[f32; 2]>)> {
-        ensure!(
-            (1..=768_000).contains(&rate),
-            "invalid audio device sample rate"
-        );
+        let resampler = OutputResampler::new(rate)?;
         // At most half a second of device-rate audio. No allocations or locks in
         // the rendering callback, including underruns.
         let (producer, consumer) = RingBuffer::new((rate as usize / 2).max(1));
-        let resampler = if rate == INPUT_RATE {
-            None
-        } else {
-            Some(Async::new_sinc(
-                rate as f64 / INPUT_RATE as f64,
-                1.0,
-                &SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2),
-                CHUNK,
-                2,
-                FixedAsync::Input,
-            )?)
-        };
-        let output = vec![0.; resampler.as_ref().map_or(0, |r| r.output_frames_max() * 2)];
         Ok((
             Self {
                 producer,
                 resampler,
-                output,
             },
             consumer,
         ))
     }
 
     fn push(&mut self, samples: &[f32]) -> Result<()> {
-        ensure!(
-            samples.len().is_multiple_of(2),
-            "audio mixer returned an incomplete stereo frame"
-        );
-        for chunk in samples.chunks(CHUNK * 2) {
-            let output = if let Some(resampler) = &mut self.resampler {
-                // Variable input chunks avoid accumulating another block of
-                // latency. The sinc filter itself delays audio by about 32 input
-                // frames (<1 ms); 48 kHz devices bypass it entirely.
-                resampler.set_chunk_size(chunk.len() / 2)?;
-                let input = InterleavedSlice::new(chunk, 2, chunk.len() / 2)?;
-                let frames = self.output.len() / 2;
-                let mut output = InterleavedSlice::new_mut(&mut self.output, 2, frames)?;
-                let (_, written) = resampler.process_into_buffer(&input, &mut output, None)?;
-                &self.output[..written * 2]
-            } else {
-                chunk
-            };
-            for frame in output.as_chunks::<2>().0 {
-                // A full SPSC ring drops incoming frames. Only its consumer may
-                // remove queued frames; never block the game or audio callback.
-                let _ = self.producer.push(frame.map(|v| v.clamp(-1., 1.)));
-            }
-        }
-        Ok(())
+        self.resampler.process(samples, |frame| {
+            // A full SPSC ring drops incoming frames. Only its consumer may
+            // remove queued frames; never block the game or audio callback.
+            let _ = self.producer.push(frame.map(|v| v.clamp(-1., 1.)));
+        })
     }
 }
 

@@ -30,18 +30,23 @@ fn plugin_preserves_layers_and_exports_png_with_the_copied_alpha() {
         session.execute_storage("case.tjs").unwrap(),
         Value::string("1193046,239,0,255,255,239")
     );
-    let image = image::open(saves.path().join("screenshot.png"))
-        .unwrap()
-        .to_rgba8();
-    assert_eq!(image.dimensions(), (3, 1));
+    let image = krkrz_assets::media::Image::decode(
+        &std::fs::read(saves.path().join("screenshot.png")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!((image.width, image.height), (3, 1));
     assert_eq!(
-        image.as_raw(),
-        &[
+        image.rgba,
+        [
             0x12, 0x34, 0x56, 239, 0x12, 0x34, 0x56, 0, 0x12, 0x34, 0x56, 255
         ]
     );
-    let opaque = image::open(saves.path().join("opaque.png")).unwrap();
-    assert!(!opaque.color().has_alpha());
+    let opaque = std::fs::read(saves.path().join("opaque.png")).unwrap();
+    // PNG IHDR color type at byte 25: 2 = RGB (no alpha), 6 = RGBA.
+    assert_eq!(opaque.get(12..16), Some(b"IHDR".as_slice()));
+    assert_eq!(opaque.get(25), Some(&2));
+    let decoded_opaque = krkrz_assets::media::Image::decode(&opaque).unwrap();
+    assert_eq!((decoded_opaque.width, decoded_opaque.height), (2, 1));
     for expression in [
         "dst.copyBlueToAlpha(null)",
         "dst.saveLayerImagePng('../escape.png')",

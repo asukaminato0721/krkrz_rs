@@ -14,7 +14,43 @@ mod indexed;
 mod metadata;
 pub use indexed::IndexedImage;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngColor {
+    Rgba,
+    Rgb,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JpegQuality(u8);
+
+impl JpegQuality {
+    pub const DEFAULT: Self = Self(90);
+
+    pub fn clamped(quality: u32) -> Self {
+        Self(quality.clamp(1, 100) as u8)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
 impl Image {
+    fn validate_rgba(&self) -> Result<()> {
+        ensure!(
+            self.rgba.len() == self.width as usize * self.height as usize * 4,
+            "invalid RGBA image size"
+        );
+        Ok(())
+    }
+    fn rgb_bytes(&self) -> Vec<u8> {
+        self.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| p[..3].iter().copied())
+            .collect()
+    }
     pub fn metadata(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
         metadata::metadata(bytes)
     }
@@ -40,11 +76,45 @@ impl Image {
             rgba: decoded.into_raw(),
         })
     }
+    pub fn encode_png(&self, color: PngColor) -> Result<Vec<u8>> {
+        self.validate_rgba()?;
+        use image::ImageEncoder;
+        let mut output = Vec::new();
+        match color {
+            PngColor::Rgba => {
+                image::codecs::png::PngEncoder::new(&mut output).write_image(
+                    &self.rgba,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            }
+            PngColor::Rgb => {
+                let rgb = self.rgb_bytes();
+                image::codecs::png::PngEncoder::new(&mut output).write_image(
+                    &rgb,
+                    self.width,
+                    self.height,
+                    image::ExtendedColorType::Rgb8,
+                )?;
+            }
+        }
+        Ok(output)
+    }
+    pub fn encode_jpeg(&self, quality: JpegQuality) -> Result<Vec<u8>> {
+        self.validate_rgba()?;
+        let rgb = self.rgb_bytes();
+        let mut output = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, quality.get()).encode(
+            &rgb,
+            self.width,
+            self.height,
+            image::ExtendedColorType::Rgb8,
+        )?;
+        Ok(output)
+    }
     pub fn write_png(&self, path: &std::path::Path) -> Result<()> {
-        ensure!(
-            self.rgba.len() == self.width as usize * self.height as usize * 4,
-            "invalid RGBA image size"
-        );
+        self.validate_rgba()?;
         // Caller chooses an output; refuse to overwrite any existing file.
         let file = std::fs::OpenOptions::new()
             .write(true)
@@ -221,16 +291,15 @@ pub struct Audio {
 impl Audio {
     /// Decode integer PCM WAVE data into the mixer's signed 16-bit format.
     pub fn decode_wave(bytes: &[u8], max_frames: usize) -> Result<Self> {
-        use std::io::Read;
-
-        let length = hound::read_wave_header(&mut Cursor::new(bytes))?;
+        ensure!(
+            bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
+            "invalid WAVE header"
+        );
+        let length = u64::from(u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]])) + 8;
         ensure!(
             length >= 12 && length <= bytes.len() as u64,
             "invalid RIFF size"
         );
-        // Hound expects fmt before data and stops at the first data chunk.
-        // Keep our bounded chunk-order/duplicate/padding validation, then expose
-        // a canonical header plus the original data slice without copying PCM.
         let mut chunks = Reader::new(&bytes[12..length as usize]);
         let mut format = None;
         let mut data = None;
@@ -257,46 +326,70 @@ impl Audio {
         }
         let format = format.ok_or_else(|| anyhow::anyhow!("wave format chunk missing"))?;
         let data = data.ok_or_else(|| anyhow::anyhow!("wave data chunk missing"))?;
-        let mut header = [0u8; 44];
-        header[..4].copy_from_slice(b"RIFF");
-        header[4..8].copy_from_slice(&(36 + data.len() as u32).to_le_bytes());
-        header[8..20].copy_from_slice(b"WAVEfmt \x10\0\0\0");
-        header[20..36].copy_from_slice(format);
-        header[36..40].copy_from_slice(b"data");
-        header[40..44].copy_from_slice(&(data.len() as u32).to_le_bytes());
-        let mut reader = hound::WavReader::new(Cursor::new(header).chain(Cursor::new(data)))?;
-        let spec = reader.spec();
+        let channels = u16::from_le_bytes([format[2], format[3]]);
+        let sample_rate = u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
+        let avg_byte_rate = u32::from_le_bytes([format[8], format[9], format[10], format[11]]);
+        let block_align = u16::from_le_bytes([format[12], format[13]]);
+        let bits_per_sample = u16::from_le_bytes([format[14], format[15]]);
+        #[derive(Clone, Copy)]
+        enum WaveBitDepth {
+            Bits8,
+            Bits16,
+            Bits24,
+            Bits32,
+        }
+        let depth = match bits_per_sample {
+            8 => WaveBitDepth::Bits8,
+            16 => WaveBitDepth::Bits16,
+            24 => WaveBitDepth::Bits24,
+            32 => WaveBitDepth::Bits32,
+            _ => anyhow::bail!("unsupported wave PCM format"),
+        };
         ensure!(
-            [8, 16, 24, 32].contains(&spec.bits_per_sample),
-            "unsupported wave PCM format"
-        );
-        ensure!(
-            (1..=8).contains(&spec.channels) && (1..=768_000).contains(&spec.sample_rate),
+            (1..=8).contains(&channels) && (1..=768_000).contains(&sample_rate),
             "invalid wave channel count or rate"
         );
         ensure!(
-            u16::from_le_bytes([format[12], format[13]])
-                == spec.channels * (spec.bits_per_sample / 8),
+            block_align == channels * (bits_per_sample / 8),
             "invalid wave block alignment"
         );
         ensure!(
-            reader.duration() as usize <= max_frames,
-            "decoded audio exceeds frame limit"
+            sample_rate.checked_mul(u32::from(block_align)) == Some(avg_byte_rate),
+            "invalid wave byte rate"
         );
-        let samples = reader
-            .samples::<i32>()
-            .map(|sample| {
-                let sample = sample?;
-                Ok(if spec.bits_per_sample == 8 {
-                    (sample << 8) as i16
-                } else {
-                    (sample >> (spec.bits_per_sample - 16)) as i16
-                })
-            })
-            .collect::<Result<Vec<_>, hound::Error>>()?;
+        ensure!(
+            data.len().is_multiple_of(usize::from(block_align)),
+            "incomplete wave PCM frame"
+        );
+        let frames = data.len() / usize::from(block_align);
+        ensure!(frames <= max_frames, "decoded audio exceeds frame limit");
+        let samples = match depth {
+            WaveBitDepth::Bits8 => data
+                .iter()
+                .map(|&b| (i16::from(b) - 128) << 8)
+                .collect(),
+            WaveBitDepth::Bits16 => data
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
+                .collect(),
+            WaveBitDepth::Bits24 => data
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .map(|&[_, b1, b2]| i16::from_le_bytes([b1, b2]))
+                .collect(),
+            WaveBitDepth::Bits32 => data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[_, _, b2, b3]| i16::from_le_bytes([b2, b3]))
+                .collect(),
+        };
         Ok(Self {
-            channels: spec.channels as u8,
-            sample_rate: spec.sample_rate,
+            channels: channels as u8,
+            sample_rate,
             samples,
         })
     }

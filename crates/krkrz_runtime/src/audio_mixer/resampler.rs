@@ -5,12 +5,71 @@ use crate::{
     audio::{AudioLabel, SoundStream},
     phase_vocoder::Pipeline,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Adjustable, Async, FixedAsync, PolynomialDegree, Resampler, Resizable};
+use rubato::{
+    Adjustable, Async, FixedAsync, PolynomialDegree, Resampler, Resizable,
+    SincInterpolationParameters, WindowFunction,
+};
 use std::collections::VecDeque;
 
 const CHUNK: usize = 256;
+const OUTPUT_CHUNK: usize = 1024;
+
+/// Resamples stereo 48 kHz mixer output to a host audio device's sample rate.
+pub struct OutputResampler {
+    resampler: Option<Async<f32>>,
+    output: Vec<f32>,
+}
+
+impl OutputResampler {
+    pub fn new(output_rate: u32) -> Result<Self> {
+        ensure!(
+            (1..=768_000).contains(&output_rate),
+            "invalid audio device sample rate"
+        );
+        let resampler = if output_rate as u64 == RATE {
+            None
+        } else {
+            Some(Async::new_sinc(
+                output_rate as f64 / RATE as f64,
+                1.0,
+                &SincInterpolationParameters::new(64, WindowFunction::BlackmanHarris2),
+                OUTPUT_CHUNK,
+                2,
+                FixedAsync::Input,
+            )?)
+        };
+        let output = vec![0.; resampler.as_ref().map_or(0, |r| r.output_frames_max() * 2)];
+        Ok(Self { resampler, output })
+    }
+
+    pub fn process(&mut self, samples: &[f32], mut on_frame: impl FnMut([f32; 2])) -> Result<()> {
+        ensure!(
+            samples.len().is_multiple_of(2),
+            "audio mixer returned an incomplete stereo frame"
+        );
+        for chunk in samples.chunks(OUTPUT_CHUNK * 2) {
+            let output = if let Some(resampler) = &mut self.resampler {
+                // Variable input chunks avoid accumulating another block of
+                // latency. The sinc filter itself delays audio by about 32 input
+                // frames (<1 ms); 48 kHz devices bypass it entirely.
+                resampler.set_chunk_size(chunk.len() / 2)?;
+                let input = InterleavedSlice::new(chunk, 2, chunk.len() / 2)?;
+                let frames = self.output.len() / 2;
+                let mut output = InterleavedSlice::new_mut(&mut self.output, 2, frames)?;
+                let (_, written) = resampler.process_into_buffer(&input, &mut output, None)?;
+                &self.output[..written * 2]
+            } else {
+                chunk
+            };
+            for &frame in output.as_chunks::<2>().0 {
+                on_frame(frame);
+            }
+        }
+        Ok(())
+    }
+}
 
 #[derive(Default)]
 pub(crate) struct Source {

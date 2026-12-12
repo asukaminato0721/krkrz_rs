@@ -17,7 +17,6 @@ libtlg-rs.workspace = true
 png.workspace = true
 lewton.workspace = true
 pelite.workspace = true
-hound.workspace = true
 lru.workspace = true
 bitstream-io.workspace = true
 

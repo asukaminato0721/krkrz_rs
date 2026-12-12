@@ -10,5 +10,3 @@ serde.workspace = true
 krkrz_core.workspace = true
 krkrz_tjs.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true

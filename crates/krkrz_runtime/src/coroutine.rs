@@ -1,15 +1,19 @@
 //! Cooperative native tasks driven by the host clock and explicit signals.
-//! async-executor runs ready tasks. Commands retain task creation order.
+//! Ready tasks are polled in creation order, at most once per advance batch.
 //! Tasks must return control promptly. Script callbacks still use EventQueue.
 
 use anyhow::{Result, ensure};
 use std::{
     cell::{Cell, RefCell},
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
     pin::Pin,
     rc::Rc,
-    task::{Context, Poll, Waker},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll, Wake, Waker},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -152,53 +156,31 @@ impl Drop for Wait {
 }
 
 type TaskFuture<T> = Pin<Box<dyn Future<Output = Option<T>>>>;
-type FutureSlot<T> = Rc<RefCell<Option<TaskFuture<T>>>>;
 
-struct Task<T> {
-    // The slot permits immediate destruction of engine state on cancellation.
-    future: FutureSlot<T>,
-    handle: async_executor::Task<()>,
-}
-
-struct BatchTask<T> {
+struct TaskWaker {
     id: TaskId,
-    future: FutureSlot<T>,
-    waits: Rc<RefCell<Waits>>,
-    deferred: Rc<RefCell<BTreeMap<TaskId, Waker>>>,
-    completed: Rc<RefCell<Vec<TaskId>>>,
-    commands: Rc<RefCell<Vec<(TaskId, T)>>>,
-    last_step: Option<u64>,
+    alive: Arc<AtomicBool>,
+    ready: Arc<Mutex<BTreeSet<TaskId>>>,
 }
 
-impl<T> Future for BatchTask<T> {
-    type Output = ();
+impl Wake for TaskWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let step = self.waits.borrow().step;
-        if self.last_step == Some(step) {
-            // A self-wake must not consume the entire host frame.
-            self.deferred
-                .borrow_mut()
-                .insert(self.id, cx.waker().clone());
-            return Poll::Pending;
-        }
-        self.last_step = Some(step);
-        let mut slot = self.future.borrow_mut();
-        let Some(future) = slot.as_mut() else {
-            return Poll::Ready(());
-        };
-        match future.as_mut().poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(value) => {
-                slot.take();
-                if let Some(value) = value {
-                    self.commands.borrow_mut().push((self.id, value));
-                }
-                self.completed.borrow_mut().push(self.id);
-                Poll::Ready(())
-            }
+    fn wake_by_ref(self: &Arc<Self>) {
+        if self.alive.load(Ordering::Relaxed)
+            && let Ok(mut ready) = self.ready.lock()
+        {
+            ready.insert(self.id);
         }
     }
+}
+
+struct Task<T> {
+    future: TaskFuture<T>,
+    alive: Arc<AtomicBool>,
+    waker: Waker,
 }
 
 /// Send a native command without ending the coroutine.
@@ -214,13 +196,11 @@ impl<T> Emitter<T> {
     }
 }
 
-/// Host clock and dispatch adapter for async-executor::LocalExecutor.
+/// Host clock and single-threaded ready-set scheduler for cooperative tasks.
 /// Keep mutable engine access outside tasks. Apply commands in host dispatch phases.
 pub struct CoroutineScheduler<T> {
     waits: Rc<RefCell<Waits>>,
-    executor: async_executor::LocalExecutor<'static>,
-    deferred: Rc<RefCell<BTreeMap<TaskId, Waker>>>,
-    completed: Rc<RefCell<Vec<TaskId>>>,
+    ready: Arc<Mutex<BTreeSet<TaskId>>>,
     tasks: BTreeMap<TaskId, Task<T>>,
     commands: Rc<RefCell<Vec<(TaskId, T)>>>,
     next_id: u64,
@@ -230,9 +210,7 @@ impl<T> Default for CoroutineScheduler<T> {
     fn default() -> Self {
         Self {
             waits: Rc::new(RefCell::new(Waits::default())),
-            executor: async_executor::LocalExecutor::new(),
-            deferred: Rc::new(RefCell::new(BTreeMap::new())),
-            completed: Rc::new(RefCell::new(Vec::new())),
+            ready: Arc::new(Mutex::new(BTreeSet::new())),
             tasks: BTreeMap::new(),
             commands: Rc::new(RefCell::new(Vec::new())),
             next_id: 0,
@@ -276,7 +254,7 @@ impl<T: 'static> CoroutineScheduler<T> {
             .next_id
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!("coroutine task ID overflow"))?;
-        let future: FutureSlot<T> = Rc::new(RefCell::new(Some(Box::pin(task(
+        let future: TaskFuture<T> = Box::pin(task(
             TaskContext {
                 waits: self.waits.clone(),
             },
@@ -284,17 +262,15 @@ impl<T: 'static> CoroutineScheduler<T> {
                 id,
                 commands: self.commands.clone(),
             },
-        )))));
-        let handle = self.executor.spawn(BatchTask {
+        ));
+        let alive = Arc::new(AtomicBool::new(true));
+        let waker = Waker::from(Arc::new(TaskWaker {
             id,
-            future: future.clone(),
-            waits: self.waits.clone(),
-            deferred: self.deferred.clone(),
-            completed: self.completed.clone(),
-            commands: self.commands.clone(),
-            last_step: None,
-        });
-        self.tasks.insert(id, Task { future, handle });
+            alive: alive.clone(),
+            ready: self.ready.clone(),
+        }));
+        self.tasks.insert(id, Task { future, alive, waker });
+        self.ready.lock().unwrap().insert(id);
         Ok(id)
     }
 
@@ -302,9 +278,9 @@ impl<T: 'static> CoroutineScheduler<T> {
         let Some(task) = self.tasks.remove(&id) else {
             return false;
         };
-        task.future.borrow_mut().take();
-        self.deferred.borrow_mut().remove(&id);
-        drop(task.handle);
+        task.alive.store(false, Ordering::Relaxed);
+        self.ready.lock().unwrap().remove(&id);
+        drop(task);
         true
     }
 
@@ -349,13 +325,24 @@ impl<T: 'static> CoroutineScheduler<T> {
             wake_due(&mut waits.deadlines, now);
             wake_due(&mut waits.steps, step);
         }
-        for waker in std::mem::take(&mut *self.deferred.borrow_mut()).into_values() {
-            waker.wake();
-        }
-        while self.executor.try_tick() {}
-        let finished = std::mem::take(&mut *self.completed.borrow_mut());
-        for id in finished {
-            self.tasks.remove(&id);
+        // Snapshot the ready set once so self-wakes yield until the next batch.
+        let batch = std::mem::take(&mut *self.ready.lock().unwrap());
+        for id in batch {
+            if let Some(mut task) = self.tasks.remove(&id) {
+                let mut cx = Context::from_waker(&task.waker);
+                match task.future.as_mut().poll(&mut cx) {
+                    Poll::Pending => {
+                        self.tasks.insert(id, task);
+                    }
+                    Poll::Ready(value) => {
+                        task.alive.store(false, Ordering::Relaxed);
+                        self.ready.lock().unwrap().remove(&id);
+                        if let Some(value) = value {
+                            self.commands.borrow_mut().push((id, value));
+                        }
+                    }
+                }
+            }
         }
         let mut completed = std::mem::take(&mut *self.commands.borrow_mut());
         completed.sort_by_key(|(id, _)| *id);
@@ -530,7 +517,7 @@ mod tests {
         assert!(scheduler.advance(0).unwrap().is_empty());
         assert_eq!(scheduler.advance(0).unwrap(), [(id, ())]);
         saved_waker.borrow().as_ref().unwrap().wake_by_ref();
-        assert!(scheduler.deferred.borrow().is_empty());
+        assert!(scheduler.ready.lock().unwrap().is_empty());
         assert!(scheduler.advance(0).unwrap().is_empty());
         assert_eq!(polls.get(), 3);
     }
