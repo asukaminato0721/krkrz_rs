@@ -190,7 +190,7 @@ impl crate::Session {
             .get(&id)
             .context("Window is invalid")?;
         if let Value::Object(reference) = window.draw_device
-            && let Some(id) = reference.object
+            && let Some(id) = reference.object()
         {
             let generation = self
                 .services

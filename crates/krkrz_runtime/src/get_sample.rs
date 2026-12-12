@@ -84,7 +84,7 @@ impl Services {
             anyhow::bail!("sample access requires an object context")
         };
         let id = reference
-            .object
+            .object()
             .context("sample access requires a non-null context")?;
         let legacy = operation == "getSample";
         let settings = if legacy {

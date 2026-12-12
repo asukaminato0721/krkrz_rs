@@ -30,7 +30,7 @@ impl Services {
         let Value::Object(r) = context else {
             anyhow::bail!("WaveFlags requires an object context")
         };
-        let id = r.object.context("null WaveFlags receiver")?;
+        let id = r.object().context("null WaveFlags receiver")?;
         if op == "@initialize" {
             self.wave_flags.entry(id).or_insert(None);
             return Ok(Value::Void);
@@ -47,7 +47,7 @@ impl Services {
             let Some(Value::Object(r)) = args.first() else {
                 anyhow::bail!("WaveFlags requires a sound buffer")
             };
-            let sound = r.object.context("null sound buffer")?;
+            let sound = r.object().context("null sound buffer")?;
             ensure!(
                 self.sounds.contains_key(&sound),
                 "WaveFlags requires a sound buffer"

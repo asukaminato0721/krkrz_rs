@@ -133,7 +133,7 @@ impl Services {
         budget: &mut u64,
     ) -> Result<i32> {
         if matches!(options, Value::Void)
-            || matches!(options, Value::Object(reference) if reference.object.is_none())
+            || matches!(options, Value::Object(reference) if reference.object().is_none())
         {
             return Ok(default);
         }
@@ -157,7 +157,7 @@ impl Services {
             anyhow::bail!("drawFFTGraph requires a Layer");
         };
         let id = reference
-            .object
+            .object()
             .context("drawFFTGraph requires a non-null Layer")?;
         let left = args[2].integer()? as i32;
         let top = args[3].integer()? as i32;

@@ -69,7 +69,7 @@ impl Services {
             anyhow::bail!("PhaseVocoder requires an object context")
         };
         let id = reference
-            .object
+            .object()
             .context("PhaseVocoder requires a non-null context")?;
         if op == "@initialize" {
             self.vocoders

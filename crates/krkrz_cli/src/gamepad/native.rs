@@ -386,7 +386,7 @@ mod tests {
             anyhow::bail!("game must create a Window")
         };
         let mut state = State::default();
-        state.set_target(reference.object, 0);
+        state.set_target(reference.object(), 0);
         advance(&mut session, &window, 0, 26000)?;
         assert_eq!(
             session.evaluate("kag.currentStorage")?,

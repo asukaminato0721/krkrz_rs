@@ -1,11 +1,17 @@
 //! Native saveStruct and the older saveStruct plugin shipped in PackinOne.
-use crate::{Host, ObjectRef, ReadOnlyData, Value, Vm, object::ObjectKind, unsupported};
+use crate::{
+    Host, ReadOnlyData, Value, Vm,
+    object::{NativeTarget, ObjectKind},
+    unsupported,
+    value::TjsString,
+};
 use anyhow::{Context, Result, ensure};
 
 impl Vm {
     pub(crate) fn register_serialization(&mut self, plugin: bool) -> Result<()> {
         for class in ["Array", "Dictionary"] {
             let receiver = self.globals[class].clone();
+            let receiver_id = self.object_id(&receiver)?;
             let methods: &[&str] = if plugin {
                 if class == "Array" {
                     &["save2", "saveStruct2", "toStructString"]
@@ -18,21 +24,17 @@ impl Vm {
                 &["saveStruct"]
             };
             for method in methods {
-                let value = self.allocate(ObjectKind::Native(format!(
+                let value = self.allocate(ObjectKind::Native(NativeTarget::from_name(&format!(
                     "Serialization.{class}.{method}"
-                )))?;
+                ))))?;
                 let id = self.object_id(&value)?;
                 self.objects[id].native_static = class == "Dictionary";
-                self.set_member(&receiver, &Value::string(method), value)?;
-                let id = self.object_id(&receiver)?;
-                self.objects[id].member_flags.insert(
-                    method.encode_utf16().collect(),
-                    if class == "Dictionary" {
-                        crate::scripts_ex::HIDDEN | crate::scripts_ex::STATIC
-                    } else {
-                        0
-                    },
-                );
+                let flags = if class == "Dictionary" {
+                    crate::scripts_ex::HIDDEN | crate::scripts_ex::STATIC
+                } else {
+                    0
+                };
+                self.set_member_key(receiver_id, TjsString::from_str_value(method), value, flags)?;
             }
         }
         Ok(())
@@ -57,7 +59,7 @@ impl Vm {
             return Ok(Value::Void);
         }
         let id = self.object_id(receiver)?;
-        let array = matches!(self.objects[id].kind, ObjectKind::Array(_));
+        let array = matches!(self.objects[id].kind, ObjectKind::Array { .. });
         let core = matches!(method, "save" | "load" | "saveStruct");
         if class == "Array" {
             ensure!(array, "Array native instance required");
@@ -71,10 +73,7 @@ impl Vm {
             args.get(i)
                 .with_context(|| format!("{name}: missing argument {i}"))
         };
-        let result = Value::Object(ObjectRef {
-            object: Some(id),
-            context: Some(id),
-        });
+        let result = Value::bound_object(id);
         if method == "load" {
             let mode = args.get(1).cloned().unwrap_or(Value::Void);
             let content = host.call(self, "TextStream.read", &[arg(0)?.clone(), mode], budget)?;
@@ -89,7 +88,7 @@ impl Vm {
             let (mut start, mut i) = (0, 0);
             while i < end {
                 if content[i] == 13 || content[i] == 10 {
-                    items.push(Value::String(content[start..i].to_vec()));
+                    items.push(Value::from_utf16(&content[start..i]));
                     let cr = content[i] == 13;
                     i += 1;
                     if cr && content.get(i) == Some(&10) {
@@ -101,9 +100,15 @@ impl Vm {
                 }
             }
             if start < end {
-                items.push(Value::String(content[start..end].to_vec()));
+                items.push(Value::from_utf16(&content[start..end]));
             }
-            self.objects[id].kind = ObjectKind::Array(items);
+            if let ObjectKind::Array {
+                items: target_items,
+                ..
+            } = &mut self.objects[id].kind
+            {
+                *target_items = items;
+            }
             return Ok(result);
         }
         let newline_arg = if method == "toStructString" { 0 } else { 2 };
@@ -123,7 +128,7 @@ impl Vm {
             budget,
         };
         if method == "save" || method == "save2" {
-            let ObjectKind::Array(items) = &self.objects[id].kind else {
+            let ObjectKind::Array { items, .. } = &self.objects[id].kind else {
                 unreachable!()
             };
             for item in items {
@@ -146,9 +151,9 @@ impl Vm {
             writer.object(self, id, 0, class == "Array")?;
         }
         writer.check_limit()?;
-        let units = writer.units;
+        let units = Value::from_utf16(writer.units);
         if method == "toStructString" {
-            return Ok(Value::String(units));
+            return Ok(units);
         }
         let mode = if core {
             args.get(1).cloned().unwrap_or(Value::Void)
@@ -168,7 +173,7 @@ impl Vm {
             } else {
                 "TextStream.writePlugin"
             },
-            &[arg(0)?.clone(), Value::String(units), mode],
+            &[arg(0)?.clone(), units, mode],
             budget,
         )?;
         Ok(if core { result } else { Value::Void })
@@ -279,15 +284,15 @@ impl Writer<'_> {
             }
             Value::Object(reference) => {
                 let id = if self.core {
-                    reference.context.or(reference.object)
+                    reference.context().or(reference.object())
                 } else {
-                    reference.object
+                    reference.object()
                 };
                 if let Some(id) = id {
                     if self.core
                         && !matches!(
                             vm.objects[id].kind,
-                            ObjectKind::Array(_) | ObjectKind::Dictionary
+                            ObjectKind::Array { .. } | ObjectKind::Dictionary
                         )
                     {
                         // Native saves discard non-container object identities. Pointer
@@ -298,7 +303,7 @@ impl Writer<'_> {
                             vm,
                             id,
                             indent,
-                            matches!(vm.objects[id].kind, ObjectKind::Array(_)),
+                            matches!(vm.objects[id].kind, ObjectKind::Array { .. }),
                         )?;
                     }
                 } else {
@@ -332,28 +337,26 @@ impl Writer<'_> {
         if self.core {
             self.text(self.newline);
         }
-        let entries = if array {
-            let ObjectKind::Array(items) = &vm.objects[id].kind else {
+        let entries: Vec<(Option<TjsString>, Value)> = if array {
+            let ObjectKind::Array { items, .. } = &vm.objects[id].kind else {
                 unreachable!()
             };
-            items
-                .iter()
-                .map(|item| (None, item.clone()))
-                .collect::<Vec<_>>()
+            items.iter().map(|item| (None, item.clone())).collect()
         } else {
             ensure!(
                 id != 0,
                 "global-object serialization requires complete global enumeration"
             );
             vm.objects[id]
-                .member_layout
-                .keys()
-                .into_iter()
-                .filter(|key| {
-                    vm.objects[id].member_flags.get(key).copied().unwrap_or(0) & 0x1000 == 0
+                .members_ref()
+                .map(|table| {
+                    table
+                        .iter_entries()
+                        .filter(|entry| entry.flags & crate::scripts_ex::HIDDEN == 0)
+                        .map(|entry| (Some(entry.key.clone()), entry.value.clone()))
+                        .collect()
                 })
-                .map(|key| (Some(key.clone()), vm.objects[id].members[&key].clone()))
-                .collect()
+                .unwrap_or_default()
         };
         for (i, (key, value)) in entries.iter().enumerate() {
             if i > 0 {

@@ -15,6 +15,7 @@ mod missing;
 pub use literal::Literal;
 mod object;
 mod preprocessor;
+mod random_generator;
 mod readonly;
 mod regexp;
 pub use readonly::ReadOnlyData;
@@ -27,7 +28,5 @@ pub mod value;
 mod vm;
 pub use compiler::{compile, compile_expression, compile_with_preprocessor};
 pub use object::{Class, Function, Property, VmAbort, VmExit, unsupported};
-pub use value::{ObjectRef, Value};
-pub use vm::{Argument, Host, Instruction, Op, Program, Vm};
-
-mod random_generator;
+pub use value::{BinaryOp, ObjectRef, TjsOctet, TjsString, UnaryOp, Value};
+pub use vm::{Argument, Host, Instruction, LineCol, NameKey, Op, Program, SharedStr, Vm};

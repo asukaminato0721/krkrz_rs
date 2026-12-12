@@ -7,7 +7,7 @@ impl Vm {
         let Value::Object(reference) = value else {
             bail!("Scripts.setCallMissing requires an object");
         };
-        if reference.object.is_some() {
+        if reference.object().is_some() {
             let id = self.object_id(value)?;
             self.objects[id].call_missing = true;
         }
@@ -24,7 +24,7 @@ impl Vm {
         let Value::Object(reference) = receiver else {
             return Ok(false);
         };
-        let Some(id) = reference.object else {
+        let Some(id) = reference.object() else {
             return Ok(false);
         };
         let object = &self.objects[self.object_id(receiver)?];
@@ -32,7 +32,7 @@ impl Vm {
             return Ok(false);
         }
         // Array's numeric dispatch precedes its custom named-member dispatch.
-        if matches!(self.objects[id].kind, ObjectKind::Array(_))
+        if matches!(self.objects[id].kind, ObjectKind::Array { .. })
             && crate::dispatch::index(key).is_some()
         {
             return Ok(false);
@@ -92,7 +92,7 @@ impl Vm {
                 &Value::object(id),
                 &[
                     Value::Integer(setting.into()),
-                    key.unary("string")?,
+                    Value::String(key.to_tjs_string()?),
                     cell.clone(),
                 ],
                 host,

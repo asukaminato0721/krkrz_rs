@@ -4,7 +4,7 @@ use crate::coroutine::TaskId;
 use crate::{Services, audio::SoundStream};
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::media::Audio;
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::sync::Arc;
 
 const BEAT_MS: u64 = 60;
@@ -182,7 +182,7 @@ impl Services {
             anyhow::bail!("WaveSoundBuffer requires an object context")
         };
         let id = reference
-            .object
+            .object()
             .context("WaveSoundBuffer requires a non-null context")?;
         if operation == "@initialize" {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.sounds.entry(id) {
@@ -407,10 +407,7 @@ impl Services {
                 }
                 let event = vm.new_dictionary()?;
                 vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-                let target = Value::Object(ObjectRef {
-                    object: Some(id),
-                    context: Some(id),
-                });
+                let target = Value::bound_object(id);
                 vm.set_member(&event, &Value::string("target"), target)?;
                 if operation != "onFadeCompleted" {
                     vm.set_member(

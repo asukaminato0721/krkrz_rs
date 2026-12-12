@@ -1,6 +1,9 @@
 //! Explicit TJS invalidation, following tTJSCustomObject::_Finalize.
 //! The arena still owns objects: this does not implement reference-counted GC.
-use crate::{Host, Value, Vm, object::ObjectKind};
+use crate::{
+    Host, Value, Vm,
+    object::{NativeTarget, ObjectKind},
+};
 use anyhow::Result;
 
 impl Vm {
@@ -31,9 +34,8 @@ impl Vm {
         // Native method dispatches inherit the default E_NOTIMPL. Native class
         // objects (including the four builtin constructors) are custom objects.
         let native_method = match &object.kind {
-            ObjectKind::Native(name) => {
-                !["Array", "Dictionary", "Exception", "RegExp"].contains(&name.as_str())
-            }
+            ObjectKind::Native(NativeTarget::Builtin(builtin)) => !builtin.is_builtin_constructor(),
+            ObjectKind::Native(NativeTarget::Host(name)) => name.as_ref() != "Exception",
             ObjectKind::Method { .. } => true,
             _ => false,
         };
@@ -61,7 +63,7 @@ impl Vm {
             // TJSDefaultFuncCall retries a property through its getter. A
             // write-only or invalid property yields an ignored error code.
             if let Value::Object(reference) = &finalize
-                && let Some(property) = reference.object
+                && let Some(property) = reference.object()
                 && self.objects.get(property).is_some_and(|object| {
                     object.valid
                         && matches!(
@@ -78,7 +80,7 @@ impl Vm {
             // FuncCall's missing/non-callable return code is ignored upstream;
             // exceptions actually raised by a script finalizer propagate.
             if let Value::Object(reference) = &finalize
-                && let Some(function) = reference.object
+                && let Some(function) = reference.object()
                 && self.objects.get(function).is_some_and(|object| {
                     object.valid
                         && matches!(
@@ -92,26 +94,27 @@ impl Vm {
                 self.invoke(&finalize, &receiver, &[], host, budget)?;
             }
         }
-        for finalizer in self.objects[id].native_finalizers.clone().iter().rev() {
+        let finalizers = std::mem::take(&mut self.objects[id].native_finalizers);
+        for finalizer in finalizers.iter().rev() {
             // Date's native Invalidate is empty. Cached native closures can
             // still read its timestamp after the script object is invalidated.
             if !matches!(
-                finalizer.as_str(),
+                finalizer.as_ref(),
                 "Date.@invalidate" | "RandomGenerator.@invalidate"
             ) {
                 host.call_with_context(self, finalizer, &Value::object(id), &[], budget)?;
             }
         }
         let object = &mut self.objects[id];
-        object.native_finalizers.clear();
-        object.members.clear();
-        object.member_flags.clear();
-        object.member_layout = Default::default();
-        if let ObjectKind::Array(items) = &mut object.kind {
+        object.members = None;
+        object.member_template = None;
+        if let ObjectKind::Array { items, template } = &mut object.kind {
             items.clear();
+            *template = None;
         }
         if id == 0 {
             self.globals.clear();
+            self.global_flags.clear();
         }
         Ok(())
     }

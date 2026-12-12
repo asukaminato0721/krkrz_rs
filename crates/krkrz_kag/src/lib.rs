@@ -326,7 +326,7 @@ impl Parser {
         host: &mut impl krkrz_tjs::Host,
         budget: &mut u64,
     ) -> Result<krkrz_tjs::Value> {
-        let program = krkrz_tjs::compile_expression(&self.scenario.storage, expression)?;
+        let program = vm.compile_cached(&self.scenario.storage, expression, true)?;
         vm.execute(&program, host, budget)
     }
     /// Fail explicitly if asked to execute control tags before framework dispatch exists.

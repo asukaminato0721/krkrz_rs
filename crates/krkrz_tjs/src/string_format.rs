@@ -63,9 +63,7 @@ pub(crate) fn sprintf(format: &[u16], args: &[Value], budget: &mut u64) -> Resul
         }
         let value = next()?;
         if matches!(kind, 99 | 115) {
-            let Value::String(mut text) = value.unary("string")? else {
-                unreachable!()
-            };
+            let mut text = value.to_tjs_string()?.to_vec();
             if text.is_empty() {
                 continue;
             }
@@ -120,7 +118,7 @@ pub(crate) fn sprintf(format: &[u16], args: &[Value], budget: &mut u64) -> Resul
     }
     // Native FixLength terminates at embedded NUL, including string precision padding.
     out.truncate(out.iter().position(|c| *c == 0).unwrap_or(out.len()));
-    Ok(Value::String(out))
+    Ok(Value::from_utf16(out))
 }
 
 fn number(format: &[u16], pos: &mut usize) -> Result<i32> {

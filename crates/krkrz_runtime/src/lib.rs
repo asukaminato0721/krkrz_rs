@@ -43,7 +43,7 @@ pub mod window_modal;
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::{cipher::Cipher, storage::Storage, text};
 use krkrz_core::{Limits, save_directory};
-use krkrz_tjs::{Host, Instruction, ObjectRef, Value, Vm, compile_with_preprocessor, unsupported};
+use krkrz_tjs::{Host, Instruction, Value, Vm, compile_with_preprocessor, unsupported};
 pub use layer::WindowFrameState;
 pub use layer::input::InputEvent;
 pub use menu::{MenuAppearance, MenuBitmap};
@@ -179,54 +179,54 @@ impl Services {
     }
 }
 impl Host for Services {
-    fn gc_roots(&self) -> Vec<Value> {
+    fn gc_roots_into(&self, roots: &mut Vec<Value>) {
         // Native window lists and mainWindow are weak references in Kirikiri.
         // An embedding host must explicitly retain any window handles it owns.
-        let mut roots = Vec::new();
         roots.push(self.debug_console.clone());
         roots.extend(self.continuous_handlers.iter().flatten().cloned());
         roots.extend(self.draw_devices.class.iter().cloned());
         roots.push(self.wave_flags_class.clone());
-        self.events.gc_roots(&mut roots);
-        self.menus.gc_roots(&mut roots);
-        self.layer_draw.gc_roots(&mut roots);
-        roots
+        self.events.gc_roots(roots);
+        self.menus.gc_roots(roots);
+        self.layer_draw.gc_roots(roots);
     }
 
-    fn gc_trace(&self, id: usize) -> Vec<Value> {
-        let mut edges = Vec::new();
-        self.motion.gc_trace(id, &mut edges);
+    fn gc_trace_into(&self, id: usize, edges: &mut Vec<Value>) {
+        self.motion.gc_trace(id, edges);
         if let Some(window) = self.windows.get(&id) {
-            window.gc_trace(&mut edges);
-            self.layer_manager_gc_trace(id, &mut edges);
+            window.gc_trace(edges);
+            self.layer_manager_gc_trace(id, edges);
         }
         if let Some(layer) = self.layers.get(&id) {
-            layer.gc_trace(&mut edges);
-            self.layer_shared_manager_gc_trace(id, &mut edges);
+            layer.gc_trace(edges);
+            self.layer_shared_manager_gc_trace(id, edges);
         }
         if let Some(timer) = self.timers.get(&id) {
-            timer.gc_trace(&mut edges);
+            timer.gc_trace(edges);
         }
         if let Some(parser) = self.kag_parsers.get(&id) {
-            parser.borrow().gc_trace(&mut edges);
+            parser.borrow().gc_trace(edges);
         }
         if let Some(sound) = self.sounds.get(&id) {
-            sound.gc_trace(&mut edges);
+            sound.gc_trace(edges);
         }
         if let Some(video) = self.videos.get(&id) {
-            video.gc_trace(&mut edges);
+            video.gc_trace(edges);
         }
         if let Some(renderer) = self.text_renderers.get(&id) {
-            renderer.gc_trace(&mut edges);
+            renderer.gc_trace(edges);
         }
         if let Some(Some(sound)) = self.wave_flags.get(&id) {
             edges.push(Value::object(*sound));
         }
-        self.async_triggers.gc_trace(id, &mut edges);
-        self.menus.gc_trace(id, &mut edges);
-        self.dialogs.gc_trace(id, &mut edges);
-        self.window_ex.gc_trace(id, &mut edges);
-        edges
+        self.async_triggers.gc_trace(id, edges);
+        self.menus.gc_trace(id, edges);
+        self.dialogs.gc_trace(id, edges);
+        self.window_ex.gc_trace(id, edges);
+    }
+
+    fn trace_enabled(&self) -> bool {
+        self.trace_enabled
     }
 
     fn unix_time_ms(&self) -> i64 {
@@ -327,18 +327,13 @@ impl Host for Services {
                 return self.window_handle(context);
             }
             if operation == "get:mainWindow" {
-                return Ok(self.main_window.map_or(Value::NULL, |id| {
-                    Value::Object(ObjectRef {
-                        object: Some(id),
-                        context: Some(id),
-                    })
-                }));
+                return Ok(self.main_window.map_or(Value::NULL, Value::bound_object));
             }
             let Value::Object(reference) = context else {
                 anyhow::bail!("Window requires an object context")
             };
             let id = reference
-                .object
+                .object()
                 .context("Window requires a non-null context")?;
             if operation == "@initialize" {
                 self.windows.entry(id).or_default();
@@ -507,14 +502,7 @@ impl Host for Services {
                 if !matches!(action, Value::Void) {
                     let event = vm.new_dictionary()?;
                     vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-                    vm.set_member(
-                        &event,
-                        &Value::string("target"),
-                        Value::Object(ObjectRef {
-                            object: Some(id),
-                            context: Some(id),
-                        }),
-                    )?;
+                    vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
                     for (key, value) in keys.iter().zip(args) {
                         vm.set_member(&event, &Value::string(key), value.clone())?;
                     }
@@ -554,7 +542,7 @@ impl Host for Services {
                 if !mode.is_empty() {
                     return Err(unsupported("unsupported text read mode"));
                 }
-                Ok(Value::String(text::decode_units(
+                Ok(Value::from_utf16(text::decode_units(
                     bytes
                         .get(offset.unwrap_or(0)..)
                         .context("text read offset exceeds file size")?,
@@ -1010,12 +998,7 @@ impl Host for Services {
                             "<exec>".into()
                         }
                     });
-                let program = compile_with_preprocessor(
-                    &storage,
-                    &source,
-                    name == "Scripts.eval",
-                    &mut vm.preprocessor,
-                )?;
+                let program = vm.compile_cached(&storage, &source, name == "Scripts.eval")?;
                 if self.depth >= 128 {
                     return Err(unsupported("dynamic script call depth exceeded"));
                 }
@@ -1490,7 +1473,7 @@ impl Session {
 fn script_context(value: Option<&Value>) -> Value {
     match value {
         None | Some(Value::Void) => Value::object(0),
-        Some(Value::Object(reference)) if reference.object.is_none() => Value::object(0),
+        Some(Value::Object(reference)) if reference.object().is_none() => Value::object(0),
         Some(value) => value.clone(),
     }
 }

@@ -35,7 +35,10 @@ impl ReadOnlyView {
             ReadOnlyData::Array(items) => {
                 (0..items.len()).map(|i| Value::Integer(i as i64)).collect()
             }
-            ReadOnlyData::Dictionary(items) => items.keys().cloned().map(Value::String).collect(),
+            ReadOnlyData::Dictionary(items) => items
+                .keys()
+                .map(|k| Value::from_utf16(k.as_slice()))
+                .collect(),
             ReadOnlyData::Scalar(_) => unreachable!(),
         })
     }
@@ -57,10 +60,8 @@ impl ReadOnlyView {
                 }
             }
             ReadOnlyData::Dictionary(items) => {
-                let Value::String(key) = key.unary("string")? else {
-                    unreachable!()
-                };
-                items.get(&key).cloned()
+                let key = key.to_tjs_string()?;
+                items.get(key.as_slice()).cloned()
             }
             ReadOnlyData::Scalar(_) => unreachable!(),
         })

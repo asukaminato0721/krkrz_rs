@@ -33,7 +33,7 @@ fn id(session: &mut Session, name: &str) -> usize {
     let Value::Object(reference) = session.evaluate(name).unwrap() else {
         panic!("expected Window")
     };
-    reference.object.unwrap()
+    reference.object().unwrap()
 }
 
 #[test]

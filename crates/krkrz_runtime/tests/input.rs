@@ -141,7 +141,7 @@ fn legacy_quake_moves_presentation_and_hit_testing_then_restores_origin() {
     let Value::Object(reference) = &w else {
         panic!("expected Window")
     };
-    let id = reference.object.unwrap();
+    let id = reference.object().unwrap();
     let mut frame = krkrz_runtime::WindowFrameState::default();
     assert!(
         s.capture_window_if_changed(&w, &mut frame)
@@ -230,7 +230,7 @@ fn host_resizable_canvas_fits_content_and_transforms_pointer_coordinates() {
     let Value::Object(reference) = &w else {
         panic!("expected Window")
     };
-    let id = reference.object.unwrap();
+    let id = reference.object().unwrap();
     s.services.windows.get_mut(&id).unwrap().fit_to_client = true;
     for (size, rect) in [
         ([300, 100], [50, 0, 200, 100]),

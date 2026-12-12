@@ -188,7 +188,7 @@ impl Character {
             ("shadow", f["Shadow"].clone()),
             ("cw", real(self.width)),
             ("bold", f["Bold"].clone()),
-            ("text", Value::String(self.text.clone())),
+            ("text", Value::from_utf16(self.text.as_slice())),
             ("delay", real(self.delay)),
             ("shadowColor", f["ShadowColor"].clone()),
             ("x", real(self.x)),
@@ -204,7 +204,7 @@ impl Character {
                 [
                     ("size", real(ruby.size)),
                     ("x", real(ruby.x)),
-                    ("text", Value::String(ruby.text.clone())),
+                    ("text", Value::from_utf16(ruby.text.as_slice())),
                     ("y", real(ruby.y)),
                 ],
             )?;
@@ -341,7 +341,7 @@ impl Renderer {
             "TextRender layout requires clear or setRenderSize"
         );
         Ok(match name {
-            "renderText" => Value::String(self.render_text.clone()),
+            "renderText" => Value::from_utf16(self.render_text.as_slice()),
             "renderCount" => Value::Integer(self.count as i64),
             "renderLines" => Value::Integer(self.lines.len() as i64),
             "renderDelay" => real(self.delay * self.time_scale),
@@ -378,7 +378,7 @@ impl Services {
             anyhow::bail!("TextRenderBase requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("TextRenderBase requires a non-null context")?;
         if op == "@initialize" {
             self.text_renderers.insert(id, Renderer::default());
@@ -455,7 +455,7 @@ impl Services {
             "setDefault" | "setFont" | "setStyle" => {
                 let value = arg(0)?;
                 ensure!(
-                    matches!(value, Value::Object(o) if o.object.is_some()),
+                    matches!(value, Value::Object(o) if o.object().is_some()),
                     "TextRender settings require an object"
                 );
                 let before = font_signature(&self.renderer(id)?.current);
@@ -490,7 +490,7 @@ impl Services {
             "setOption" => {
                 let value = arg(0)?;
                 ensure!(
-                    matches!(value, Value::Object(o) if o.object.is_some()),
+                    matches!(value, Value::Object(o) if o.object().is_some()),
                     "TextRender options require an object"
                 );
                 for name in [
@@ -700,7 +700,7 @@ impl Services {
             vm,
             context,
             "onGetTextWidth",
-            &[Value::String(text), real(size)],
+            &[Value::from_utf16(text), real(size)],
             budget,
         )?;
         ensure!(
@@ -821,9 +821,7 @@ impl Services {
             args.len() >= 5,
             "TextRenderBase.render requires five arguments"
         );
-        let Value::String(mut units) = args[0].unary("string")? else {
-            unreachable!()
-        };
+        let mut units = args[0].to_tjs_string()?.to_vec();
         if units.len() > 4 << 20 {
             return Err(unsupported("TextRender input limit exceeded"));
         }
@@ -974,7 +972,7 @@ impl Services {
                         let text = terminated(&units, &mut i, 59)?;
                         self.renderer(id)?
                             .current
-                            .insert("Face", Value::String(text));
+                            .insert("Face", Value::from_utf16(text));
                         self.font_changed(vm, id, context, budget)?;
                     }
                     112 | 100 | 119 | 68 | 48..=57 => {
@@ -988,7 +986,7 @@ impl Services {
                                 vm,
                                 context,
                                 "onLabel",
-                                &[Value::String(name)],
+                                &[Value::from_utf16(name)],
                                 budget,
                             )?;
                             delay = delay.max(numeric(&value)?);
@@ -1034,13 +1032,10 @@ impl Services {
             if !escaped && unit == 36 {
                 let expr = terminated(&units, &mut i, 59)?;
                 let value = self
-                    .text_callback(vm, context, "onEval", &[Value::String(expr)], budget)?
-                    .unary("string")?;
-                let Value::String(value) = value else {
-                    unreachable!()
-                };
+                    .text_callback(vm, context, "onEval", &[Value::from_utf16(expr)], budget)?
+                    .to_tjs_string()?;
                 let mut literal = vec![];
-                for ch in value {
+                for &ch in value.as_slice() {
                     charge(budget)?;
                     if matches!(ch, 37 | 35 | 91 | 36 | 38 | 92) {
                         literal.push(92);

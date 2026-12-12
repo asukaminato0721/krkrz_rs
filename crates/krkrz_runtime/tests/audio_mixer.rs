@@ -67,7 +67,7 @@ fn global_focus_muting_preserves_source_time_and_restores_audio() {
     let Value::Object(reference) = &window else {
         unreachable!()
     };
-    let id = reference.object.unwrap();
+    let id = reference.object().unwrap();
     session.tick(1).unwrap();
     assert!(session.take_audio().iter().any(|sample| *sample != 0.0));
     let before = session

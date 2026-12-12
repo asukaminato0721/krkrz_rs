@@ -85,7 +85,7 @@ impl Services {
             anyhow::bail!("AlphaMovie requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("AlphaMovie requires a non-null context")?;
         if operation == "@initialize" {
             self.alpha_movies.entry(id).or_default();
@@ -127,7 +127,7 @@ impl Services {
                 anyhow::bail!("AlphaMovie.showNextImage requires a Layer");
             };
             let target = target
-                .object
+                .object()
                 .context("AlphaMovie.showNextImage requires a non-null Layer")?;
             ensure!(
                 self.layers.contains_key(&target),

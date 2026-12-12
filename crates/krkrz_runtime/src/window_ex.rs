@@ -203,7 +203,7 @@ impl Services {
                     vm.get_property(&object, &Value::string(part), false, false, self, budget)?;
             }
             ensure!(
-                matches!(object, Value::Object(r) if r.object.is_some()),
+                matches!(object, Value::Object(r) if r.object().is_some()),
                 "Cannot convert the variable type ((void) to Object)"
             );
             receivers.insert(namespace.clone(), object);
@@ -238,7 +238,7 @@ impl Services {
 }
 fn id(value: &Value) -> Result<usize> {
     if let Value::Object(r) = value {
-        return r.object.context("WindowEx requires a non-null context");
+        return r.object().context("WindowEx requires a non-null context");
     }
     anyhow::bail!("WindowEx requires an object context")
 }
@@ -285,14 +285,11 @@ impl Services {
             let Value::Object(reference) = value else {
                 anyhow::bail!("system menu item must be an Object");
             };
-            let Some(object) = reference.object else {
+            let Some(object) = reference.object() else {
                 continue;
             };
             // AsObjectNoAddRef ignores the input closure's bound context.
-            let receiver = Value::Object(krkrz_tjs::ObjectRef {
-                object: Some(object),
-                context: Some(object),
-            });
+            let receiver = Value::bound_object(object);
             let mut get = |services: &mut Self, vm: &mut Vm, key: &str| {
                 vm.get_property(
                     &receiver,
@@ -323,12 +320,7 @@ impl Services {
             if item.caption != "-" {
                 let children = get(self, vm, "children")?;
                 if let Value::Object(reference) = children {
-                    let children = reference.object.map_or(Value::NULL, |object| {
-                        Value::Object(krkrz_tjs::ObjectRef {
-                            object: Some(object),
-                            context: Some(object),
-                        })
-                    });
+                    let children = reference.object().map_or(Value::NULL, Value::bound_object);
                     item.children =
                         self.build_system_menu(vm, &children, command, depth + 1, budget)?;
                 }
@@ -639,12 +631,7 @@ impl Services {
                 let Value::Object(reference) = arg(0)? else {
                     anyhow::bail!("exSystemMenu requires an Object");
                 };
-                state.system_menu_source = reference.object.map(|object| {
-                    Value::Object(krkrz_tjs::ObjectRef {
-                        object: Some(object),
-                        context: Some(object),
-                    })
-                });
+                state.system_menu_source = reference.object().map(Value::bound_object);
                 self.rebuild_system_menu(vm, id, budget)?;
                 return Ok(Value::Void);
             }

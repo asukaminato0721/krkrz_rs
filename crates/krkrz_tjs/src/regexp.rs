@@ -1,5 +1,9 @@
 //! RegExp bindings using a Rust matcher; offsets exposed to TJS are UTF-16 units.
-use crate::{Host, Value, Vm, object::ObjectKind, unsupported};
+use crate::{
+    Host, Value, Vm,
+    object::{ObjectKind, RegExpMethod},
+    unsupported,
+};
 use anyhow::{Context, Result, ensure};
 use fancy_regex::{Regex, RegexBuilder};
 use std::sync::Arc;
@@ -78,27 +82,29 @@ impl Vm {
         ] {
             self.set_member(&value, &Value::string(key), Value::string(""))?;
         }
-        let matches = self.allocate(ObjectKind::Array(vec![]))?;
+        let matches = self.new_array(vec![])?;
         self.set_member(&value, &Value::string("matches"), matches)?;
         Ok(value)
     }
     pub(crate) fn regexp_method(
         &mut self,
         receiver: &Value,
-        name: &str,
+        method: RegExpMethod,
         args: &[Value],
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<Value> {
         let id = self.object_id(receiver)?;
-        let ObjectKind::RegExp { compiled, global } = self.objects[id].kind.clone() else {
+        let ObjectKind::RegExp { compiled, global } = &self.objects[id].kind else {
             return Err(unsupported("string operation requires a RegExp object"));
         };
+        let compiled = Arc::clone(compiled);
+        let global = *global;
         let subject = text(args.first().context("RegExp requires a target string")?)?;
         ensure!(subject.len() <= 32_000_000, "RegExp subject exceeds limit");
         charge(budget)?;
-        if name == "replace" || name == "split" {
-            let replacement = if name == "replace" {
+        if matches!(method, RegExpMethod::Replace | RegExpMethod::Split) {
+            let replacement = if method == RegExpMethod::Replace {
                 Some(
                     args.get(1)
                         .context("RegExp.replace requires a replacement")?,
@@ -111,50 +117,55 @@ impl Vm {
             let mut parts = vec![];
             let mut offset = 0;
             let mut matched = false;
-            while let Some(groups) = captures(&compiled, &subject[offset..], 0)? {
-                matched = true;
-                charge(budget)?;
-                let (begin, end) = groups[0];
-                let prefix = &subject[offset..offset + begin];
-                if let Some(replacement) = replacement {
-                    result.push_str(prefix);
-                    if matches!(replacement, Value::Object(_)) {
-                        let matches = groups
-                            .iter()
-                            .map(|(a, b)| Value::string(&subject[offset + a..offset + b]))
-                            .collect();
-                        let matches = self.allocate(ObjectKind::Array(matches))?;
-                        result.push_str(&text(&self.invoke(
-                            replacement,
-                            receiver,
-                            &[matches],
-                            host,
-                            budget,
-                        )?)?);
-                    } else {
-                        result.push_str(&text(replacement)?);
+            let mut keep_going = true;
+            while keep_going {
+                if let Some(groups) = captures(&compiled, &subject[offset..], 0)? {
+                    matched = true;
+                    charge(budget)?;
+                    let (begin, end) = groups[0];
+                    let prefix = &subject[offset..offset + begin];
+                    if let Some(replacement) = replacement {
+                        result.push_str(prefix);
+                        if matches!(replacement, Value::Object(_)) {
+                            let matches = groups
+                                .iter()
+                                .map(|(a, b)| Value::string(&subject[offset + a..offset + b]))
+                                .collect();
+                            let matches = self.new_array(matches)?;
+                            result.push_str(&text(&self.invoke(
+                                replacement,
+                                receiver,
+                                &[matches],
+                                host,
+                                budget,
+                            )?)?);
+                        } else {
+                            result.push_str(&text(replacement)?);
+                        }
+                    } else if !purge || !prefix.is_empty() {
+                        parts.push(Value::string(prefix));
                     }
-                } else if !purge || !prefix.is_empty() {
-                    parts.push(Value::string(prefix));
-                }
-                offset += end;
-                ensure!(
-                    result.len() <= 32_000_000 && parts.len() <= 1_000_000,
-                    "RegExp output exceeds limit"
-                );
-                if (name == "replace" && !global) || offset == subject.len() {
-                    break;
+                    offset += end;
+                    ensure!(
+                        result.len() <= 32_000_000 && parts.len() <= 1_000_000,
+                        "RegExp output exceeds limit"
+                    );
+                    if (method == RegExpMethod::Replace && !global) || offset == subject.len() {
+                        keep_going = false;
+                    }
+                } else {
+                    keep_going = false;
                 }
             }
             let tail = &subject[offset..];
-            if name == "replace" {
+            if method == RegExpMethod::Replace {
                 result.push_str(tail);
                 return Ok(Value::string(&result));
             }
             if !matched || !purge || !tail.is_empty() {
                 parts.push(Value::string(tail));
             }
-            return self.allocate(ObjectKind::Array(parts));
+            return self.new_array(parts);
         }
         let start = self
             .get_member(receiver, &Value::string("start"), false)?
@@ -162,15 +173,22 @@ impl Vm {
             .max(0) as usize;
         let mut units = 0;
         let mut byte_start = subject.len();
-        for (i, ch) in subject.char_indices() {
-            if units >= start {
-                byte_start = i;
-                break;
+        let mut chars = subject.char_indices();
+        let mut found_start = false;
+        while !found_start {
+            if let Some((i, ch)) = chars.next() {
+                if units >= start {
+                    byte_start = i;
+                    found_start = true;
+                } else {
+                    units += ch.len_utf16();
+                }
+            } else {
+                found_start = true;
             }
-            units += ch.len_utf16();
         }
         let groups = captures(&compiled, &subject, byte_start)?;
-        let matches = self.allocate(ObjectKind::Array(
+        let matches = self.new_array(
             groups
                 .as_ref()
                 .map(|groups| {
@@ -180,12 +198,15 @@ impl Vm {
                         .collect()
                 })
                 .unwrap_or_default(),
-        ))?;
-        if name == "match" {
+        )?;
+        if method == RegExpMethod::Match {
             return Ok(matches);
         }
-        if name != "exec" && name != "test" {
-            return Err(unsupported(format!("unsupported RegExp operation: {name}")));
+        if !matches!(method, RegExpMethod::Exec | RegExpMethod::Test) {
+            return Err(unsupported(format!(
+                "unsupported RegExp operation: {}",
+                method.as_str()
+            )));
         }
         self.set_member(receiver, &Value::string("input"), Value::string(&subject))?;
         self.set_member(receiver, &Value::string("matches"), matches.clone())?;
@@ -226,7 +247,7 @@ impl Vm {
         if let Some(class) = self.globals.get("RegExp").cloned() {
             self.set_member(&class, &Value::string("lastRegExp"), receiver.clone())?;
         }
-        if name == "test" {
+        if method == RegExpMethod::Test {
             Ok(Value::Integer(i64::from(groups.is_some())))
         } else {
             Ok(matches)

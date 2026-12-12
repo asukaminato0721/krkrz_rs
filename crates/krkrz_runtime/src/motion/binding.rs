@@ -4,7 +4,7 @@ use super::{
 };
 use crate::Services;
 use anyhow::{Context, Result, ensure};
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use lru::LruCache;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -123,11 +123,12 @@ impl State {
 }
 
 fn object(value: &Value) -> Result<usize> {
-    match value {
-        Value::Object(ObjectRef {
-            object: Some(id), ..
-        }) => Ok(*id),
-        _ => anyhow::bail!("Motion requires a non-null object"),
+    if let Value::Object(reference) = value
+        && let Some(id) = reference.object()
+    {
+        Ok(id)
+    } else {
+        anyhow::bail!("Motion requires a non-null object")
     }
 }
 fn number(value: &Value) -> Result<f64> {

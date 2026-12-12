@@ -43,7 +43,7 @@ fn number(v: &Value) -> Result<f32> {
 }
 fn id(v: &Value) -> Result<usize> {
     match v {
-        Value::Object(r) => r.object.context("GdiPlus requires a non-null context"),
+        Value::Object(r) => r.object().context("GdiPlus requires a non-null context"),
         _ => bail!("GdiPlus requires an object context"),
     }
 }
@@ -124,10 +124,10 @@ impl Services {
         fields: [&str; N],
         budget: &mut u64,
     ) -> Result<[f32; N]> {
-        if kind == "Matrix" && !matches!(v, Value::Object(r) if r.object.is_some()) {
+        if kind == "Matrix" && !matches!(v, Value::Object(r) if r.object().is_some()) {
             bail!("GdiPlus matrix conversion requires a non-null object");
         }
-        if matches!(v, Value::Object(r) if r.object.is_none()) {
+        if matches!(v, Value::Object(r) if r.object().is_none()) {
             bail!("GdiPlus cannot convert a null object to geometry");
         }
         if let Ok(id) = id(v) {

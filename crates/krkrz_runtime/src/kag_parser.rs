@@ -2,7 +2,7 @@
 use crate::{Services, layer::object};
 use anyhow::{Context, Result, ensure};
 use krkrz_kag::native::{Attribute, Position, Source, Tag, scan_tag};
-use krkrz_tjs::{Value, Vm, compile_expression, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 mod args;
 use args::Arguments;
@@ -132,15 +132,12 @@ fn charge(budget: &mut u64) -> Result<()> {
 }
 fn utf16(value: &Value) -> Vec<u16> {
     match value {
-        Value::String(v) => v.clone(),
+        Value::String(v) => v.to_vec(),
         _ => value.text().encode_utf16().collect(),
     }
 }
 fn bound(id: usize) -> Value {
-    Value::Object(krkrz_tjs::ObjectRef {
-        object: Some(id),
-        context: Some(id),
-    })
+    Value::bound_object(id)
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     crate::plugins::declare_class(vm, "KAGParser")?;
@@ -190,7 +187,7 @@ impl Services {
         budget: &mut u64,
     ) -> Result<Value> {
         let storage = self.kag_parsers[&id].borrow().storage.clone();
-        let program = compile_expression(&storage, &expression.text())?;
+        let program = vm.compile_cached(&storage, &expression.text(), true)?;
         let result = vm.execute_in_context(&program, &bound(id), self, budget)?;
         ensure!(
             self.kag_parsers.get(&id).is_some_and(|p| p.borrow().alive),
@@ -209,8 +206,8 @@ impl Services {
             handle.borrow_mut().clear_buffer();
             let result =
                 self.kag_event(vm, id, "onScenarioLoad", &[Value::string(name)], budget)?;
-            let units = if let Some(Value::String(s)) = result {
-                s
+            let units: Vec<u16> = if let Some(Value::String(s)) = result {
+                s.to_vec()
             } else {
                 krkrz_assets::text::decode(&self.read_storage(name)?)?
                     .encode_utf16()
@@ -343,7 +340,7 @@ impl Services {
             return Ok(match key {
                 "curLine" => Value::Integer(p.position.line as i64),
                 "curPos" => Value::Integer(p.position.pos as i64),
-                "curLineStr" => Value::String(p.current_line.clone()),
+                "curLineStr" => Value::from_utf16(p.current_line.as_slice()),
                 "curStorage" => Value::string(&p.storage),
                 "curLabel" => Value::string(&p.label),
                 "ignoreCR" => Value::Integer(p.ignore_cr.into()),
@@ -524,7 +521,7 @@ impl Services {
             return Ok(());
         }
         let value = if attr.entity {
-            let value = self.kag_eval(vm, id, &Value::String(attr.value.clone()), budget)?;
+            let value = self.kag_eval(vm, id, &Value::from_utf16(attr.value.as_slice()), budget)?;
             if matches!(value, Value::Void) {
                 value
             } else {
@@ -538,15 +535,15 @@ impl Services {
                 let name = String::from_utf16_lossy(&attr.value[..end]);
                 let value = top.get(vm, &name)?;
                 if matches!(value, Value::Void) && split.is_some() {
-                    Value::String(attr.value[end + 1..].to_vec())
+                    Value::from_utf16(&attr.value[end + 1..])
                 } else {
                     value
                 }
             } else {
-                Value::String(attr.value.clone())
+                Value::from_utf16(attr.value.as_slice())
             }
         } else {
-            Value::String(attr.value.clone())
+            Value::from_utf16(attr.value.as_slice())
         };
         if attr.name == "cond" {
             *condition = self.kag_eval(vm, id, &value, budget)?.truth()?;
@@ -597,7 +594,7 @@ impl Services {
                         let caption = line
                             .iter()
                             .position(|c| *c == 124)
-                            .map_or(Value::Void, |i| Value::String(line[i + 1..].to_vec()));
+                            .map_or(Value::Void, |i| Value::from_utf16(&line[i + 1..]));
                         (Value::string(&p.label), caption)
                     };
                     self.kag_event(vm, id, "onLabel", &[label, caption], budget)?;
@@ -650,7 +647,7 @@ impl Services {
                             id,
                             "onScript",
                             &[
-                                Value::String(script),
+                                Value::from_utf16(script),
                                 Value::string(&storage),
                                 Value::Integer(start as i64),
                             ],
@@ -717,7 +714,7 @@ impl Services {
                         Value::string(if ch == 10 { "r" } else { "ch" }),
                     )?;
                     if ch != 10 {
-                        p.args.add(vm, "text", Value::String(vec![ch]))?;
+                        p.args.add(vm, "text", Value::from_utf16(&[ch][..]))?;
                     }
                     return p.args.result(vm);
                 }
@@ -768,7 +765,7 @@ impl Services {
                 if kind == "endmacro" {
                     let (name, mut text) = p.recording.take().unwrap();
                     text.extend("[macropop]".encode_utf16());
-                    vm.set_member(&p.macros, &Value::string(&name), Value::String(text))?;
+                    vm.set_member(&p.macros, &Value::string(&name), Value::from_utf16(text))?;
                 } else {
                     p.recording.as_mut().unwrap().1.extend_from_slice(&tag.raw);
                 }

@@ -83,8 +83,8 @@ impl Lexer<'_> {
             kind: Kind::Symbol(s.into()),
             location: at.clone(),
         };
-        let literal = |s| Token {
-            kind: Kind::Literal(Value::String(s)),
+        let literal = |s: Vec<u16>| Token {
+            kind: Kind::Literal(Value::from_utf16(s)),
             location: at.clone(),
         };
         let mut tokens = vec![symbol("("), literal(vec![])];
@@ -385,7 +385,7 @@ impl Lexer<'_> {
                     ensure!(bytes.len() <= 64 << 20, "octet literal exceeds size limit");
                 }
                 ensure!(bytes.len() <= 64 << 20, "octet literal exceeds size limit");
-                Kind::Literal(Value::Octet(bytes))
+                Kind::Literal(Value::octet(bytes))
             } else if c == '/' && self.reserved && self.expect_operand {
                 self.bump();
                 let mut pattern = String::new();
@@ -518,7 +518,7 @@ impl Lexer<'_> {
                         units.extend(ch.encode_utf16(&mut [0; 2]).iter().copied());
                     }
                 }
-                Kind::Literal(Value::String(units))
+                Kind::Literal(Value::from_utf16(units))
             } else {
                 let mut symbol = None;
                 for op in [
@@ -601,7 +601,7 @@ mod tests {
     #[test]
     fn comments_and_utf16() {
         let t = lex("t", "/* a /* b */ */\n'\\xd800' // x\n42").unwrap();
-        assert_eq!(t[0].kind, Kind::Literal(Value::String(vec![0xd800])));
+        assert_eq!(t[0].kind, Kind::Literal(Value::from_utf16(vec![0xd800])));
         assert_eq!(t[0].location.line, 2);
         assert_eq!(t[1].location.line, 3);
     }

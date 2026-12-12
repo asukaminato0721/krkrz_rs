@@ -2,7 +2,7 @@
 use crate::Services;
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::media::Image;
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -177,13 +177,10 @@ pub(crate) fn object(value: &Value) -> Result<Option<usize>> {
     let Value::Object(reference) = value else {
         anyhow::bail!("expected an Object");
     };
-    Ok(reference.object)
+    Ok(reference.object())
 }
 fn bound(id: usize) -> Value {
-    Value::Object(ObjectRef {
-        object: Some(id),
-        context: Some(id),
-    })
+    Value::bound_object(id)
 }
 fn int(value: &Value) -> Result<i32> {
     Ok(value.integer()? as i32)

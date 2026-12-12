@@ -21,7 +21,7 @@ impl Host for NativeHost {
         let Value::Object(reference) = context else {
             bail!("object context required")
         };
-        let id = reference.object.unwrap();
+        let id = reference.object().unwrap();
         if name == "Native.@initialize" {
             self.instances.insert(id, 2);
             return Ok(Value::Void);

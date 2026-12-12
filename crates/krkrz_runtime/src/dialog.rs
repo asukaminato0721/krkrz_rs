@@ -38,7 +38,7 @@ enum Object {
 }
 fn id(v: &Value) -> Result<usize> {
     match v {
-        Value::Object(r) => r.object.context("WIN32Dialog requires a non-null object"),
+        Value::Object(r) => r.object().context("WIN32Dialog requires a non-null object"),
         _ => bail!("WIN32Dialog requires an object"),
     }
 }
@@ -118,7 +118,7 @@ impl Template {
     }
     fn text(&self, k: &str) -> Vec<u16> {
         match self.fields.get(k) {
-            Some(Value::String(s)) => s.clone(),
+            Some(Value::String(s)) => s.to_vec(),
             _ => vec![],
         }
     }

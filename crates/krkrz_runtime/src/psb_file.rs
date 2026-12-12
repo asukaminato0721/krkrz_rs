@@ -50,11 +50,10 @@ pub(crate) fn convert(value: Psb, bytes: &[u8], budget: &mut u64) -> Result<Arc<
             let end = offset
                 .checked_add(length)
                 .context("PSB resource range overflow")?;
-            ReadOnlyData::Scalar(Value::Octet(
+            ReadOnlyData::Scalar(Value::octet(
                 bytes
                     .get(offset..end)
-                    .context("PSB resource outside storage")?
-                    .to_vec(),
+                    .context("PSB resource outside storage")?,
             ))
         }
     };
@@ -73,7 +72,7 @@ impl Services {
             anyhow::bail!("PSBFile requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("PSBFile requires a non-null context")?;
         match operation {
             "@initialize" => {

@@ -3,7 +3,7 @@
 use crate::Services;
 use anyhow::{Context, Result, bail, ensure};
 use krkrz_assets::media::Image;
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
@@ -94,13 +94,10 @@ fn id(value: &Value) -> Result<usize> {
     let Value::Object(r) = value else {
         bail!("MenuItem requires an object context");
     };
-    r.object.context("MenuItem requires a non-null context")
+    r.object().context("MenuItem requires a non-null context")
 }
 fn bound(id: usize) -> Value {
-    Value::Object(ObjectRef {
-        object: Some(id),
-        context: Some(id),
-    })
+    Value::bound_object(id)
 }
 fn charge(budget: &mut u64) -> Result<()> {
     *budget = budget
@@ -407,7 +404,7 @@ impl Services {
                 }
                 Value::Object(reference) => {
                     let layer = reference
-                        .object
+                        .object()
                         .and_then(|id| self.layers.get(&id))
                         .context("no layer object.")?;
                     let image = layer.image.as_ref().context("layer has no image")?;

@@ -172,8 +172,10 @@ impl Vm {
                     }
                 } else {
                     // Entropy is supplied by the session's replayable random stream.
-                    let low = (self.math_call("random", &[], true)?.real()? * 4294967296.0) as u64;
-                    let high = (self.math_call("random", &[], true)?.real()? * 4294967296.0) as u64;
+                    let low = (self.math_call(crate::object::MathOp::Random, &[], true)?.real()?
+                        * 4294967296.0) as u64;
+                    let high = (self.math_call(crate::object::MathOp::Random, &[], true)?.real()?
+                        * 4294967296.0) as u64;
                     Generator::seed(low | (high << 32))
                 };
                 self.objects[id].random_generator = Some(Box::new(generator));

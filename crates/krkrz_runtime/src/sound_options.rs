@@ -12,11 +12,11 @@ impl Services {
                 self.sound_options = None;
                 Ok(Value::Void)
             }
-            "ktSndOptDlg_GetState" => Ok(Value::Octet(
+            "ktSndOptDlg_GetState" => Ok(Value::octet(
                 self.sound_options
                     .as_ref()
                     .context("sound options dialog is not initialized")?
-                    .clone(),
+                    .as_slice(),
             )),
             _ => {
                 ensure!(args.len() == 15, "ktSndOptDlg_Init requires 15 arguments");
