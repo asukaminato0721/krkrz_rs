@@ -14,6 +14,7 @@ mod prerendered;
 mod raster;
 mod system;
 pub(crate) use raster::TextGlyph;
+pub use system::{SystemFontFace, load_system_font};
 
 #[derive(Clone)]
 struct Face {

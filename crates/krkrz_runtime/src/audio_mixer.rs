@@ -7,6 +7,7 @@ use krkrz_tjs::{Value, unsupported};
 
 const RATE: u64 = 48_000;
 mod resampler;
+pub use resampler::OutputResampler;
 pub(crate) use resampler::Source;
 impl Session {
     /// Drain stereo PCM at 48,000 frames per second from the latest tick. A

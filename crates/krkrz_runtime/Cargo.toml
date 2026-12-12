@@ -8,7 +8,6 @@ license = "MIT AND BSD-3-Clause"
 na_mpeg2_decoder.workspace = true
 anyhow.workspace = true
 flate2.workspace = true
-async-executor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 krkrz_core.workspace = true

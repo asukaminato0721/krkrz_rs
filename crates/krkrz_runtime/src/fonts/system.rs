@@ -59,6 +59,29 @@ impl SystemFont {
     }
 }
 
+pub struct SystemFontFace {
+    pub data: Vec<u8>,
+    pub index: u32,
+}
+
+/// Query installed system fonts for the first matching family name.
+pub fn load_system_font(families: &[&str]) -> Option<SystemFontFace> {
+    let mut database = fontdb::Database::new();
+    database.load_system_fonts();
+    let names: Vec<_> = families
+        .iter()
+        .map(|name| fontdb::Family::Name(name))
+        .collect();
+    let id = database.query(&fontdb::Query {
+        families: &names,
+        ..Default::default()
+    })?;
+    database.with_face_data(id, |bytes, index| SystemFontFace {
+        data: bytes.to_vec(),
+        index,
+    })
+}
+
 pub(super) fn resolve(name: &str) -> Option<FaceSelection<'static>> {
     static SYSTEM: OnceLock<Option<SystemFont>> = OnceLock::new();
     SYSTEM

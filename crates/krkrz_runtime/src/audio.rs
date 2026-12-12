@@ -5,6 +5,7 @@ use krkrz_assets::{
     media::Audio,
     sli::{Link, LoopInfo},
 };
+pub use crate::audio_mixer::OutputResampler;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
