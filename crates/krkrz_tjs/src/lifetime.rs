@@ -35,7 +35,7 @@ impl Vm {
         // objects (including the four builtin constructors) are custom objects.
         let native_method = match &object.kind {
             ObjectKind::Native(NativeTarget::Builtin(builtin)) => !builtin.is_builtin_constructor(),
-            ObjectKind::Native(NativeTarget::Host(name)) => name.as_ref() != "Exception",
+            ObjectKind::Native(NativeTarget::Host { .. }) => true,
             ObjectKind::Method { .. } => true,
             _ => false,
         };
@@ -96,14 +96,17 @@ impl Vm {
         }
         let finalizers = std::mem::take(&mut self.objects[id].native_finalizers);
         for finalizer in finalizers.iter().rev() {
-            // Date's native Invalidate is empty. Cached native closures can
-            // still read its timestamp after the script object is invalidated.
-            if !matches!(
-                finalizer.as_ref(),
-                "Date.@invalidate" | "RandomGenerator.@invalidate"
-            ) {
-                host.call_with_context(self, finalizer, &Value::object(id), &[], budget)?;
-            }
+            host.call(
+                self,
+                crate::HostCall {
+                    tag: finalizer.tag,
+                    name: &finalizer.name,
+                    context: &Value::object(id),
+                    args: &[],
+                    result_needed: false,
+                },
+                budget,
+            )?;
         }
         let object = &mut self.objects[id];
         object.members = None;

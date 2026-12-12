@@ -82,7 +82,17 @@ impl Vm {
         let result = Value::bound_object(id);
         if method == "load" {
             let mode = args.get(1).cloned().unwrap_or(Value::Void);
-            let content = host.call(self, "TextStream.read", &[arg(0)?.clone(), mode], budget)?;
+            let content = host.call(
+                self,
+                crate::HostCall {
+                    tag: crate::HostTag::NONE,
+                    name: "TextStream.read",
+                    context: &Value::object(0),
+                    args: &[arg(0)?.clone(), mode],
+                    result_needed: true,
+                },
+                budget,
+            )?;
             let Value::String(content) = content else {
                 anyhow::bail!("text reader returned a non-string");
             };
@@ -170,12 +180,17 @@ impl Vm {
         };
         host.call(
             self,
-            if core {
-                "TextStream.write"
-            } else {
-                "TextStream.writePlugin"
+            crate::HostCall {
+                tag: crate::HostTag::NONE,
+                name: if core {
+                    "TextStream.write"
+                } else {
+                    "TextStream.writePlugin"
+                },
+                context: &Value::object(0),
+                args: &[arg(0)?.clone(), units, mode],
+                result_needed: false,
             },
-            &[arg(0)?.clone(), units, mode],
             budget,
         )?;
         Ok(if core { result } else { Value::Void })

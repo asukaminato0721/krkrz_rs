@@ -1,7 +1,7 @@
 use crate::{
     Class, Host, Property, Value, Vm,
     dispatch::MemberLookup,
-    object::{NativeTarget, ObjectKind},
+    object::{ClassInitializer, NativeFinalizer, NativeTarget, ObjectKind},
     value::HashedKey,
     vm::Frame,
 };
@@ -91,7 +91,7 @@ impl Vm {
     pub(crate) fn define_class(&mut self, definition: Arc<Class>) -> Result<Value> {
         let value = self.allocate(ObjectKind::Class {
             definition: Arc::clone(&definition),
-            native_initializer: None,
+            initializer: ClassInitializer::None,
         })?;
         let id = self.object_id(&value)?;
         for function in &definition.methods {
@@ -236,11 +236,11 @@ impl Vm {
     ) -> Result<()> {
         ensure!(depth < 128, "class inheritance depth exceeded");
         self.object_id(&Value::object(class))?;
-        let (definition, native_initializer) = match &self.objects[class].kind {
+        let (definition, class_init) = match &self.objects[class].kind {
             ObjectKind::Class {
                 definition,
-                native_initializer,
-            } => (Arc::clone(definition), native_initializer.clone()),
+                initializer,
+            } => (Arc::clone(definition), initializer.clone()),
             _ => bail!("invalid class object"),
         };
         let context = self.object_id(instance)?;
@@ -252,21 +252,33 @@ impl Vm {
             let base = self.object_id(&base)?;
             self.initialize_instance(base, instance, host, budget, depth + 1)?;
         }
-        if let Some(initializer) = native_initializer {
-            if initializer.as_ref() == "Date.@initialize" {
+        match class_init {
+            ClassInitializer::None => {}
+            ClassInitializer::BuiltinDate => {
                 self.objects[context].date = Some(0);
-            } else if initializer.as_ref() == "RandomGenerator.@initialize" {
-                self.objects[context].random_generator = None;
-            } else {
-                host.call_with_context(self, &initializer, instance, &[], budget)?;
             }
-            let finalizer_name: Arc<str> = Arc::from(format!(
-                "{}.@invalidate",
-                initializer
-                    .strip_suffix(".@initialize")
-                    .expect("native initializer suffix")
-            ));
-            self.objects[context].native_finalizers.push(finalizer_name);
+            ClassInitializer::BuiltinRandomGenerator => {
+                self.objects[context].random_generator = None;
+            }
+            ClassInitializer::Host(lifecycle) => {
+                host.call(
+                    self,
+                    crate::HostCall {
+                        tag: lifecycle.tag,
+                        name: &lifecycle.init,
+                        context: instance,
+                        args: &[],
+                        result_needed: false,
+                    },
+                    budget,
+                )?;
+                self.objects[context]
+                    .native_finalizers
+                    .push(NativeFinalizer {
+                        tag: lifecycle.tag,
+                        name: lifecycle.finalize,
+                    });
+            }
         }
         // Unified COW class member installation: the base class attaches its
         // cached non-static snapshot in O(1); derived classes overlay only

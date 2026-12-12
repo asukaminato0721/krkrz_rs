@@ -43,7 +43,9 @@ pub mod window_modal;
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::{cipher::Cipher, storage::Storage, text};
 use krkrz_core::{Limits, save_directory};
-use krkrz_tjs::{Host, Instruction, Value, Vm, compile_with_preprocessor, unsupported};
+use krkrz_tjs::{
+    Host, HostCall, HostTag, Instruction, Value, Vm, compile_with_preprocessor, unsupported,
+};
 pub use layer::WindowFrameState;
 pub use layer::input::InputEvent;
 pub use menu::{MenuAppearance, MenuBitmap};
@@ -53,6 +55,80 @@ use std::{
     path::{Path, PathBuf},
 };
 pub use window_ex::SystemMenuItem;
+
+/// Exhaustive native host domain tag for O(1) method dispatch and targeted GC tracing.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeDomain {
+    Global = 1,
+    Debug = 2,
+    Console = 3,
+    System = 4,
+    Scripts = 5,
+    Storages = 6,
+    Plugins = 7,
+    Window = 8,
+    Layer = 9,
+    Font = 10,
+    Timer = 11,
+    AsyncTrigger = 12,
+    KagParser = 13,
+    WaveSoundBuffer = 14,
+    WaveFlags = 15,
+    PhaseVocoder = 16,
+    VideoOverlay = 17,
+    BasicDrawDevice = 18,
+    MenuItem = 19,
+    WindowEx = 20,
+    AlphaMovie = 21,
+    GdiPlus = 22,
+    TextRenderBase = 23,
+    Dialog = 24,
+    PsbFile = 25,
+    Motion = 26,
+    CsvParser = 27,
+}
+
+impl NativeDomain {
+    #[inline]
+    pub(crate) const fn tag(self) -> HostTag {
+        HostTag(self as u32)
+    }
+
+    #[inline]
+    pub(crate) fn from_tag(tag: HostTag) -> Option<Self> {
+        Some(match tag.0 {
+            1 => Self::Global,
+            2 => Self::Debug,
+            3 => Self::Console,
+            4 => Self::System,
+            5 => Self::Scripts,
+            6 => Self::Storages,
+            7 => Self::Plugins,
+            8 => Self::Window,
+            9 => Self::Layer,
+            10 => Self::Font,
+            11 => Self::Timer,
+            12 => Self::AsyncTrigger,
+            13 => Self::KagParser,
+            14 => Self::WaveSoundBuffer,
+            15 => Self::WaveFlags,
+            16 => Self::PhaseVocoder,
+            17 => Self::VideoOverlay,
+            18 => Self::BasicDrawDevice,
+            19 => Self::MenuItem,
+            20 => Self::WindowEx,
+            21 => Self::AlphaMovie,
+            22 => Self::GdiPlus,
+            23 => Self::TextRenderBase,
+            24 => Self::Dialog,
+            25 => Self::PsbFile,
+            26 => Self::Motion,
+            27 => Self::CsvParser,
+            _ => return None,
+        })
+    }
+}
 #[derive(Clone, Debug, Serialize)]
 pub struct TraceEvent {
     pub time_ms: u64,
@@ -179,7 +255,7 @@ impl Services {
     }
 }
 impl Host for Services {
-    fn gc_roots_into(&self, roots: &mut Vec<Value>) {
+    fn gc_roots(&self, roots: &mut Vec<Value>) {
         // Native window lists and mainWindow are weak references in Kirikiri.
         // An embedding host must explicitly retain any window handles it owns.
         roots.push(self.debug_console.clone());
@@ -191,38 +267,58 @@ impl Host for Services {
         self.layer_draw.gc_roots(roots);
     }
 
-    fn gc_trace_into(&self, id: usize, edges: &mut Vec<Value>) {
-        self.motion.gc_trace(id, edges);
-        if let Some(window) = self.windows.get(&id) {
-            window.gc_trace(edges);
-            self.layer_manager_gc_trace(id, edges);
+    fn gc_trace(&self, id: usize, tag: HostTag, edges: &mut Vec<Value>) {
+        match NativeDomain::from_tag(tag) {
+            Some(NativeDomain::Window) => {
+                if let Some(window) = self.windows.get(&id) {
+                    window.gc_trace(edges);
+                    self.layer_manager_gc_trace(id, edges);
+                }
+                self.window_ex.gc_trace(id, edges);
+                self.menus.gc_trace_window(id, edges);
+            }
+            Some(NativeDomain::Layer) => {
+                if let Some(layer) = self.layers.get(&id) {
+                    layer.gc_trace(edges);
+                    self.layer_shared_manager_gc_trace(id, edges);
+                }
+            }
+            Some(NativeDomain::Timer) => {
+                if let Some(timer) = self.timers.get(&id) {
+                    timer.gc_trace(edges);
+                }
+            }
+            Some(NativeDomain::KagParser) => {
+                if let Some(parser) = self.kag_parsers.get(&id) {
+                    parser.borrow().gc_trace(edges);
+                }
+            }
+            Some(NativeDomain::WaveSoundBuffer) => {
+                if let Some(sound) = self.sounds.get(&id) {
+                    sound.gc_trace(edges);
+                }
+            }
+            Some(NativeDomain::VideoOverlay) => {
+                if let Some(video) = self.videos.get(&id) {
+                    video.gc_trace(edges);
+                }
+            }
+            Some(NativeDomain::TextRenderBase) => {
+                if let Some(renderer) = self.text_renderers.get(&id) {
+                    renderer.gc_trace(edges);
+                }
+            }
+            Some(NativeDomain::WaveFlags) => {
+                if let Some(Some(sound)) = self.wave_flags.get(&id) {
+                    edges.push(Value::object(*sound));
+                }
+            }
+            Some(NativeDomain::AsyncTrigger) => self.async_triggers.gc_trace(id, edges),
+            Some(NativeDomain::MenuItem) => self.menus.gc_trace_item(id, edges),
+            Some(NativeDomain::Dialog) => self.dialogs.gc_trace(id, edges),
+            Some(NativeDomain::Motion) => self.motion.gc_trace(id, edges),
+            _ => {}
         }
-        if let Some(layer) = self.layers.get(&id) {
-            layer.gc_trace(edges);
-            self.layer_shared_manager_gc_trace(id, edges);
-        }
-        if let Some(timer) = self.timers.get(&id) {
-            timer.gc_trace(edges);
-        }
-        if let Some(parser) = self.kag_parsers.get(&id) {
-            parser.borrow().gc_trace(edges);
-        }
-        if let Some(sound) = self.sounds.get(&id) {
-            sound.gc_trace(edges);
-        }
-        if let Some(video) = self.videos.get(&id) {
-            video.gc_trace(edges);
-        }
-        if let Some(renderer) = self.text_renderers.get(&id) {
-            renderer.gc_trace(edges);
-        }
-        if let Some(Some(sound)) = self.wave_flags.get(&id) {
-            edges.push(Value::object(*sound));
-        }
-        self.async_triggers.gc_trace(id, edges);
-        self.menus.gc_trace(id, edges);
-        self.dialogs.gc_trace(id, edges);
-        self.window_ex.gc_trace(id, edges);
     }
 
     fn trace_enabled(&self) -> bool {
@@ -233,307 +329,126 @@ impl Host for Services {
         self.epoch_ms
             .saturating_add(self.time_ms.min(i64::MAX as u64) as i64)
     }
-    fn call_with_result(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-        result_needed: bool,
-    ) -> Result<Value> {
-        if name == "WaveSoundBuffer.getSample" {
-            return self.sample_call(vm, "getSample", context, args, budget, result_needed);
-        }
-        // TJS compiles eval as an expression with a return only when the caller
-        // requested a result. Discarded eval permits result-less swap operations.
-        let name = match (name, result_needed) {
-            ("Scripts.eval", false) => "Scripts.evalDiscard",
-            ("Scripts.evalStorage", false) => "Scripts.evalStorageDiscard",
-            _ => name,
-        };
-        self.call_with_context(vm, name, context, args, budget)
-    }
-    fn call_with_context(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-    ) -> Result<Value> {
-        if let Some(operation) = name.strip_prefix("WaveFlags.") {
-            return self.wave_flags_call(operation, context, args);
-        }
-        if let Some(operation) = name.strip_prefix("KAGParser.") {
-            return self.kag_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("BasicDrawDevice.") {
-            return self.draw_device_call(operation, context, args);
-        }
-        if let Some(operation) = name.strip_prefix("WindowEx.") {
-            return self.window_ex_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("Layer.") {
-            return self.layer_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("Font.") {
-            return self.font_call(operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("Timer.") {
-            return self.timer_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("AsyncTrigger.") {
-            return self.async_call(vm, operation, context, args, budget);
-        }
-        if name == "Window.get:menu" {
-            return self.window_menu(vm, context, budget);
-        }
-        if let Some(operation) = name.strip_prefix("MenuItem.") {
-            return self.menu_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("AlphaMovie.") {
-            return self.alpha_movie_call(operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("GdiPlus.") {
-            return self.layer_draw_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("VideoOverlay.") {
-            return self.video_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("PhaseVocoder.") {
-            return self.vocoder_call(operation, context, args);
-        }
-        if let Some(operation) = name.strip_prefix("WaveSoundBuffer.") {
-            return self.sound_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("TextRenderBase.") {
-            return self.text_render_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("WIN32Dialog.") {
-            return self.dialog_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("PSBFile.") {
-            return self.psb_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("Motion.") {
-            return self.motion_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("CSVParser.") {
-            return self.csv_call(vm, operation, context, args, budget);
-        }
-        if let Some(operation) = name.strip_prefix("Window.") {
-            if operation == "get:HWND" {
-                return self.window_handle(context);
-            }
-            if operation == "get:mainWindow" {
-                return Ok(self.main_window.map_or(Value::NULL, Value::bound_object));
-            }
-            let Value::Object(reference) = context else {
-                anyhow::bail!("Window requires an object context")
-            };
-            let id = reference
-                .object()
-                .context("Window requires a non-null context")?;
-            if operation == "@initialize" {
-                self.windows.entry(id).or_default();
-                return Ok(Value::Void);
-            }
-            if operation == "@invalidate" {
-                if self.main_window == Some(id) {
-                    self.main_window = None;
-                }
-                self.cancel_window_timers(id);
-                let registered = if let Some(window) = self.windows.get_mut(&id) {
-                    window.invalidating = true;
-                    std::mem::take(&mut window.registered_objects)
+
+    fn call(&mut self, vm: &mut Vm, call: HostCall<'_>, budget: &mut u64) -> Result<Value> {
+        let HostCall {
+            tag,
+            name,
+            context,
+            args,
+            result_needed,
+        } = call;
+        match NativeDomain::from_tag(tag) {
+            Some(NativeDomain::Layer) => self.layer_call(vm, name, context, args, budget),
+            Some(NativeDomain::Window) => self.window_call(vm, name, context, args, budget),
+            Some(NativeDomain::Font) => self.font_call(name, context, args, budget),
+            Some(NativeDomain::Timer) => self.timer_call(vm, name, context, args, budget),
+            Some(NativeDomain::AsyncTrigger) => self.async_call(vm, name, context, args, budget),
+            Some(NativeDomain::KagParser) => self.kag_call(vm, name, context, args, budget),
+            Some(NativeDomain::WaveSoundBuffer) => {
+                if name == "getSample" {
+                    self.sample_call(vm, name, context, args, budget, result_needed)
                 } else {
-                    Vec::new()
-                };
-                for object in registered {
-                    if let Err(error) = vm.invalidate(&object, self, budget) {
-                        if error.downcast_ref::<krkrz_tjs::VmAbort>().is_some()
-                            || error.downcast_ref::<krkrz_tjs::VmExit>().is_some()
-                        {
-                            return Err(error);
-                        }
-                        self.messages.push(format!("{error:#}"));
-                    }
+                    self.sound_call(vm, name, context, args, budget)
                 }
-                if let Some(window) = self.windows.get(&id) {
-                    let device = window.draw_device.clone();
-                    if matches!(device, Value::Object(_)) && device != Value::NULL {
-                        vm.invalidate(&device, self, budget)?;
-                    }
+            }
+            Some(NativeDomain::WaveFlags) => self.wave_flags_call(name, context, args),
+            Some(NativeDomain::PhaseVocoder) => self.vocoder_call(name, context, args),
+            Some(NativeDomain::VideoOverlay) => self.video_call(vm, name, context, args, budget),
+            Some(NativeDomain::BasicDrawDevice) => self.draw_device_call(name, context, args),
+            Some(NativeDomain::MenuItem) => self.menu_call(vm, name, context, args, budget),
+            Some(NativeDomain::WindowEx) => self.window_ex_call(vm, name, context, args, budget),
+            Some(NativeDomain::AlphaMovie) => self.alpha_movie_call(name, context, args, budget),
+            Some(NativeDomain::GdiPlus) => self.layer_draw_call(vm, name, context, args, budget),
+            Some(NativeDomain::TextRenderBase) => {
+                self.text_render_call(vm, name, context, args, budget)
+            }
+            Some(NativeDomain::Dialog) => self.dialog_call(vm, name, context, args, budget),
+            Some(NativeDomain::PsbFile) => self.psb_call(vm, name, context, args, budget),
+            Some(NativeDomain::Motion) => self.motion_call(vm, name, context, args, budget),
+            Some(NativeDomain::CsvParser) => self.csv_call(vm, name, context, args, budget),
+            Some(NativeDomain::System) => self.system_call(vm, name, args, budget),
+            Some(NativeDomain::Scripts) => {
+                self.scripts_call(vm, name, args, result_needed, budget)
+            }
+            Some(NativeDomain::Storages) => self.storages_call(vm, name, args, budget),
+            Some(NativeDomain::Plugins) => match name {
+                "link" => {
+                    let spelling = args
+                        .first()
+                        .context("Plugins.link: missing argument 0")?
+                        .unary("string")?
+                        .text();
+                    self.plugins_link(vm, spelling, budget)
                 }
-                self.windows.remove(&id);
-                self.window_ex.windows.remove(&id);
-                return Ok(Value::Void);
-            }
-            if matches!(operation, "get:focusedLayer" | "set:focusedLayer") {
-                return self.window_focus(vm, id, operation == "set:focusedLayer", args, budget);
-            }
-            if operation == "set:fullScreen" {
-                let enabled = args
-                    .first()
-                    .context("Window.fullScreen: missing value")?
-                    .truth()?;
-                self.window_full_screen(id, enabled)?;
-                return Ok(Value::Void);
-            }
-            if operation == "set:drawDevice" {
-                let value = args
-                    .first()
-                    .context("Window.drawDevice: missing value")?
-                    .clone();
-                self.set_draw_device(vm, id, value, budget)?;
-                return Ok(Value::Void);
-            }
-            if operation == "update" {
-                let window = self
-                    .windows
-                    .get(&id)
-                    .filter(|window| window.constructed)
-                    .context("Window.update requires a constructed Window")?;
-                if let Some(root) = layer::object(&window.primary_layer)? {
-                    self.layer_before_completion(vm, root, budget)?;
+                "getList" => vm.new_native_array(
+                    self.plugin_names.iter().map(|s| Value::string(s)).collect(),
+                ),
+                _ => Err(unsupported(format!(
+                    "unsupported Kirikiri native operation: Plugins.{name}"
+                ))),
+            },
+            Some(NativeDomain::Debug) => match name {
+                "message" | "notice" => {
+                    self.messages
+                        .push(args.iter().map(Value::text).collect::<Vec<_>>().join(" "));
+                    Ok(Value::Void)
                 }
-                return Ok(Value::Void);
-            }
-            if operation == "showModal" {
-                return self.show_window_modal(vm, context, budget);
-            }
-            let first_window = !self
-                .windows
-                .values()
-                .any(|window| window.constructed && !window.invalidating);
-            let window = self
-                .windows
-                .get_mut(&id)
-                .context("context has no Window native instance")?;
-            if operation == "Window" {
-                if args
-                    .first()
-                    .is_some_and(|v| !matches!(v, Value::Void) && *v != Value::NULL)
-                {
-                    return Err(unsupported("parented windows are not implemented"));
+                "get:console" => Ok(self.debug_console.clone()),
+                _ => Err(unsupported(format!(
+                    "unsupported Kirikiri native operation: Debug.{name}"
+                ))),
+            },
+            Some(NativeDomain::Console) => match name {
+                // There is no separate native console window on this host.
+                "get:visible" => Ok(Value::Integer(0)),
+                "set:visible" => {
+                    args.first()
+                        .context("Console.visible: missing argument 0")?
+                        .truth()?;
+                    Ok(Value::Void)
                 }
-                ensure!(!window.constructed, "Window constructor has already run");
-                let system = vm
-                    .global("System")
-                    .context("System namespace is missing")?;
-                window.caption = vm
-                    .get_member(&system, &Value::string("title"), false)?
-                    .text();
-                window.constructed = true;
-                if first_window {
-                    self.main_window = Some(id);
+                "@initialize" | "@invalidate" | "Console" | "finalize" => Ok(Value::Void),
+                _ => Err(unsupported(format!(
+                    "unsupported Kirikiri native operation: Console.{name}"
+                ))),
+            },
+            Some(NativeDomain::Global) => match name {
+                "layeredwindow" => self.layered_window(args, budget),
+                "drawFFTGraph" => self.draw_fft_graph(vm, args, budget),
+                "ktSndOptDlg_Init" | "ktSndOptDlg_GetState" | "ktSndOptDlg_Final" => {
+                    self.sound_options_call(name, args)
                 }
-                let class = self
-                    .draw_devices
-                    .class
-                    .clone()
-                    .context("BasicDrawDevice class is missing")?;
-                let device = vm.construct(&class, &[], self, budget)?;
-                self.set_draw_device(vm, id, device, budget)?;
-                return Ok(Value::Void);
-            }
-            if operation == "close" {
-                let callback = vm.get_member(context, &Value::string("onCloseQuery"), false)?;
-                vm.call_function(&callback, context, &[Value::Integer(1)], self, budget)?;
-                return Ok(Value::Void);
-            }
-            if operation == "onCloseQuery" {
-                if args.first().is_some_and(|v| v.truth().unwrap_or(false)) {
-                    if window.modal {
-                        window.modal = false;
-                        window.visible = false;
-                    } else if self.input_dispatch_depth != 0 {
-                        window.close_pending = true;
-                    } else {
-                        vm.invalidate(context, self, budget)?;
-                    }
-                }
-                return Ok(Value::Void);
-            }
-            if operation == "postInputEvent" {
-                use layer::input::PostedKeyEvent;
-                let name = args
-                    .first()
-                    .context("postInputEvent requires an event name")?
-                    .text();
-                ensure!(
-                    matches!(name.as_str(), "onKeyDown" | "onKeyUp" | "onKeyPress"),
-                    "postInputEvent: unknown event {name}"
-                );
-                let params = args
-                    .get(1)
-                    .context("postInputEvent requires event parameters")?;
-                let parameter = |vm: &mut Vm, name: &str| -> Result<u32> {
-                    let member = Value::string(name);
-                    ensure!(
-                        vm.has_member(params, &member)?,
-                        "postInputEvent requires {name}"
-                    );
-                    Ok(vm.get_member(params, &member, false)?.integer()? as u32)
-                };
-                let key = parameter(vm, "key")?;
-                let event = if name == "onKeyPress" {
-                    PostedKeyEvent::Press { key: key as u16 }
-                } else {
-                    let shift = parameter(vm, "shift")?;
-                    if name == "onKeyDown" {
-                        PostedKeyEvent::Down { key, shift }
-                    } else {
-                        PostedKeyEvent::Up { key, shift }
-                    }
-                };
-                self.events
-                    .post(id, scheduler::EventKind::Input(event), 0)?;
-                return Ok(Value::Void);
-            }
-            if let Some(keys) = layer::input::window_event_keys(operation) {
-                ensure!(window.constructed, "Window constructor has not run");
-                // WindowIntf's default event methods forward an event Dictionary
-                // to `action`. An absent action is ignored by the native engine.
-                let action = vm.get_member(context, &Value::string("action"), true)?;
-                if !matches!(action, Value::Void) {
-                    let event = vm.new_dictionary()?;
-                    vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-                    vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
-                    for (key, value) in keys.iter().zip(args) {
-                        vm.set_member(&event, &Value::string(key), value.clone())?;
-                    }
-                    return vm.call_function(&action, context, &[event], self, budget);
-                }
-                return Ok(Value::Void);
-            }
-            return window.call(operation, args);
+                _ => Err(unsupported(format!(
+                    "unsupported Kirikiri native operation: {name}"
+                ))),
+            },
+            None => self.text_stream_or_unsupported(name, args),
         }
-        self.call(vm, name, args, budget)
     }
-    fn call(&mut self, vm: &mut Vm, name: &str, args: &[Value], budget: &mut u64) -> Result<Value> {
+
+    fn trace(&mut self, instruction: &Instruction) -> Result<()> {
+        if self.trace_enabled {
+            ensure!(self.trace.len() < 1_000_000, "trace event limit exceeded");
+            self.trace.push(TraceEvent {
+                time_ms: self.time_ms,
+                storage: instruction.location.storage.clone(),
+                line: instruction.location.line,
+                column: instruction.location.column,
+                operation: format!("{:?}", instruction.op),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Services {
+    fn text_stream_or_unsupported(&mut self, name: &str, args: &[Value]) -> Result<Value> {
         let arg = |i: usize| {
             args.get(i)
                 .with_context(|| format!("{name}: missing argument {i}"))
         };
         match name {
-            "System.exit" => {
-                let code = args.first().map(Value::integer).transpose()?.unwrap_or(0) as i32;
-                self.exit_code = Some(code);
-                Err(anyhow::Error::new(krkrz_tjs::VmExit(code)))
-            }
-            "Storages.selectFile" => self.select_file(vm, arg(0)?, budget),
-            "System.get:personalPath" | "System.get:appDataPath" => {
-                let directory = if name == "System.get:personalPath" {
-                    save_storage::UserDirectory::Personal
-                } else {
-                    save_storage::UserDirectory::AppData
-                };
-                Ok(Value::string(
-                    &directory.storage_path(&self.storage.project),
-                ))
-            }
             "TextStream.read" => {
                 let bytes = self.read_storage(&arg(0)?.text())?;
                 let (mode, offset) = save_storage::offset_mode(&arg(1)?.text())?;
@@ -572,253 +487,40 @@ impl Host for Services {
                 save_storage::write(&path, &bytes, offset)?;
                 Ok(Value::Void)
             }
-            "Debug.message" | "Debug.notice" => {
-                self.messages
-                    .push(args.iter().map(Value::text).collect::<Vec<_>>().join(" "));
-                Ok(Value::Void)
+            _ => Err(unsupported(format!(
+                "unsupported Kirikiri native operation: {name}"
+            ))),
+        }
+    }
+
+    fn system_call(
+        &mut self,
+        vm: &mut Vm,
+        name: &str,
+        args: &[Value],
+        budget: &mut u64,
+    ) -> Result<Value> {
+        let arg = |i: usize| {
+            args.get(i)
+                .with_context(|| format!("System.{name}: missing argument {i}"))
+        };
+        match name {
+            "exit" => {
+                let code = args.first().map(Value::integer).transpose()?.unwrap_or(0) as i32;
+                self.exit_code = Some(code);
+                Err(anyhow::Error::new(krkrz_tjs::VmExit(code)))
             }
-            "Debug.get:console" => Ok(self.debug_console.clone()),
-            // There is no separate native console window on this host.
-            "Console.get:visible" => Ok(Value::Integer(0)),
-            "Console.set:visible" => {
-                arg(0)?.truth()?;
-                Ok(Value::Void)
-            }
-            "Console.@initialize"
-            | "Console.@invalidate"
-            | "Console.Console"
-            | "Console.finalize" => Ok(Value::Void),
-            "layeredwindow" => self.layered_window(args, budget),
-            "Plugins.link" => {
-                let spelling = arg(0)?.unary("string")?.text();
-                if self.plugin_names.contains(&spelling) {
-                    return Ok(Value::Void);
-                }
-                let path = spelling.replace('\\', "/");
-                let result = match path
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .as_str()
-                {
-                    "packinone.dll" => {
-                        if !self.loaded_plugins.contains("packinone.dll") {
-                            if !self.loaded_plugins.contains("scriptsex.dll") {
-                                vm.register_scripts_ex()?;
-                            }
-                            if !self.loaded_plugins.contains("savestruct.dll") {
-                                vm.register_save_struct()?;
-                            }
-                            if !self.loaded_plugins.contains("csvparser.dll") {
-                                csv::register(vm)?;
-                            }
-                            self.loaded_plugins.extend(
-                                ["scriptsex.dll", "savestruct.dll", "csvparser.dll"]
-                                    .map(String::from),
-                            );
-                            plugins::packinone(vm)?;
-                            self.loaded_plugins.insert("packinone.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    // These decoder plugins are provided by the built-in Rust
-                    // WaveSoundBuffer and VideoOverlay implementations.
-                    "wuvorbis.dll" | "krmovie.dll" => {
-                        self.loaded_plugins
-                            .insert(path.rsplit('/').next().unwrap().to_ascii_lowercase());
-                        Ok(Value::Void)
-                    }
-                    // krflash supplies a VideoOverlay decoder, with no TJS
-                    // globals. Accept registration without replacing objects.
-                    // The movie decoder handles supported SWF video timelines.
-                    "krflash.dll" => {
-                        self.loaded_plugins.insert("krflash.dll".into());
-                        Ok(Value::Void)
-                    }
-                    // extrans installs transition providers, with no TJS globals.
-                    // Layer.beginTransition remains responsible for validating
-                    // the selected provider and rejecting unimplemented effects.
-                    "extrans.dll" | "extnagano.dll" => {
-                        self.loaded_plugins
-                            .insert(path.rsplit('/').next().unwrap().to_ascii_lowercase());
-                        Ok(Value::Void)
-                    }
-                    // These Layer exports are already declared with the core
-                    // class. Standalone loading must not depend on PackinOne;
-                    // unimplemented effects still fail when invoked.
-                    "layereximage.dll" => {
-                        self.loaded_plugins.insert("layereximage.dll".into());
-                        Ok(Value::Void)
-                    }
-                    "layerexsave.dll" => {
-                        if !self.loaded_plugins.contains("layerexsave.dll") {
-                            plugins::layer_save(vm)?;
-                            self.loaded_plugins.insert("layerexsave.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    name @ ("layerexalpha.dll" | "layerexcolor.dll" | "layerexraster.dll"
-                    | "layerexmosaic.dll") => {
-                        if !self.loaded_plugins.contains(name) {
-                            plugins::layer_effect(vm, name)?;
-                            self.loaded_plugins.insert(name.into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    // The installed perspective plugin adds one Layer method.
-                    // Its rendering operation remains explicitly unsupported.
-                    "perspective.dll" => {
-                        if !self.loaded_plugins.contains("perspective.dll") {
-                            vm.register_native("Layer.perspectiveCopy")?;
-                            self.loaded_plugins.insert("perspective.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "kagparser.dll" | "kagparserex.dll" => {
-                        // Keep existing classes and instances. New instances
-                        // select the extended parameter format after Ex loads.
-                        self.loaded_plugins
-                            .insert(path.rsplit('/').next().unwrap().to_ascii_lowercase());
-                        Ok(Value::Void)
-                    }
-                    "scriptsex.dll" => {
-                        if !self.loaded_plugins.contains("scriptsex.dll") {
-                            vm.register_scripts_ex()?;
-                            self.loaded_plugins.insert("scriptsex.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "csvparser.dll" => {
-                        if !self.loaded_plugins.contains("csvparser.dll") {
-                            csv::register(vm)?;
-                            self.loaded_plugins.insert("csvparser.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "savestruct.dll" => {
-                        if !self.loaded_plugins.contains("savestruct.dll") {
-                            vm.register_save_struct()?;
-                            self.loaded_plugins.insert("savestruct.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "textrender.dll" => {
-                        if !self.loaded_plugins.contains("textrender.dll") {
-                            text_render::register(vm)?;
-                            self.loaded_plugins.insert("textrender.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "win32dialog.dll" => {
-                        self.dialogs
-                            .link(vm, path.rsplit('/').next().unwrap_or(""))?;
-                        Ok(Value::Void)
-                    }
-                    "windowex.dll" => {
-                        self.link_window_ex(vm, path.rsplit('/').next().unwrap_or(""), budget)?;
-                        Ok(Value::Void)
-                    }
-                    "layeredwindow.dll" => {
-                        if !self.loaded_plugins.contains("layeredwindow.dll") {
-                            vm.register_native("layeredwindow")?;
-                            self.loaded_plugins.insert("layeredwindow.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "menu.dll" => {
-                        self.menus
-                            .relink(vm, path.rsplit('/').next().unwrap_or(""))?;
-                        Ok(Value::Void)
-                    }
-                    "menufocus.dll" => {
-                        if !self.loaded_plugins.contains("menufocus.dll") {
-                            vm.register_native("System.menuFocus")?;
-                            self.loaded_plugins.insert("menufocus.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "alphamovie.dll" => {
-                        let spelling = path.rsplit('/').next().unwrap_or("");
-                        if !self.alpha_movie_links.contains(spelling) {
-                            alpha_movie::register(vm)?;
-                            self.alpha_movie_links.insert(spelling.into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "layerexdraw.dll" => {
-                        let link_name = path.rsplit('/').next().unwrap_or("");
-                        if !self.loaded_plugins.contains("layerexdraw.dll") {
-                            self.layer_draw = layer_draw::register(vm, link_name)?;
-                            self.loaded_plugins.insert("layerexdraw.dll".into());
-                        } else {
-                            ensure!(
-                                self.layer_draw.link_name == link_name,
-                                "GdiPlus class is already registered under another plugin-name spelling"
-                            );
-                        }
-                        Ok(Value::Void)
-                    }
-                    "psbfile.dll" => {
-                        if !self.loaded_plugins.contains("psbfile.dll") {
-                            psb_file::register(vm)?;
-                            self.loaded_plugins.insert("psbfile.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "motionplayer.dll" => {
-                        if !self.loaded_plugins.contains("motionplayer.dll") {
-                            motion::register(vm)?;
-                            self.loaded_plugins.insert("motionplayer.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "fftgraph.dll" => {
-                        if !self.loaded_plugins.contains("fftgraph.dll") {
-                            vm.register_native("drawFFTGraph")?;
-                            self.loaded_plugins.insert("fftgraph.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "getsample.dll" => {
-                        if !self.loaded_plugins.contains("getsample.dll") {
-                            get_sample::register(vm)?;
-                            self.loaded_plugins.insert("getsample.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    "ktsndopt.dll" => {
-                        // The game's Override.tjs uses this plugin for a modal
-                        // volume dialog, not decoding. Register its observed API.
-                        if !self.loaded_plugins.contains("ktsndopt.dll") {
-                            for name in [
-                                "ktSndOptDlg_Init",
-                                "ktSndOptDlg_GetState",
-                                "ktSndOptDlg_Final",
-                            ] {
-                                vm.register_native(name)?;
-                            }
-                            self.loaded_plugins.insert("ktsndopt.dll".into());
-                        }
-                        Ok(Value::Void)
-                    }
-                    _ => Err(unsupported(format!(
-                        "unsupported Kirikiri native operation: Plugins.link({path})"
-                    ))),
+            "get:personalPath" | "get:appDataPath" => {
+                let directory = if name == "get:personalPath" {
+                    save_storage::UserDirectory::Personal
+                } else {
+                    save_storage::UserDirectory::AppData
                 };
-                if result.is_ok() {
-                    self.plugin_names.push(spelling);
-                }
-                result
+                Ok(Value::string(
+                    &directory.storage_path(&self.storage.project),
+                ))
             }
-            "Plugins.getList" => {
-                vm.new_native_array(self.plugin_names.iter().map(|s| Value::string(s)).collect())
-            }
-            "ktSndOptDlg_Init" | "ktSndOptDlg_GetState" | "ktSndOptDlg_Final" => {
-                self.sound_options_call(name, args)
-            }
-            "drawFFTGraph" => self.draw_fft_graph(vm, args, budget),
-            "System.getKeyState" => {
+            "getKeyState" => {
                 let key = args
                     .first()
                     .context("getKeyState requires a key")?
@@ -848,16 +550,16 @@ impl Host for Services {
                 }
                 Ok(Value::Integer(pressed.into()))
             }
-            "System.getTickCount" => Ok(Value::Integer(self.time_ms as i64)),
-            "System.createUUID" => Ok(Value::string(
+            "getTickCount" => Ok(Value::Integer(self.time_ms as i64)),
+            "createUUID" => Ok(Value::string(
                 &uuid::Uuid::new_v4().hyphenated().to_string(),
             )),
-            "System.touchImages" => self.touch_images(vm, args, budget),
-            "System.clearGraphicCache" => {
+            "touchImages" => self.touch_images(vm, args, budget),
+            "clearGraphicCache" => {
                 self.image_cache.clear();
                 Ok(Value::Void)
             }
-            "System.addContinuousHandler" | "System.removeContinuousHandler" => {
+            "addContinuousHandler" | "removeContinuousHandler" => {
                 let handler = arg(0)?;
                 ensure!(
                     matches!(handler, Value::Object(_)),
@@ -867,7 +569,7 @@ impl Host for Services {
                     .continuous_handlers
                     .iter()
                     .position(|h| h.as_ref() == Some(handler));
-                if name == "System.addContinuousHandler" {
+                if name == "addContinuousHandler" {
                     if index.is_none() && handler != &Value::NULL {
                         ensure!(
                             self.continuous_handlers.len() < 100_000,
@@ -880,23 +582,19 @@ impl Host for Services {
                 }
                 Ok(Value::Void)
             }
-            "System.readRegValue" => {
+            "readRegValue" => {
                 arg(0)?.unary("string")?;
                 // The Linux host has no Windows registry. Kirikiri SDL2 likewise
                 // reports a missing value, allowing scripts to use their defaults.
                 Ok(Value::Void)
             }
-            "System.get:screenWidth" => {
-                Ok(Value::Integer(self.application_display().bounds[2].into()))
-            }
-            "System.get:screenHeight" => {
-                Ok(Value::Integer(self.application_display().bounds[3].into()))
-            }
-            "System.get:desktopLeft" => Ok(Value::Integer(self.desktop_bounds()[0].into())),
-            "System.get:desktopTop" => Ok(Value::Integer(self.desktop_bounds()[1].into())),
-            "System.get:desktopWidth" => Ok(Value::Integer(self.desktop_bounds()[2].into())),
-            "System.get:desktopHeight" => Ok(Value::Integer(self.desktop_bounds()[3].into())),
-            "System.addFont" => {
+            "get:screenWidth" => Ok(Value::Integer(self.application_display().bounds[2].into())),
+            "get:screenHeight" => Ok(Value::Integer(self.application_display().bounds[3].into())),
+            "get:desktopLeft" => Ok(Value::Integer(self.desktop_bounds()[0].into())),
+            "get:desktopTop" => Ok(Value::Integer(self.desktop_bounds()[1].into())),
+            "get:desktopWidth" => Ok(Value::Integer(self.desktop_bounds()[2].into())),
+            "get:desktopHeight" => Ok(Value::Integer(self.desktop_bounds()[3].into())),
+            "addFont" => {
                 let name = arg(0)?.text();
                 if self.storage.resolve(&name).is_err() {
                     return Ok(Value::Void);
@@ -906,39 +604,37 @@ impl Host for Services {
                 // PackinOne's installed addFont wrapper discards the count.
                 Ok(Value::Void)
             }
-            "System.createAppLock" => Ok(Value::Integer(
+            "createAppLock" => Ok(Value::Integer(
                 self.app_locks.acquire(&arg(0)?.text())?.into(),
             )),
-            "System.shellExecute" => {
+            "shellExecute" => {
                 let target = arg(0)?.text();
                 let parameters = args.get(1).map(Value::text).unwrap_or_default();
                 Ok(Value::Integer(
                     self.shell_execute(&target, &parameters).into(),
                 ))
             }
-            "System.get:graphicCacheLimit" => Ok(Value::Integer(self.image_cache.limit() as i64)),
-            "System.set:graphicCacheLimit" => {
+            "get:graphicCacheLimit" => Ok(Value::Integer(self.image_cache.limit() as i64)),
+            "set:graphicCacheLimit" => {
                 self.image_cache.set_limit(arg(0)?.integer()?);
                 Ok(Value::Void)
             }
-            "System.getArgument" => Ok(self
+            "getArgument" => Ok(self
                 .arguments
                 .get(&arg(0)?.text())
                 .map(|v| Value::string(v))
                 .unwrap_or(Value::Void)),
-            "System.setArgument" => {
+            "setArgument" => {
                 let name = arg(0)?.unary("string")?.text();
                 let value = arg(1)?.unary("string")?.text();
                 self.arguments.insert(name, value);
                 Ok(Value::Void)
             }
-            "System.doCompact" => {
+            "doCompact" => {
                 let level = match args.first() {
                     None | Some(Value::Void) => 100,
                     Some(value) => value.integer()? as i32,
                 };
-                // Upstream compacts its string/variant allocation pools at 5.
-                // Rust allocations have no equivalent retained free pools.
                 if level >= 10 {
                     for archive in &mut self.storage.archives {
                         archive.clear_cache();
@@ -949,12 +645,31 @@ impl Host for Services {
                 }
                 Ok(Value::Void)
             }
-            "Scripts.setCallMissing" => {
+            _ => Err(unsupported(format!(
+                "unsupported Kirikiri native operation: System.{name}"
+            ))),
+        }
+    }
+
+    pub(crate) fn scripts_call(
+        &mut self,
+        vm: &mut Vm,
+        name: &str,
+        args: &[Value],
+        result_needed: bool,
+        budget: &mut u64,
+    ) -> Result<Value> {
+        let arg = |i: usize| {
+            args.get(i)
+                .with_context(|| format!("Scripts.{name}: missing argument {i}"))
+        };
+        match name {
+            "setCallMissing" => {
                 vm.set_call_missing(arg(0)?)?;
                 Ok(Value::Void)
             }
-            "Scripts.getClassNames" => vm.class_names(arg(0)?),
-            "Scripts.getTraceString" => {
+            "getClassNames" => vm.class_names(arg(0)?),
+            "getTraceString" => {
                 let limit = args
                     .first()
                     .filter(|v| !matches!(v, Value::Void))
@@ -968,18 +683,18 @@ impl Host for Services {
                 };
                 Ok(Value::string(&vm.stack_trace(limit)))
             }
-            "Scripts.execStorage" | "Scripts.evalStorage" | "Scripts.evalStorageDiscard" => {
+            "execStorage" | "evalStorage" => {
                 let context = script_context(args.get(2));
                 self.script(
                     vm,
                     &arg(0)?.text(),
                     &context,
-                    name == "Scripts.evalStorage",
+                    name == "evalStorage" && result_needed,
                     &args.get(1).map(Value::text).unwrap_or_default(),
                     budget,
                 )
             }
-            "Scripts.exec" | "Scripts.eval" | "Scripts.evalDiscard" => {
+            "exec" | "eval" => {
                 let offset = args.get(2).map(Value::integer).transpose()?.unwrap_or(0);
                 if !(0..=1_000_000).contains(&offset) {
                     return Err(unsupported("script line offset outside supported range"));
@@ -990,13 +705,13 @@ impl Host for Services {
                     .filter(|v| !matches!(v, Value::Void))
                     .map(Value::text)
                     .unwrap_or_else(|| {
-                        if name.starts_with("Scripts.eval") {
+                        if name == "eval" {
                             "<eval>".into()
                         } else {
                             "<exec>".into()
                         }
                     });
-                let program = vm.compile_cached(&storage, &source, name == "Scripts.eval")?;
+                let program = vm.compile_cached(&storage, &source, name == "eval" && result_needed)?;
                 if self.depth >= 128 {
                     return Err(unsupported("dynamic script call depth exceeded"));
                 }
@@ -1006,33 +721,52 @@ impl Host for Services {
                 self.depth -= 1;
                 result
             }
-            "Storages.addAutoPath" => {
+            _ => Err(unsupported(format!(
+                "unsupported Kirikiri native operation: Scripts.{name}"
+            ))),
+        }
+    }
+
+    fn storages_call(
+        &mut self,
+        vm: &mut Vm,
+        name: &str,
+        args: &[Value],
+        budget: &mut u64,
+    ) -> Result<Value> {
+        let arg = |i: usize| {
+            args.get(i)
+                .with_context(|| format!("Storages.{name}: missing argument {i}"))
+        };
+        match name {
+            "selectFile" => self.select_file(vm, arg(0)?, budget),
+            "addAutoPath" => {
                 self.storage.add_search_path(&arg(0)?.text())?;
                 Ok(Value::Void)
             }
-            "Storages.isExistentStorage" => Ok(Value::Integer(i64::from(
+            "isExistentStorage" => Ok(Value::Integer(i64::from(
                 self.selected_file(&arg(0)?.text())
                     .is_some_and(Path::is_file)
                     || save_storage::path(&self.storage.project, &self.save_dir, &arg(0)?.text())
                         .is_ok_and(|p| p.is_file())
                     || self.storage.resolve(&arg(0)?.text()).is_ok(),
             ))),
-            "Storages.extractStorageName"
-            | "Storages.extractStoragePath"
-            | "Storages.extractStorageExt"
-            | "Storages.chopStorageExt" => {
+            "extractStorageName"
+            | "extractStoragePath"
+            | "extractStorageExt"
+            | "chopStorageExt" => {
                 let path = arg(0)?.text().replace('\\', "/");
                 let begin = path.rfind(['/', '>']).map_or(0, |i| i + 1);
                 let dot = path[begin..].rfind('.').map(|i| i + begin);
                 let result = match name {
-                    "Storages.extractStorageName" => &path[begin..],
-                    "Storages.extractStoragePath" => &path[..begin],
-                    "Storages.extractStorageExt" => dot.map_or("", |i| &path[i..]),
+                    "extractStorageName" => &path[begin..],
+                    "extractStoragePath" => &path[..begin],
+                    "extractStorageExt" => dot.map_or("", |i| &path[i..]),
                     _ => dot.map_or(path.as_str(), |i| &path[..i]),
                 };
                 Ok(Value::string(result))
             }
-            "Storages.getPlacedPath" => {
+            "getPlacedPath" => {
                 let name = arg(0)?.text();
                 if let Some(path) = self.selected_file(&name) {
                     return Ok(Value::string(&format!("file://.{}", path.display())));
@@ -1047,27 +781,12 @@ impl Host for Services {
                     Err(_) => Ok(Value::string("")),
                 }
             }
-            "Storages.getFullPath" => Ok(Value::string(&self.storage.full_path(&arg(0)?.text())?)),
-            "Storages.getLocalName" => {
-                Ok(Value::string(&self.storage.local_name(&arg(0)?.text())?))
-            }
+            "getFullPath" => Ok(Value::string(&self.storage.full_path(&arg(0)?.text())?)),
+            "getLocalName" => Ok(Value::string(&self.storage.local_name(&arg(0)?.text())?)),
             _ => Err(unsupported(format!(
-                "unsupported Kirikiri native operation: {name}"
+                "unsupported Kirikiri native operation: Storages.{name}"
             ))),
         }
-    }
-    fn trace(&mut self, instruction: &Instruction) -> Result<()> {
-        if self.trace_enabled {
-            ensure!(self.trace.len() < 1_000_000, "trace event limit exceeded");
-            self.trace.push(TraceEvent {
-                time_ms: self.time_ms,
-                storage: instruction.location.storage.clone(),
-                line: instruction.location.line,
-                column: instruction.location.column,
-                operation: format!("{:?}", instruction.op),
-            });
-        }
-        Ok(())
     }
 }
 pub struct Session {
@@ -1122,19 +841,25 @@ impl Session {
         let menus = menu::register(&mut vm)?;
         // Legacy plugins extend Pad even when the game never opens an editor.
         // Constructing a Pad remains explicitly unsupported by this host.
-        vm.register_native_class("Pad")?;
-        let debug = vm.register_namespace("Debug")?;
-        let debug_console = vm.new_native_class("Console", "Console.@initialize")?;
-        vm.register_native_static_property(
-            &debug_console,
-            "visible",
-            Some("Console.get:visible"),
-            Some("Console.set:visible"),
-        )?;
-        for method in ["Console", "finalize"] {
-            vm.register_native_method(&debug_console, method, &format!("Console.{method}"))?;
-        }
-        vm.register_native_property(&debug, "console", Some("Debug.get:console"), None)?;
+        let pad = vm
+            .new_class("Pad", HostTag::NONE, "Pad.@initialize", "Pad.@invalidate")?
+            .value();
+        vm.set_global("Pad", pad);
+        let debug_console = {
+            let mut binding = vm.new_class(
+                "Console",
+                NativeDomain::Console.tag(),
+                "@initialize",
+                "@invalidate",
+            )?;
+            binding
+                .static_rw_properties(&["visible"])?
+                .methods(&["Console", "finalize"])?;
+            binding.value()
+        };
+        vm.bind_namespace("Debug", NativeDomain::Debug.tag())?
+            .ro_properties(&["console"])?
+            .methods(&["message", "notice"])?;
         kag_parser::register(&mut vm)?;
         let draw_device_class = draw_device::register(&mut vm)?;
         async_trigger::register(&mut vm)?;
@@ -1145,25 +870,38 @@ impl Session {
         let wave_flags_class = sound_flags::register(&mut vm)?;
         phase_vocoder::register(&mut vm)?;
         video_overlay::register(&mut vm)?;
-        let system = vm.register_namespace("System")?;
-        for name in [
-            "screenWidth",
-            "screenHeight",
-            "desktopLeft",
-            "desktopTop",
-            "desktopWidth",
-            "desktopHeight",
-            "personalPath",
-            "appDataPath",
-        ] {
-            vm.register_native_property(&system, name, Some(&format!("System.get:{name}")), None)?;
-        }
-        vm.register_native_property(
-            &system,
-            "graphicCacheLimit",
-            Some("System.get:graphicCacheLimit"),
-            Some("System.set:graphicCacheLimit"),
-        )?;
+        let system = {
+            let mut binding = vm.bind_namespace("System", NativeDomain::System.tag())?;
+            binding
+                .ro_properties(&[
+                    "screenWidth",
+                    "screenHeight",
+                    "desktopLeft",
+                    "desktopTop",
+                    "desktopWidth",
+                    "desktopHeight",
+                    "personalPath",
+                    "appDataPath",
+                ])?
+                .rw_properties(&["graphicCacheLimit"])?
+                .methods(&[
+                    "getTickCount",
+                    "exit",
+                    "createUUID",
+                    "touchImages",
+                    "clearGraphicCache",
+                    "getKeyState",
+                    "addContinuousHandler",
+                    "removeContinuousHandler",
+                    "readRegValue",
+                    "createAppLock",
+                    "shellExecute",
+                    "getArgument",
+                    "setArgument",
+                    "doCompact",
+                ])?;
+            binding.value()
+        };
         for (key, value) in [
             ("exePath", format!("{}/", storage.project.display())),
             ("exeName", executable.display().to_string()),
@@ -1179,45 +917,31 @@ impl Session {
         ] {
             vm.set_member(&system, &Value::string(key), Value::string(&value))?;
         }
-        for name in [
-            "Debug.message",
-            "Debug.notice",
-            "System.getTickCount",
-            "System.exit",
-            "System.createUUID",
-            "System.touchImages",
-            "System.clearGraphicCache",
-            "System.getKeyState",
-            "System.addContinuousHandler",
-            "System.removeContinuousHandler",
-            "System.readRegValue",
-            "System.createAppLock",
-            "System.shellExecute",
-            "System.getArgument",
-            "System.setArgument",
-            "System.doCompact",
-            "Scripts.execStorage",
-            "Scripts.evalStorage",
-            "Scripts.getTraceString",
-            "Scripts.exec",
-            "Scripts.eval",
-            "Scripts.getClassNames",
-            "Scripts.setCallMissing",
-            "Storages.addAutoPath",
-            "Storages.selectFile",
-            "Storages.isExistentStorage",
-            "Storages.getPlacedPath",
-            "Storages.getFullPath",
-            "Storages.getLocalName",
-            "Storages.extractStorageName",
-            "Storages.extractStoragePath",
-            "Storages.extractStorageExt",
-            "Storages.chopStorageExt",
-            "Plugins.link",
-            "Plugins.getList",
-        ] {
-            vm.register_native(name)?;
-        }
+        vm.bind_namespace("Scripts", NativeDomain::Scripts.tag())?
+            .methods(&[
+                "execStorage",
+                "evalStorage",
+                "getTraceString",
+                "exec",
+                "eval",
+                "getClassNames",
+                "setCallMissing",
+            ])?;
+        vm.bind_namespace("Storages", NativeDomain::Storages.tag())?
+            .methods(&[
+                "addAutoPath",
+                "selectFile",
+                "isExistentStorage",
+                "getPlacedPath",
+                "getFullPath",
+                "getLocalName",
+                "extractStorageName",
+                "extractStoragePath",
+                "extractStorageExt",
+                "chopStorageExt",
+            ])?;
+        vm.bind_namespace("Plugins", NativeDomain::Plugins.tag())?
+            .methods(&["link", "getList"])?;
         Ok(Self {
             vm,
             services: Services {

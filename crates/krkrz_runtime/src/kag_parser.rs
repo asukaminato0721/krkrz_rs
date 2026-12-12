@@ -140,21 +140,20 @@ fn bound(id: usize) -> Value {
     Value::bound_object(id)
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    crate::plugins::declare_class(vm, "KAGParser")?;
+    crate::plugins::declare_class(vm, "KAGParser", Some(crate::NativeDomain::KagParser))?;
     let class = vm.global("KAGParser").expect("KAGParser class is missing");
-    for key in [
-        "curLine",
-        "curPos",
-        "curLineStr",
-        "curLabel",
-        "macros",
-        "paramMacros",
-        "macroParams",
-        "mp",
-        "callStackDepth",
-    ] {
-        vm.register_native_property(&class, key, Some(&format!("KAGParser.get:{key}")), None)?;
-    }
+    vm.bind_native(&class, crate::NativeDomain::KagParser.tag())?
+        .ro_properties(&[
+            "curLine",
+            "curPos",
+            "curLineStr",
+            "curLabel",
+            "macros",
+            "paramMacros",
+            "macroParams",
+            "mp",
+            "callStackDepth",
+        ])?;
     Ok(())
 }
 impl Services {

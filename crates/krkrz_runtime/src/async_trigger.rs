@@ -28,18 +28,9 @@ pub(crate) struct State {
     triggers: BTreeMap<usize, Trigger>,
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("AsyncTrigger")?;
-    for method in ["AsyncTrigger", "finalize", "trigger", "cancel", "onFire"] {
-        vm.register_native_method(&class, method, &format!("AsyncTrigger.{method}"))?;
-    }
-    for property in ["cached", "mode"] {
-        vm.register_native_property(
-            &class,
-            property,
-            Some(&format!("AsyncTrigger.get:{property}")),
-            Some(&format!("AsyncTrigger.set:{property}")),
-        )?;
-    }
+    vm.register_class("AsyncTrigger", crate::NativeDomain::AsyncTrigger.tag())?
+        .methods(&["AsyncTrigger", "finalize", "trigger", "cancel", "onFire"])?
+        .rw_properties(&["cached", "mode"])?;
     Ok(())
 }
 fn id(value: &Value) -> Result<usize> {

@@ -19,11 +19,9 @@ impl Drop for File {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("PSBFile")?;
-    for method in ["PSBFile", "finalize"] {
-        vm.register_native(&format!("PSBFile.{method}"))?;
-    }
-    vm.register_native_property(&class, "root", Some("PSBFile.get:root"), None)?;
+    vm.register_class("PSBFile", crate::NativeDomain::PsbFile.tag())?
+        .methods(&["PSBFile", "finalize"])?
+        .ro_properties(&["root"])?;
     Ok(())
 }
 pub(crate) fn convert(value: Psb, bytes: &[u8], budget: &mut u64) -> Result<Arc<ReadOnlyData>> {

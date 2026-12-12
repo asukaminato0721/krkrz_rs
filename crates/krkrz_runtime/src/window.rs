@@ -102,75 +102,59 @@ impl Default for WindowState {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("Window")?;
-    vm.register_native_property(&class, "mainWindow", Some("Window.get:mainWindow"), None)?;
-    vm.register_native_property(&class, "HWND", Some("Window.get:HWND"), None)?;
-    for name in [
-        "Window",
-        "finalize",
-        "add",
-        "remove",
-        "setInnerSize",
-        "setSize",
-        "setZoom",
-        "setPos",
-        "setLayerPos",
-        "update",
-        "showModal",
-        "onResize",
-        "onClick",
-        "onDoubleClick",
-        "onMouseDown",
-        "onMouseUp",
-        "onMouseMove",
-        "onMouseEnter",
-        "onMouseLeave",
-        "onMouseWheel",
-        "onKeyDown",
-        "onKeyUp",
-        "onKeyPress",
-        "onActivate",
-        "onDeactivate",
-        "onCloseQuery",
-        "close",
-        "hideMouseCursor",
-        "postInputEvent",
-    ] {
-        vm.register_native(&format!("Window.{name}"))?;
-    }
-    for name in [
-        "focusedLayer",
-        "mouseCursorState",
-        "fullScreen",
-        "visible",
-        "caption",
-        "borderStyle",
-        "innerSunken",
-        "showScrollBars",
-        "innerWidth",
-        "innerHeight",
-        "width",
-        "height",
-        "zoomNumer",
-        "zoomDenom",
-        "left",
-        "top",
-        "layerLeft",
-        "layerTop",
-    ] {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("Window.get:{name}")),
-            Some(&format!("Window.set:{name}")),
-        )?;
-    }
-    vm.register_native_property(
-        &class,
-        "primaryLayer",
-        Some("Window.get:primaryLayer"),
-        None,
-    )?;
+    vm.register_class("Window", crate::NativeDomain::Window.tag())?
+        .ro_properties(&["mainWindow", "HWND", "primaryLayer"])?
+        .methods(&[
+            "Window",
+            "finalize",
+            "add",
+            "remove",
+            "setInnerSize",
+            "setSize",
+            "setZoom",
+            "setPos",
+            "setLayerPos",
+            "update",
+            "showModal",
+            "onResize",
+            "onClick",
+            "onDoubleClick",
+            "onMouseDown",
+            "onMouseUp",
+            "onMouseMove",
+            "onMouseEnter",
+            "onMouseLeave",
+            "onMouseWheel",
+            "onKeyDown",
+            "onKeyUp",
+            "onKeyPress",
+            "onActivate",
+            "onDeactivate",
+            "onCloseQuery",
+            "close",
+            "hideMouseCursor",
+            "postInputEvent",
+        ])?
+        .rw_properties(&[
+            "focusedLayer",
+            "mouseCursorState",
+            "fullScreen",
+            "visible",
+            "caption",
+            "borderStyle",
+            "innerSunken",
+            "showScrollBars",
+            "innerWidth",
+            "innerHeight",
+            "width",
+            "height",
+            "zoomNumer",
+            "zoomDenom",
+            "left",
+            "top",
+            "layerLeft",
+            "layerTop",
+        ])?;
     Ok(())
 }
 fn coordinate(value: &Value) -> Result<i32> {
@@ -522,6 +506,205 @@ impl crate::Services {
             self.windows.get_mut(&id).unwrap().leave_full_screen();
         }
         Ok(())
+    }
+
+    pub(crate) fn window_call(
+        &mut self,
+        vm: &mut Vm,
+        operation: &str,
+        context: &Value,
+        args: &[Value],
+        budget: &mut u64,
+    ) -> Result<Value> {
+        if operation == "get:menu" {
+            return self.window_menu(vm, context, budget);
+        }
+        if operation == "get:HWND" {
+            return self.window_handle(context);
+        }
+        if operation == "get:mainWindow" {
+            return Ok(self.main_window.map_or(Value::NULL, Value::bound_object));
+        }
+        let Value::Object(reference) = context else {
+            anyhow::bail!("Window requires an object context")
+        };
+        let id = reference
+            .object()
+            .context("Window requires a non-null context")?;
+        if operation == "@initialize" {
+            self.windows.entry(id).or_default();
+            return Ok(Value::Void);
+        }
+        if operation == "@invalidate" {
+            if self.main_window == Some(id) {
+                self.main_window = None;
+            }
+            self.cancel_window_timers(id);
+            let registered = if let Some(window) = self.windows.get_mut(&id) {
+                window.invalidating = true;
+                std::mem::take(&mut window.registered_objects)
+            } else {
+                Vec::new()
+            };
+            for object in registered {
+                if let Err(error) = vm.invalidate(&object, self, budget) {
+                    if error.downcast_ref::<krkrz_tjs::VmAbort>().is_some()
+                        || error.downcast_ref::<krkrz_tjs::VmExit>().is_some()
+                    {
+                        return Err(error);
+                    }
+                    self.messages.push(format!("{error:#}"));
+                }
+            }
+            if let Some(window) = self.windows.get(&id) {
+                let device = window.draw_device.clone();
+                if matches!(device, Value::Object(_)) && device != Value::NULL {
+                    vm.invalidate(&device, self, budget)?;
+                }
+            }
+            self.windows.remove(&id);
+            self.window_ex.windows.remove(&id);
+            return Ok(Value::Void);
+        }
+        if matches!(operation, "get:focusedLayer" | "set:focusedLayer") {
+            return self.window_focus(vm, id, operation == "set:focusedLayer", args, budget);
+        }
+        if operation == "set:fullScreen" {
+            let enabled = args
+                .first()
+                .context("Window.fullScreen: missing value")?
+                .truth()?;
+            self.window_full_screen(id, enabled)?;
+            return Ok(Value::Void);
+        }
+        if operation == "set:drawDevice" {
+            let value = args
+                .first()
+                .context("Window.drawDevice: missing value")?
+                .clone();
+            self.set_draw_device(vm, id, value, budget)?;
+            return Ok(Value::Void);
+        }
+        if operation == "update" {
+            let window = self
+                .windows
+                .get(&id)
+                .filter(|window| window.constructed)
+                .context("Window.update requires a constructed Window")?;
+            if let Some(root) = crate::layer::object(&window.primary_layer)? {
+                self.layer_before_completion(vm, root, budget)?;
+            }
+            return Ok(Value::Void);
+        }
+        if operation == "showModal" {
+            return self.show_window_modal(vm, context, budget);
+        }
+        let first_window = !self
+            .windows
+            .values()
+            .any(|window| window.constructed && !window.invalidating);
+        let window = self
+            .windows
+            .get_mut(&id)
+            .context("context has no Window native instance")?;
+        if operation == "Window" {
+            if args
+                .first()
+                .is_some_and(|v| !matches!(v, Value::Void) && *v != Value::NULL)
+            {
+                return Err(unsupported("parented windows are not implemented"));
+            }
+            ensure!(!window.constructed, "Window constructor has already run");
+            let system = vm
+                .global("System")
+                .context("System namespace is missing")?;
+            window.caption = vm
+                .get_member(&system, &Value::string("title"), false)?
+                .text();
+            window.constructed = true;
+            if first_window {
+                self.main_window = Some(id);
+            }
+            let class = self
+                .draw_devices
+                .class
+                .clone()
+                .context("BasicDrawDevice class is missing")?;
+            let device = vm.construct(&class, &[], self, budget)?;
+            self.set_draw_device(vm, id, device, budget)?;
+            return Ok(Value::Void);
+        }
+        if operation == "close" {
+            let callback = vm.get_member(context, &Value::string("onCloseQuery"), false)?;
+            vm.call_function(&callback, context, &[Value::Integer(1)], self, budget)?;
+            return Ok(Value::Void);
+        }
+        if operation == "onCloseQuery" {
+            if args.first().is_some_and(|v| v.truth().unwrap_or(false)) {
+                if window.modal {
+                    window.modal = false;
+                    window.visible = false;
+                } else if self.input_dispatch_depth != 0 {
+                    window.close_pending = true;
+                } else {
+                    vm.invalidate(context, self, budget)?;
+                }
+            }
+            return Ok(Value::Void);
+        }
+        if operation == "postInputEvent" {
+            use crate::layer::input::PostedKeyEvent;
+            let name = args
+                .first()
+                .context("postInputEvent requires an event name")?
+                .text();
+            ensure!(
+                matches!(name.as_str(), "onKeyDown" | "onKeyUp" | "onKeyPress"),
+                "postInputEvent: unknown event {name}"
+            );
+            let params = args
+                .get(1)
+                .context("postInputEvent requires event parameters")?;
+            let parameter = |vm: &mut Vm, name: &str| -> Result<u32> {
+                let member = Value::string(name);
+                ensure!(
+                    vm.has_member(params, &member)?,
+                    "postInputEvent requires {name}"
+                );
+                Ok(vm.get_member(params, &member, false)?.integer()? as u32)
+            };
+            let key = parameter(vm, "key")?;
+            let event = if name == "onKeyPress" {
+                PostedKeyEvent::Press { key: key as u16 }
+            } else {
+                let shift = parameter(vm, "shift")?;
+                if name == "onKeyDown" {
+                    PostedKeyEvent::Down { key, shift }
+                } else {
+                    PostedKeyEvent::Up { key, shift }
+                }
+            };
+            self.events
+                .post(id, crate::scheduler::EventKind::Input(event), 0)?;
+            return Ok(Value::Void);
+        }
+        if let Some(keys) = crate::layer::input::window_event_keys(operation) {
+            ensure!(window.constructed, "Window constructor has not run");
+            // WindowIntf's default event methods forward an event Dictionary
+            // to `action`. An absent action is ignored by the native engine.
+            let action = vm.get_member(context, &Value::string("action"), true)?;
+            if !matches!(action, Value::Void) {
+                let event = vm.new_dictionary()?;
+                vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
+                vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
+                for (key, value) in keys.iter().zip(args) {
+                    vm.set_member(&event, &Value::string(key), value.clone())?;
+                }
+                return vm.call_function(&action, context, &[event], self, budget);
+            }
+            return Ok(Value::Void);
+        }
+        window.call(operation, args)
     }
 }
 

@@ -3,23 +3,16 @@ use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("CSVParser")?;
-    for method in [
-        "CSVParser",
-        "init",
-        "initStorage",
-        "getNextLine",
-        "parse",
-        "parseStorage",
-    ] {
-        vm.register_native(&format!("CSVParser.{method}"))?;
-    }
-    vm.register_native_property(
-        &class,
-        "currentLineNumber",
-        Some("CSVParser.currentLineNumber"),
-        None,
-    )?;
+    vm.register_class("CSVParser", crate::NativeDomain::CsvParser.tag())?
+        .methods(&[
+            "CSVParser",
+            "init",
+            "initStorage",
+            "getNextLine",
+            "parse",
+            "parseStorage",
+        ])?
+        .property("currentLineNumber", Some("currentLineNumber"), None)?;
     Ok(())
 }
 

@@ -260,10 +260,40 @@ impl BuiltinFn {
     }
 }
 
+/// Opaque host-defined routing tag attached to native operations and classes.
+/// Enables O(1) host dispatch and targeted GC tracing without string-prefix parsing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct HostTag(pub u32);
+
+impl HostTag {
+    pub const NONE: Self = Self(0);
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NativeLifecycle {
+    pub tag: HostTag,
+    pub init: Arc<str>,
+    pub finalize: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct NativeFinalizer {
+    pub tag: HostTag,
+    pub name: Arc<str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum ClassInitializer {
+    None,
+    BuiltinDate,
+    BuiltinRandomGenerator,
+    Host(NativeLifecycle),
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum NativeTarget {
     Builtin(BuiltinFn),
-    Host(Arc<str>),
+    Host { tag: HostTag, name: Arc<str> },
 }
 
 #[derive(Clone, Debug)]
@@ -276,7 +306,7 @@ pub(crate) enum ObjectKind {
     Function(Arc<Function>),
     Class {
         definition: Arc<Class>,
-        native_initializer: Option<Arc<str>>,
+        initializer: ClassInitializer,
     },
     Instance,
     RegExp {
@@ -319,7 +349,7 @@ pub(crate) struct Object {
     pub hash_generation: u64,
     pub valid: bool,
     pub finalizing: bool,
-    pub native_finalizers: Vec<Arc<str>>,
+    pub native_finalizers: Vec<NativeFinalizer>,
 }
 
 impl Object {

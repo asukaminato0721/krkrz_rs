@@ -80,61 +80,38 @@ impl Default for Sound {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("WaveSoundBuffer")?;
-    for name in [
-        "WaveSoundBuffer",
-        "finalize",
-        "open",
-        "play",
-        "stop",
-        "fade",
-        "stopFade",
-        "setPos",
-        "onStatusChanged",
-        "onFadeCompleted",
-        "onLabel",
-        "getVisBuffer",
-    ] {
-        vm.register_native(&format!("WaveSoundBuffer.{name}"))?;
-    }
-    for (name, writable) in [
-        ("volume", true),
-        ("volume2", true),
-        ("pan", true),
-        ("paused", true),
-        ("looping", true),
-        ("position", true),
-        ("samplePosition", true),
-        ("totalTime", true),
-        ("frequency", true),
-        ("posX", true),
-        ("posY", true),
-        ("posZ", true),
-        ("status", false),
-        ("bits", false),
-        ("channels", false),
-        ("flags", false),
-        ("labels", false),
-        ("filters", false),
-        ("useVisBuffer", true),
-    ] {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("WaveSoundBuffer.get:{name}")),
-            writable
-                .then(|| format!("WaveSoundBuffer.set:{name}"))
-                .as_deref(),
-        )?;
-    }
-    for name in ["globalVolume", "globalFocusMode"] {
-        vm.register_native_static_property(
-            &class,
-            name,
-            Some(&format!("WaveSoundBuffer.get:{name}")),
-            Some(&format!("WaveSoundBuffer.set:{name}")),
-        )?;
-    }
+    vm.register_class("WaveSoundBuffer", crate::NativeDomain::WaveSoundBuffer.tag())?
+        .methods(&[
+            "WaveSoundBuffer",
+            "finalize",
+            "open",
+            "play",
+            "stop",
+            "fade",
+            "stopFade",
+            "setPos",
+            "onStatusChanged",
+            "onFadeCompleted",
+            "onLabel",
+            "getVisBuffer",
+        ])?
+        .rw_properties(&[
+            "volume",
+            "volume2",
+            "pan",
+            "paused",
+            "looping",
+            "position",
+            "samplePosition",
+            "totalTime",
+            "frequency",
+            "posX",
+            "posY",
+            "posZ",
+            "useVisBuffer",
+        ])?
+        .ro_properties(&["status", "bits", "channels", "flags", "labels", "filters"])?
+        .static_rw_properties(&["globalVolume", "globalFocusMode"])?;
     Ok(())
 }
 

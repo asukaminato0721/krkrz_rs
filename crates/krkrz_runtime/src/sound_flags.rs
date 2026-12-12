@@ -4,20 +4,23 @@ use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<Value> {
-    let class = vm.new_native_class("WaveFlags", "WaveFlags.@initialize")?;
-    for name in ["WaveFlags", "finalize", "reset"] {
-        vm.register_native_method(&class, name, &format!("WaveFlags.{name}"))?;
-    }
-    vm.register_native_property(&class, "count", Some("WaveFlags.count"), None)?;
+    let mut binding = vm.new_class(
+        "WaveFlags",
+        crate::NativeDomain::WaveFlags.tag(),
+        "@initialize",
+        "@invalidate",
+    )?;
+    binding
+        .methods(&["WaveFlags", "finalize", "reset"])?
+        .property("count", Some("count"), None)?;
     for i in 0..16 {
-        vm.register_native_property(
-            &class,
+        binding.property(
             &i.to_string(),
-            Some(&format!("WaveFlags.get:{i}")),
-            Some(&format!("WaveFlags.set:{i}")),
+            Some(&format!("get:{i}")),
+            Some(&format!("set:{i}")),
         )?;
     }
-    Ok(class)
+    Ok(binding.value())
 }
 
 impl Services {

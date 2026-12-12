@@ -211,22 +211,17 @@ impl Services {
             for (name, value) in exports.constants {
                 vm.set_member(receiver, &Value::string(&name), Value::Integer(value))?;
             }
+            let mut binding = vm.bind_native(receiver, crate::NativeDomain::WindowEx.tag())?;
             for name in exports.methods {
-                if namespace == "Scripts" && name == "eval" {
-                    continue;
+                if !(namespace == "Scripts" && name == "eval") {
+                    binding.method(&name, &format!("{namespace}.{name}"))?;
                 }
-                vm.register_native_method(
-                    receiver,
-                    &name,
-                    &format!("WindowEx.{namespace}.{name}"),
-                )?;
             }
             for name in exports.properties {
-                vm.register_native_property(
-                    receiver,
+                binding.property(
                     &name,
-                    Some(&format!("WindowEx.{namespace}.get:{name}")),
-                    Some(&format!("WindowEx.{namespace}.set:{name}")),
+                    Some(&format!("{namespace}.get:{name}")),
+                    Some(&format!("{namespace}.set:{name}")),
                 )?;
             }
         }

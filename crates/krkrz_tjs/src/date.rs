@@ -46,8 +46,19 @@ fn normalize(parts: [i32; 6], daylight: i32) -> Result<i64> {
 
 impl Vm {
     pub(crate) fn register_date(&mut self) -> Result<()> {
-        let class = self.register_native_class("Date")?;
+        let class = self.define_class(std::sync::Arc::new(crate::Class {
+            name: "Date".into(),
+            bases: vec![],
+            methods: vec![],
+            properties: vec![],
+            initializer: None,
+        }))?;
         let class_id = self.object_id(&class)?;
+        if let crate::object::ObjectKind::Class { initializer, .. } = &mut self.objects[class_id].kind
+        {
+            *initializer = crate::object::ClassInitializer::BuiltinDate;
+        }
+        self.set_global("Date", class);
         for method in [
             "Date",
             "finalize",

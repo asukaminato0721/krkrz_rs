@@ -181,7 +181,7 @@ impl Vm {
             references(value, &mut pending);
         }
         let mut scratch = Vec::new();
-        host.gc_roots_into(&mut scratch);
+        host.gc_roots(&mut scratch);
         for value in scratch.drain(..) {
             references(&value, &mut pending);
         }
@@ -261,12 +261,16 @@ impl Vm {
                     _ => {}
                 }
                 // Only native instances and namespaces can carry host-owned outgoing edges;
-                // skipping plain Dictionaries/Arrays/Functions/script instances avoids
-                // probing host BTreeMaps for >90% of heap objects.
-                if !object.native_finalizers.is_empty()
-                    || matches!(object.kind, ObjectKind::Namespace)
-                {
-                    host.gc_trace_into(id, &mut scratch);
+                // each native finalizer carries its HostTag for O(1) targeted tracing.
+                if !object.native_finalizers.is_empty() {
+                    for finalizer in &object.native_finalizers {
+                        host.gc_trace(id, finalizer.tag, &mut scratch);
+                    }
+                    for value in scratch.drain(..) {
+                        references(&value, &mut pending);
+                    }
+                } else if matches!(object.kind, ObjectKind::Namespace) {
+                    host.gc_trace(id, crate::HostTag::NONE, &mut scratch);
                     for value in scratch.drain(..) {
                         references(&value, &mut pending);
                     }
@@ -391,17 +395,15 @@ mod tests {
             edge: Value,
         }
         impl Host for Native {
-            fn call(&mut self, _: &mut Vm, _: &str, _: &[Value], _: &mut u64) -> Result<Value> {
+            fn call(&mut self, _: &mut Vm, _: crate::HostCall<'_>, _: &mut u64) -> Result<Value> {
                 unreachable!()
             }
-            fn gc_roots(&self) -> Vec<Value> {
-                vec![self.root.clone()]
+            fn gc_roots(&self, out: &mut Vec<Value>) {
+                out.push(self.root.clone());
             }
-            fn gc_trace(&self, id: usize) -> Vec<Value> {
+            fn gc_trace(&self, id: usize, _: crate::HostTag, out: &mut Vec<Value>) {
                 if self.root == Value::object(id) {
-                    vec![self.edge.clone()]
-                } else {
-                    vec![]
+                    out.push(self.edge.clone());
                 }
             }
         }
@@ -457,8 +459,7 @@ mod tests {
             fn call(
                 &mut self,
                 vm: &mut Vm,
-                _: &str,
-                _: &[Value],
+                _: crate::HostCall<'_>,
                 budget: &mut u64,
             ) -> Result<Value> {
                 assert!(vm.collect_garbage(self, &[], budget).is_err());
@@ -466,7 +467,8 @@ mod tests {
             }
         }
         let mut vm = Vm::default();
-        vm.register_native("reenter")?;
+        vm.bind_global(crate::HostTag::NONE)
+            .method("reenter", "reenter")?;
         vm.execute(&compile("gc", "var retained=null;class C{function finalize(){reenter();global.retained=this;}} function f(){new C();}f();")?, &mut Reenter, &mut 1_000_000)?;
         vm.collect_garbage(&mut Reenter, &[], &mut 1_000_000)?;
         let retained = vm.global("retained").unwrap();

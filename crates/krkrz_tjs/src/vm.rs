@@ -4,8 +4,8 @@ use crate::{
     gc::ObjectArena,
     member_layout::MemberTable,
     object::{
-        ArrayMethod, BuiltinFn, NativeTarget, Object, ObjectKind, RegExpMethod, StringMethod,
-        Thrown,
+        ArrayMethod, BuiltinFn, ClassInitializer, HostTag, NativeLifecycle, NativeTarget, Object,
+        ObjectKind, RegExpMethod, StringMethod, Thrown,
     },
     unsupported,
     value::{HashedKey, TjsString},
@@ -260,52 +260,26 @@ impl Program {
     }
 }
 
+/// Request context for a host native operation invocation.
+pub struct HostCall<'a> {
+    pub tag: HostTag,
+    pub name: &'a str,
+    pub context: &'a Value,
+    pub args: &'a [Value],
+    pub result_needed: bool,
+}
+
 pub trait Host {
     /// Strong roots held by the host between script calls.
-    fn gc_roots(&self) -> Vec<Value> {
-        Vec::new()
-    }
-    /// Zero-allocation sink variant of `gc_roots`.
-    fn gc_roots_into(&self, out: &mut Vec<Value>) {
-        out.extend(self.gc_roots());
-    }
-    /// Native outgoing references owned by a particular dispatch object.
-    fn gc_trace(&self, _id: usize) -> Vec<Value> {
-        Vec::new()
-    }
-    /// Zero-allocation sink variant of `gc_trace`.
-    fn gc_trace_into(&self, id: usize, out: &mut Vec<Value>) {
-        out.extend(self.gc_trace(id));
-    }
+    fn gc_roots(&self, _out: &mut Vec<Value>) {}
+    /// O(1) targeted outgoing references owned by a native dispatch object.
+    fn gc_trace(&self, _id: usize, _tag: HostTag, _out: &mut Vec<Value>) {}
     /// Unix wall time for Date. Replay hosts supply an epoch plus session time.
     fn unix_time_ms(&self) -> i64 {
         jiff::Timestamp::now().as_millisecond()
     }
-    fn call(&mut self, vm: &mut Vm, name: &str, args: &[Value], budget: &mut u64) -> Result<Value>;
-    /// Called with the resolved receiver, including an explicitly bound context.
-    fn call_with_context(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        _context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-    ) -> Result<Value> {
-        self.call(vm, name, args, budget)
-    }
-    /// Native calls can observe whether the VM supplied a result destination.
-    #[allow(clippy::too_many_arguments)]
-    fn call_with_result(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-        _result_needed: bool,
-    ) -> Result<Value> {
-        self.call_with_context(vm, name, context, args, budget)
-    }
+    /// Execute a host native operation (method, property accessor, or lifecycle hook).
+    fn call(&mut self, vm: &mut Vm, call: HostCall<'_>, budget: &mut u64) -> Result<Value>;
     /// Fast check so the VM skips constructing `Instruction` when tracing is off.
     fn trace_enabled(&self) -> bool {
         false
@@ -316,8 +290,8 @@ pub trait Host {
 }
 
 impl Host for () {
-    fn call(&mut self, _: &mut Vm, name: &str, _: &[Value], _: &mut u64) -> Result<Value> {
-        Err(unsupported(format!("unsupported native call: {name}")))
+    fn call(&mut self, _: &mut Vm, call: HostCall<'_>, _: &mut u64) -> Result<Value> {
+        Err(unsupported(format!("unsupported native call: {}", call.name)))
     }
 }
 
@@ -698,39 +672,56 @@ impl Vm {
         self.allocate(ObjectKind::Dictionary)
     }
 
-    pub fn register_native(&mut self, name: &str) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(name))))?;
-        if let Some((namespace, member)) = name.split_once('.') {
-            ensure!(
-                !member.contains('.'),
-                "native registration supports one namespace component"
-            );
-            let receiver = self.register_namespace(namespace)?;
-            self.set_member(&receiver, &Value::string(member), value)?;
-        } else {
-            self.set_global(name, value);
-        }
-        Ok(())
+    fn allocate_host_fn(&mut self, tag: HostTag, name: &str) -> Result<Value> {
+        self.allocate(ObjectKind::Native(NativeTarget::Host {
+            tag,
+            name: Arc::from(name),
+        }))
     }
 
-    /// Native classes participate in ordinary TJS inheritance and property dispatch.
-    /// The host receives `NAME.@initialize` before the derived class's field initializers.
-    pub fn register_native_class(&mut self, name: &str) -> Result<Value> {
+    /// Bind tagged functions, properties, or values directly onto `global` (`objects[0]`).
+    pub fn bind_global(&mut self, tag: HostTag) -> NativeBinding<'_> {
+        NativeBinding {
+            vm: self,
+            receiver: Value::object(0),
+            receiver_id: 0,
+            tag,
+        }
+    }
+
+    /// Get or create a global namespace object and return a scoped `NativeBinding`.
+    pub fn bind_namespace(&mut self, name: &str, tag: HostTag) -> Result<NativeBinding<'_>> {
+        let receiver = self.register_namespace(name)?;
+        self.bind_native(&receiver, tag)
+    }
+
+    /// Register a global native class tagged with `HostTag` for O(1) dispatch and GC tracing.
+    /// Its lifecycle operations are `"@initialize"` and `"@invalidate"`.
+    pub fn register_class(&mut self, name: &str, tag: HostTag) -> Result<NativeBinding<'_>> {
         ensure!(
             !self.has_global(name),
             "class is already registered: {name}"
         );
-        let value = self.new_native_class(name, &format!("{name}.@initialize"))?;
-        self.set_global(name, value.clone());
-        Ok(value)
+        let binding = self.new_class(name, tag, "@initialize", "@invalidate")?;
+        let class = binding.value();
+        let receiver_id = binding.receiver_id;
+        self.set_global(name, class.clone());
+        Ok(NativeBinding {
+            vm: self,
+            receiver: class,
+            receiver_id,
+            tag,
+        })
     }
 
-    /// Create a native class without adding a global name, for nested plugin classes.
-    pub fn new_native_class(&mut self, name: &str, initializer: &str) -> Result<Value> {
-        ensure!(
-            initializer.ends_with(".@initialize"),
-            "invalid native initializer name"
-        );
+    /// Create a non-global native class tagged with `HostTag` and explicit lifecycle ops.
+    pub fn new_class(
+        &mut self,
+        name: &str,
+        tag: HostTag,
+        init_op: &str,
+        finalize_op: &str,
+    ) -> Result<NativeBinding<'_>> {
         let value = self.define_class(Arc::new(crate::Class {
             name: name.into(),
             bases: vec![],
@@ -739,102 +730,30 @@ impl Vm {
             initializer: None,
         }))?;
         let id = self.object_id(&value)?;
-        if let ObjectKind::Class {
-            native_initializer, ..
-        } = &mut self.objects[id].kind
-        {
-            *native_initializer = Some(Arc::from(initializer));
+        if let ObjectKind::Class { initializer, .. } = &mut self.objects[id].kind {
+            *initializer = ClassInitializer::Host(NativeLifecycle {
+                tag,
+                init: Arc::from(init_op),
+                finalize: Arc::from(finalize_op),
+            });
         }
-        Ok(value)
+        Ok(NativeBinding {
+            vm: self,
+            receiver: value,
+            receiver_id: id,
+            tag,
+        })
     }
 
-    /// Install a class member that is not copied into constructed instances.
-    pub fn register_native_static_value(
-        &mut self,
-        receiver: &Value,
-        member: &str,
-        value: Value,
-    ) -> Result<()> {
-        let id = self.object_id(receiver)?;
-        self.set_member_key(
-            id,
-            HashedKey::from_str(member),
-            value,
-            crate::scripts_ex::STATIC,
-        )
-    }
-
-    /// Attach an explicitly named host operation to an object or nested class.
-    pub fn register_native_method(
-        &mut self,
-        receiver: &Value,
-        member: &str,
-        operation: &str,
-    ) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(operation))))?;
-        let id = self.object_id(receiver)?;
-        self.set_member_key(id, HashedKey::from_str(member), value, 0)
-    }
-
-    /// Install an accessor descriptor. Host operation names are explicit to avoid
-    /// confusing a method and a property with the same script-visible name.
-    pub fn register_native_property(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        getter: Option<&str>,
-        setter: Option<&str>,
-    ) -> Result<()> {
-        let getter = getter
-            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
-            .transpose()?;
-        let setter = setter
-            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
-            .transpose()?;
-        let property = self.allocate(ObjectKind::Property { getter, setter })?;
-        let id = self.object_id(receiver)?;
-        self.set_member_key(id, HashedKey::from_str(name), property, 0)
-    }
-
-    /// Register a class method that is not copied into instances.
-    pub fn register_native_static_method(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        operation: &str,
-    ) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(operation))))?;
-        let id = self.object_id(receiver)?;
-        self.set_member_key(
-            id,
-            HashedKey::from_str(name),
-            value,
-            crate::scripts_ex::STATIC,
-        )
-    }
-
-    /// Register a class property that is not copied into instances.
-    pub fn register_native_static_property(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        getter: Option<&str>,
-        setter: Option<&str>,
-    ) -> Result<()> {
-        let getter = getter
-            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
-            .transpose()?;
-        let setter = setter
-            .map(|n| self.allocate(ObjectKind::Native(NativeTarget::Host(Arc::from(n)))))
-            .transpose()?;
-        let property = self.allocate(ObjectKind::Property { getter, setter })?;
-        let id = self.object_id(receiver)?;
-        self.set_member_key(
-            id,
-            HashedKey::from_str(name),
-            property,
-            crate::scripts_ex::STATIC,
-        )
+    /// Bind additional tagged methods, properties, or static values to an existing class/namespace.
+    pub fn bind_native(&mut self, receiver: &Value, tag: HostTag) -> Result<NativeBinding<'_>> {
+        let receiver_id = self.object_id(receiver)?;
+        Ok(NativeBinding {
+            vm: self,
+            receiver: receiver.clone(),
+            receiver_id,
+            tag,
+        })
     }
 
     /// Compile `source` with a small bounded cache when it contains no `@`
@@ -1708,13 +1627,15 @@ impl Vm {
         };
         enum CallTarget {
             Builtin(BuiltinFn),
-            Host(Arc<str>),
+            Host(HostTag, Arc<str>),
             Function(Arc<Function>, Option<usize>),
             Method(Value, crate::object::BoundMethod),
         }
         let target = match &self.objects[id].kind {
             ObjectKind::Native(NativeTarget::Builtin(builtin)) => CallTarget::Builtin(*builtin),
-            ObjectKind::Native(NativeTarget::Host(name)) => CallTarget::Host(Arc::clone(name)),
+            ObjectKind::Native(NativeTarget::Host { tag, name }) => {
+                CallTarget::Host(*tag, Arc::clone(name))
+            }
             ObjectKind::Function(function) => {
                 CallTarget::Function(Arc::clone(function), self.objects[id].owner)
             }
@@ -1807,13 +1728,23 @@ impl Vm {
                     }
                 }
             }
-            CallTarget::Host(name) => {
+            CallTarget::Host(tag, name) => {
                 let ctx = reference
                     .context()
                     .map(Value::object)
                     .unwrap_or_else(|| context.clone());
                 self.object_id(&ctx)?;
-                host.call_with_result(self, &name, &ctx, args, budget, result_needed)
+                host.call(
+                    self,
+                    HostCall {
+                        tag,
+                        name: &name,
+                        context: &ctx,
+                        args,
+                        result_needed,
+                    },
+                    budget,
+                )
             }
             CallTarget::Function(function, owner) => {
                 let mut frame = Frame::global();
@@ -1849,5 +1780,121 @@ impl Vm {
             0,
         )?;
         Ok(value)
+    }
+}
+
+/// Scoped declarative builder for registering tagged native methods, properties,
+/// and static members on a class or namespace without repeating prefixes.
+pub struct NativeBinding<'a> {
+    vm: &'a mut Vm,
+    receiver: Value,
+    receiver_id: usize,
+    tag: HostTag,
+}
+
+impl NativeBinding<'_> {
+    pub fn value(&self) -> Value {
+        self.receiver.clone()
+    }
+
+    pub fn method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+        let value = self.vm.allocate_host_fn(self.tag, operation)?;
+        self.vm
+            .set_member_key(self.receiver_id, HashedKey::from_str(member), value, 0)?;
+        Ok(self)
+    }
+
+    pub fn methods(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.method(name, name)?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+        let value = self.vm.allocate_host_fn(self.tag, operation)?;
+        self.vm.set_member_key(
+            self.receiver_id,
+            HashedKey::from_str(member),
+            value,
+            crate::scripts_ex::STATIC,
+        )?;
+        Ok(self)
+    }
+
+    pub fn property(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+    ) -> Result<&mut Self> {
+        self.property_with_flags(name, getter, setter, 0)
+    }
+
+    pub fn static_property(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+    ) -> Result<&mut Self> {
+        self.property_with_flags(name, getter, setter, crate::scripts_ex::STATIC)
+    }
+
+    fn property_with_flags(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+        flags: u32,
+    ) -> Result<&mut Self> {
+        let getter = getter
+            .map(|n| self.vm.allocate_host_fn(self.tag, n))
+            .transpose()?;
+        let setter = setter
+            .map(|n| self.vm.allocate_host_fn(self.tag, n))
+            .transpose()?;
+        let property = self.vm.allocate(ObjectKind::Property { getter, setter })?;
+        self.vm
+            .set_member_key(self.receiver_id, HashedKey::from_str(name), property, flags)?;
+        Ok(self)
+    }
+
+    pub fn ro_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.property(name, Some(&format!("get:{name}")), None)?;
+        }
+        Ok(self)
+    }
+
+    pub fn rw_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.property(
+                name,
+                Some(&format!("get:{name}")),
+                Some(&format!("set:{name}")),
+            )?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_rw_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.static_property(
+                name,
+                Some(&format!("get:{name}")),
+                Some(&format!("set:{name}")),
+            )?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_value(&mut self, member: &str, value: Value) -> Result<&mut Self> {
+        self.vm.set_member_key(
+            self.receiver_id,
+            HashedKey::from_str(member),
+            value,
+            crate::scripts_ex::STATIC,
+        )?;
+        Ok(self)
     }
 }

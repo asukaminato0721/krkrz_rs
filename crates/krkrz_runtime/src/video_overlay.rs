@@ -51,97 +51,71 @@ impl Default for Video {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("VideoOverlay")?;
-    for name in [
-        "VideoOverlay",
-        "finalize",
-        "open",
-        "play",
-        "stop",
-        "close",
-        "setPos",
-        "setSize",
-        "setBounds",
-        "pause",
-        "rewind",
-        "prepare",
-        "setSegmentLoop",
-        "cancelSegmentLoop",
-        "setPeriodEvent",
-        "cancelPeriodEvent",
-        "selectAudioStream",
-        "setMixingLayer",
-        "resetMixingLayer",
-        "onStatusChanged",
-        "onCallbackCommand",
-        "onPeriod",
-        "onFrameUpdate",
-    ] {
-        vm.register_native(&format!("VideoOverlay.{name}"))?;
-    }
-    for name in [
-        "position",
-        "left",
-        "top",
-        "width",
-        "height",
-        "originalWidth",
-        "originalHeight",
-        "visible",
-        "loop",
-        "frame",
-        "fps",
-        "numberOfFrame",
-        "totalTime",
-        "layer1",
-        "layer2",
-        "mode",
-        "playRate",
-        "segmentLoopStartFrame",
-        "segmentLoopEndFrame",
-        "periodEventFrame",
-        "audioBalance",
-        "audioVolume",
-        "numberOfAudioStream",
-        "enabledAudioStream",
-        "numberOfVideoStream",
-        "enabledVideoStream",
-        "mixingMovieAlpha",
-        "mixingMovieBGColor",
-    ] {
-        let readonly = matches!(
-            name,
-            "originalWidth"
-                | "originalHeight"
-                | "fps"
-                | "numberOfFrame"
-                | "totalTime"
-                | "segmentLoopStartFrame"
-                | "segmentLoopEndFrame"
-                | "numberOfAudioStream"
-                | "numberOfVideoStream"
-        );
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("VideoOverlay.get:{name}")),
-            (!readonly)
-                .then(|| format!("VideoOverlay.set:{name}"))
-                .as_deref(),
-        )?;
-    }
+    let mut binding =
+        vm.register_class("VideoOverlay", crate::NativeDomain::VideoOverlay.tag())?;
+    binding
+        .methods(&[
+            "VideoOverlay",
+            "finalize",
+            "open",
+            "play",
+            "stop",
+            "close",
+            "setPos",
+            "setSize",
+            "setBounds",
+            "pause",
+            "rewind",
+            "prepare",
+            "setSegmentLoop",
+            "cancelSegmentLoop",
+            "setPeriodEvent",
+            "cancelPeriodEvent",
+            "selectAudioStream",
+            "setMixingLayer",
+            "resetMixingLayer",
+            "onStatusChanged",
+            "onCallbackCommand",
+            "onPeriod",
+            "onFrameUpdate",
+        ])?
+        .rw_properties(&[
+            "position",
+            "left",
+            "top",
+            "width",
+            "height",
+            "visible",
+            "loop",
+            "frame",
+            "layer1",
+            "layer2",
+            "mode",
+            "playRate",
+            "periodEventFrame",
+            "audioBalance",
+            "audioVolume",
+            "enabledAudioStream",
+            "enabledVideoStream",
+            "mixingMovieAlpha",
+            "mixingMovieBGColor",
+        ])?
+        .ro_properties(&[
+            "originalWidth",
+            "originalHeight",
+            "fps",
+            "numberOfFrame",
+            "totalTime",
+            "segmentLoopStartFrame",
+            "segmentLoopEndFrame",
+            "numberOfAudioStream",
+            "numberOfVideoStream",
+        ])?;
     for kind in ["contrast", "brightness", "hue", "saturation"] {
-        for suffix in ["", "RangeMin", "RangeMax", "DefaultValue", "StepSize"] {
+        binding.property(kind, Some(&format!("get:{kind}")), Some(&format!("set:{kind}")))?;
+        for suffix in ["RangeMin", "RangeMax", "DefaultValue", "StepSize"] {
             let name = format!("{kind}{suffix}");
-            vm.register_native_property(
-                &class,
-                &name,
-                Some(&format!("VideoOverlay.get:{name}")),
-                suffix
-                    .is_empty()
-                    .then(|| format!("VideoOverlay.set:{name}"))
-                    .as_deref(),
-            )?;
+            binding.property(&name, Some(&format!("get:{name}")), None)?;
         }
     }
     Ok(())

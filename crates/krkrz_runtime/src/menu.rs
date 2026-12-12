@@ -106,50 +106,31 @@ fn charge(budget: &mut u64) -> Result<()> {
     Ok(())
 }
 fn class(vm: &mut Vm) -> Result<Value> {
-    let class = vm.new_native_class("MenuItem", "MenuItem.@initialize")?;
-    for method in [
+    let mut binding = vm.new_class(
         "MenuItem",
-        "finalize",
-        "add",
-        "insert",
-        "remove",
-        "popup",
-        "onClick",
-        "fireClick",
-    ] {
-        vm.register_native_method(&class, method, &format!("MenuItem.{method}"))?;
-    }
-    for key in [
-        "caption", "checked", "enabled", "group", "radio", "shortcut", "visible", "parent",
-        "children", "root", "window", "index", "HMENU",
-    ] {
-        let writable = matches!(
-            key,
-            "caption"
-                | "checked"
-                | "enabled"
-                | "group"
-                | "radio"
-                | "shortcut"
-                | "visible"
-                | "index"
-        );
-        vm.register_native_property(
-            &class,
-            key,
-            Some(&format!("MenuItem.get:{key}")),
-            writable.then(|| format!("MenuItem.set:{key}")).as_deref(),
-        )?;
-    }
+        crate::NativeDomain::MenuItem.tag(),
+        "@initialize",
+        "@invalidate",
+    )?;
+    binding
+        .methods(&[
+            "MenuItem",
+            "finalize",
+            "add",
+            "insert",
+            "remove",
+            "popup",
+            "onClick",
+            "fireClick",
+        ])?
+        .rw_properties(&[
+            "caption", "checked", "enabled", "group", "radio", "shortcut", "visible", "index",
+        ])?
+        .ro_properties(&["parent", "children", "root", "window", "HMENU"])?;
     for key in ["textToKeycode", "keycodeToText"] {
-        vm.register_native_static_property(
-            &class,
-            key,
-            Some(&format!("MenuItem.get:{key}")),
-            None,
-        )?;
+        binding.static_property(key, Some(&format!("get:{key}")), None)?;
     }
-    Ok(class)
+    Ok(binding.value())
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<State> {
     let root_class = class(vm)?;
@@ -158,7 +139,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<State> {
     let window = vm
         .global("Window")
         .context("Window class is missing")?;
-    vm.register_native_property(&window, "menu", Some("Window.get:menu"), None)?;
+    vm.bind_native(&window, crate::NativeDomain::Window.tag())?
+        .ro_properties(&["menu"])?;
     let text_to_key = vm.new_dictionary()?;
     let key_to_text = vm.new_native_array(vec![Value::Void; 256])?;
     // Stable English headless defaults. The platform host can replace the
@@ -821,10 +803,12 @@ impl State {
         out.extend(self.key_to_text.iter().cloned());
         out.extend(self.pending.iter().copied().map(Value::object));
     }
-    pub(crate) fn gc_trace(&self, id: usize, out: &mut Vec<Value>) {
+    pub(crate) fn gc_trace_window(&self, id: usize, out: &mut Vec<Value>) {
         if let Some(root) = self.roots.get(&id) {
             out.push(root.clone());
         }
+    }
+    pub(crate) fn gc_trace_item(&self, id: usize, out: &mut Vec<Value>) {
         if let Some(item) = self.items.get(&id) {
             out.extend([
                 item.action_owner.clone(),

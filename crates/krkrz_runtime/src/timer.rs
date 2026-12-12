@@ -32,18 +32,9 @@ impl Default for Timer {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("Timer")?;
-    for method in ["Timer", "finalize", "onTimer"] {
-        vm.register_native_method(&class, method, &format!("Timer.{method}"))?;
-    }
-    for property in ["interval", "enabled", "capacity", "mode"] {
-        vm.register_native_property(
-            &class,
-            property,
-            Some(&format!("Timer.get:{property}")),
-            Some(&format!("Timer.set:{property}")),
-        )?;
-    }
+    vm.register_class("Timer", crate::NativeDomain::Timer.tag())?
+        .methods(&["Timer", "finalize", "onTimer"])?
+        .rw_properties(&["interval", "enabled", "capacity", "mode"])?;
     Ok(())
 }
 fn ticks(time_ms: u64) -> Result<u64> {

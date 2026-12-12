@@ -2,7 +2,7 @@
 //! reference; community TextRender implementations supplied API research leads.
 use crate::Services;
 use anyhow::{Context, Result, ensure};
-use krkrz_tjs::{Host, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::collections::BTreeMap;
 
 const METHODS: &[&str] = &[
@@ -125,35 +125,16 @@ fn dictionary(
     Ok(out)
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("TextRenderBase")?;
-    for method in METHODS {
-        vm.register_native(&format!("TextRenderBase.{method}"))?;
-    }
+    let mut binding =
+        vm.register_class("TextRenderBase", crate::NativeDomain::TextRenderBase.tag())?;
+    binding.methods(METHODS)?;
     for &(suffix, _, _, _) in FIELDS {
         let name = format!("default{suffix}");
-        vm.register_native_property(
-            &class,
-            &name,
-            Some(&format!("TextRenderBase.get:{name}")),
-            Some(&format!("TextRenderBase.set:{name}")),
-        )?;
+        binding.property(&name, Some(&format!("get:{name}")), Some(&format!("set:{name}")))?;
     }
-    for name in ["fontScale", "timeScale", "vertical"] {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("TextRenderBase.get:{name}")),
-            Some(&format!("TextRenderBase.set:{name}")),
-        )?;
-    }
-    for name in OUTPUTS {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("TextRenderBase.get:{name}")),
-            None,
-        )?;
-    }
+    binding
+        .rw_properties(&["fontScale", "timeScale", "vertical"])?
+        .ro_properties(OUTPUTS)?;
     Ok(())
 }
 #[derive(Clone)]
@@ -425,7 +406,7 @@ impl Services {
             "finalize" => (),
             "onEval" => {
                 return self
-                    .call(vm, "Scripts.eval", &[arg(0)?.clone()], budget)?
+                    .scripts_call(vm, "eval", &[arg(0)?.clone()], true, budget)?
                     .unary("string");
             }
             "clear" | "setRenderSize" => {

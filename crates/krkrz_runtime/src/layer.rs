@@ -156,21 +156,20 @@ impl Default for Layer {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    crate::plugins::declare_class(vm, "Layer")?;
+    crate::plugins::declare_class(vm, "Layer", Some(crate::NativeDomain::Layer))?;
     let class = vm.global("Layer").expect("Layer class is missing");
-    for key in [
-        "children",
-        "window",
-        "isPrimary",
-        "font",
-        "focused",
-        "nodeFocusable",
-        "nodeEnabled",
-        "nextFocusable",
-        "prevFocusable",
-    ] {
-        vm.register_native_property(&class, key, Some(&format!("Layer.get:{key}")), None)?;
-    }
+    vm.bind_native(&class, crate::NativeDomain::Layer.tag())?
+        .ro_properties(&[
+            "children",
+            "window",
+            "isPrimary",
+            "font",
+            "focused",
+            "nodeFocusable",
+            "nodeEnabled",
+            "nextFocusable",
+            "prevFocusable",
+        ])?;
     Ok(())
 }
 pub(crate) fn object(value: &Value) -> Result<Option<usize>> {

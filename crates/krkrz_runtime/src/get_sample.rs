@@ -30,20 +30,13 @@ impl Default for State {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.global("WaveSoundBuffer").expect("WaveSoundBuffer class is missing");
-    for name in ["getSample", "setDefaultCounts", "setDefaultAheads"] {
-        vm.register_native(&format!("WaveSoundBuffer.{name}"))?;
-    }
-    for name in ["sampleCount", "sampleAhead", "sampleValue"] {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("WaveSoundBuffer.get:{name}")),
-            (name != "sampleValue")
-                .then(|| format!("WaveSoundBuffer.set:{name}"))
-                .as_deref(),
-        )?;
-    }
+    let class = vm
+        .global("WaveSoundBuffer")
+        .expect("WaveSoundBuffer class is missing");
+    vm.bind_native(&class, crate::NativeDomain::WaveSoundBuffer.tag())?
+        .methods(&["getSample", "setDefaultCounts", "setDefaultAheads"])?
+        .rw_properties(&["sampleCount", "sampleAhead"])?
+        .ro_properties(&["sampleValue"])?;
     Ok(())
 }
 fn count(value: i32) -> Result<i32> {

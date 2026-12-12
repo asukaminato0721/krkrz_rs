@@ -80,7 +80,9 @@ fn script_catch_cannot_hide_budget_or_missing_native_implementation() {
         "try { Unknown(); } catch { return 42; }",
     ] {
         let mut vm = Vm::default();
-        vm.register_native("Unknown").unwrap();
+        vm.bind_global(krkrz_tjs::HostTag::NONE)
+            .method("Unknown", "Unknown")
+            .unwrap();
         let error = vm
             .execute(&compile("fatal", source).unwrap(), &mut (), &mut 100)
             .unwrap_err();

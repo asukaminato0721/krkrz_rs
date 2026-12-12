@@ -27,6 +27,6 @@ pub use preprocessor::Preprocessor;
 pub mod value;
 mod vm;
 pub use compiler::{compile, compile_expression, compile_with_preprocessor};
-pub use object::{Class, Function, Property, VmAbort, VmExit, unsupported};
+pub use object::{Class, Function, HostTag, Property, VmAbort, VmExit, unsupported};
 pub use value::{BinaryOp, ObjectRef, TjsOctet, TjsString, UnaryOp, Value};
-pub use vm::{Argument, Host, Instruction, Op, Program, Vm};
+pub use vm::{Argument, Host, HostCall, Instruction, NativeBinding, Op, Program, Vm};

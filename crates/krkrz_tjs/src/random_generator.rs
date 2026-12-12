@@ -79,8 +79,18 @@ impl Generator {
 }
 impl Vm {
     pub(crate) fn register_random_generator(&mut self, math: &Value) -> Result<()> {
-        let class = self.new_native_class("RandomGenerator", "RandomGenerator.@initialize")?;
+        let class = self.define_class(std::sync::Arc::new(crate::Class {
+            name: "RandomGenerator".into(),
+            bases: vec![],
+            methods: vec![],
+            properties: vec![],
+            initializer: None,
+        }))?;
         let class_id = self.object_id(&class)?;
+        if let crate::object::ObjectKind::Class { initializer, .. } = &mut self.objects[class_id].kind
+        {
+            *initializer = crate::object::ClassInitializer::BuiltinRandomGenerator;
+        }
         for name in [
             "RandomGenerator",
             "randomize",

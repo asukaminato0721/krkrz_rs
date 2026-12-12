@@ -22,55 +22,36 @@ impl Devices {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<Value> {
-    let class = vm.new_native_class("BasicDrawDevice", "BasicDrawDevice.@initialize")?;
-    for method in ["BasicDrawDevice", "finalize", "recreate"] {
-        vm.register_native_method(&class, method, &format!("BasicDrawDevice.{method}"))?;
-    }
-    vm.register_native_property(
-        &class,
-        "interface",
-        Some("BasicDrawDevice.get:interface"),
-        None,
-    )?;
+    let tag = crate::NativeDomain::BasicDrawDevice.tag();
+    let class = {
+        let mut binding = vm.new_class("BasicDrawDevice", tag, "@initialize", "@invalidate")?;
+        binding
+            .methods(&["BasicDrawDevice", "finalize", "recreate"])?
+            .rw_properties(&["preferredDrawer"])?
+            .ro_properties(&["interface", "drawer"])?;
+        binding.value()
+    };
+    let legacy = {
+        let mut binding =
+            vm.new_class("PassThroughDrawDevice", tag, "@initialize", "@invalidate")?;
+        binding
+            .method("PassThroughDrawDevice", "BasicDrawDevice")?
+            .methods(&["finalize", "recreate"])?
+            .rw_properties(&["preferredDrawer"])?
+            .ro_properties(&["interface", "drawer"])?;
+        for (index, name) in ["dtNone", "dtDrawDib", "dtDBGDI", "dtDBDD", "dtDBD3D"]
+            .into_iter()
+            .enumerate()
+        {
+            binding.static_value(name, Value::Integer(index as i64))?;
+        }
+        binding.value()
+    };
     let window = vm.global("Window").context("Window class is missing")?;
-    vm.register_native_static_value(&window, "BasicDrawDevice", class.clone())?;
-    let legacy = vm.new_native_class("PassThroughDrawDevice", "BasicDrawDevice.@initialize")?;
-    for method in ["PassThroughDrawDevice", "finalize", "recreate"] {
-        let operation = if method == "PassThroughDrawDevice" {
-            "BasicDrawDevice"
-        } else {
-            method
-        };
-        vm.register_native_method(&legacy, method, &format!("BasicDrawDevice.{operation}"))?;
-    }
-    for device in [&class, &legacy] {
-        vm.register_native_property(
-            device,
-            "preferredDrawer",
-            Some("BasicDrawDevice.get:preferredDrawer"),
-            Some("BasicDrawDevice.set:preferredDrawer"),
-        )?;
-        vm.register_native_property(device, "drawer", Some("BasicDrawDevice.get:drawer"), None)?;
-    }
-    vm.register_native_property(
-        &legacy,
-        "interface",
-        Some("BasicDrawDevice.get:interface"),
-        None,
-    )?;
-    for (index, name) in ["dtNone", "dtDrawDib", "dtDBGDI", "dtDBDD", "dtDBD3D"]
-        .into_iter()
-        .enumerate()
-    {
-        vm.register_native_static_value(&legacy, name, Value::Integer(index as i64))?;
-    }
-    vm.register_native_static_value(&window, "PassThroughDrawDevice", legacy)?;
-    vm.register_native_property(
-        &window,
-        "drawDevice",
-        Some("Window.get:drawDevice"),
-        Some("Window.set:drawDevice"),
-    )?;
+    vm.bind_native(&window, crate::NativeDomain::Window.tag())?
+        .static_value("BasicDrawDevice", class.clone())?
+        .static_value("PassThroughDrawDevice", legacy)?
+        .rw_properties(&["drawDevice"])?;
     Ok(class)
 }
 impl Services {

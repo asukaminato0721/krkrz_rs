@@ -56,42 +56,57 @@ impl State {
         ensure!(self.links.is_empty(), "Already registerd class.");
         let exports: BTreeMap<String, Exports> =
             serde_json::from_str(include_str!("../data/win32dialog.json"))?;
-        let root = vm.new_native_class("WIN32Dialog", "WIN32Dialog.WIN32Dialog.@initialize")?;
+        let tag = crate::NativeDomain::Dialog.tag();
+        let root = vm
+            .new_class(
+                "WIN32Dialog",
+                tag,
+                "WIN32Dialog.@initialize",
+                "WIN32Dialog.@invalidate",
+            )?
+            .value();
         for (name, e) in exports {
-            let prefix = format!("WIN32Dialog.{name}");
             let class = if name == "WIN32Dialog" {
                 root.clone()
             } else {
-                vm.new_native_class(&name, &format!("{prefix}.@initialize"))?
+                vm.new_class(
+                    &name,
+                    tag,
+                    &format!("{name}.@initialize"),
+                    &format!("{name}.@invalidate"),
+                )?
+                .value()
             };
-            for method in e.methods {
-                let operation = format!("{prefix}.{method}");
-                if matches!(
-                    method.as_str(),
-                    "messageBox"
-                        | "chooseColor"
-                        | "initCommonControls"
-                        | "initCommonControlsEx"
-                        | "getOctetAddress"
-                        | "getStringAddress"
-                        | "ReferPointer"
-                ) {
-                    vm.register_native_static_method(&class, &method, &operation)?;
-                } else {
-                    vm.register_native_method(&class, &method, &operation)?;
+            {
+                let mut binding = vm.bind_native(&class, tag)?;
+                for method in e.methods {
+                    let operation = format!("{name}.{method}");
+                    if matches!(
+                        method.as_str(),
+                        "messageBox"
+                            | "chooseColor"
+                            | "initCommonControls"
+                            | "initCommonControlsEx"
+                            | "getOctetAddress"
+                            | "getStringAddress"
+                            | "ReferPointer"
+                    ) {
+                        binding.static_method(&method, &operation)?;
+                    } else {
+                        binding.method(&method, &operation)?;
+                    }
                 }
-            }
-            for property in e.properties {
-                let write = matches!(
-                    property.as_str(),
-                    "modeless" | "icon" | "progressValue" | "progressCanceled" | "dlgItems"
-                );
-                vm.register_native_property(
-                    &class,
-                    &property,
-                    Some(&format!("{prefix}.get:{property}")),
-                    write.then(|| format!("{prefix}.set:{property}")).as_deref(),
-                )?;
+                for property in e.properties {
+                    let write = matches!(
+                        property.as_str(),
+                        "modeless" | "icon" | "progressValue" | "progressCanceled" | "dlgItems"
+                    );
+                    binding.property(
+                        &property,
+                        Some(&format!("{name}.get:{property}")),
+                        write.then(|| format!("{name}.set:{property}")).as_deref(),
+                    )?;
+                }
             }
             for (k, v) in e.constants {
                 let value = match v {
@@ -101,7 +116,7 @@ impl State {
                 vm.set_member(&class, &Value::string(&k), value)?;
             }
             if name != "WIN32Dialog" {
-                vm.register_native_static_value(&root, &name, class)?;
+                vm.bind_native(&root, tag)?.static_value(&name, class)?;
             }
         }
         vm.set_global("WIN32Dialog", root);
