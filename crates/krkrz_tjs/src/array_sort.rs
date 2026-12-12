@@ -1,4 +1,4 @@
-use crate::{Host, Value, Vm, object::ObjectKind, unsupported};
+use crate::{BinaryOp, Host, Value, Vm, object::ObjectKind, unsupported};
 use anyhow::{Result, ensure};
 
 impl Vm {
@@ -24,11 +24,11 @@ impl Vm {
         let order = args
             .first()
             .filter(|v| !matches!(v, Value::Void | Value::Object(_)))
-            .map(|v| v.unary("string"))
+            .map(Value::to_tjs_string)
             .transpose()?;
         let order = match order {
-            Some(Value::String(s)) => s.first().copied().unwrap_or(0) as u8,
-            _ => b'+',
+            Some(s) => s.first().copied().unwrap_or(0) as u8,
+            None => b'+',
         };
         // A stable result also satisfies a request without the stability guarantee.
         if let Some(stable) = args.get(1).filter(|v| !matches!(v, Value::Void)) {
@@ -70,14 +70,16 @@ impl Vm {
                                 {
                                     (a.number()?, b.number()?)
                                 }
-                                b'a' | b'z' => (a.unary("string")?, b.unary("string")?),
+                                b'a' | b'z' => {
+                                    (Value::String(a.to_tjs_string()?), Value::String(b.to_tjs_string()?))
+                                }
                                 _ => (a.clone(), b.clone()),
                             };
-                            a.binary(
+                            a.binary_op(
                                 if matches!(order, b'-' | b'9' | b'z') {
-                                    ">"
+                                    BinaryOp::Gt
                                 } else {
-                                    "<"
+                                    BinaryOp::Lt
                                 },
                                 &b,
                             )?

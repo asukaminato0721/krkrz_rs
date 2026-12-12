@@ -2,7 +2,7 @@
 use crate::coroutine::TaskId;
 use crate::{Services, scheduler::EventKind};
 use anyhow::{Context, Result, ensure};
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 
 const SCALE: u64 = 1 << 16;
 pub(crate) struct Timer {
@@ -32,18 +32,9 @@ impl Default for Timer {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("Timer")?;
-    for method in ["Timer", "finalize", "onTimer"] {
-        vm.register_native_method(&class, method, &format!("Timer.{method}"))?;
-    }
-    for property in ["interval", "enabled", "capacity", "mode"] {
-        vm.register_native_property(
-            &class,
-            property,
-            Some(&format!("Timer.get:{property}")),
-            Some(&format!("Timer.set:{property}")),
-        )?;
-    }
+    vm.register_class("Timer", crate::NativeDomain::Timer.tag())?
+        .methods(&["Timer", "finalize", "onTimer"])?
+        .rw_properties(&["interval", "enabled", "capacity", "mode"])?;
     Ok(())
 }
 fn ticks(time_ms: u64) -> Result<u64> {
@@ -57,7 +48,7 @@ impl Services {
             let Value::Object(owner) = &timer.owner else {
                 unreachable!("Timer constructors require an Object action owner");
             };
-            if owner.context.or(owner.object) == Some(window) {
+            if owner.context().or(owner.object()) == Some(window) {
                 timer.enabled = false;
                 self.events.cancel(id, EventKind::Timer);
                 if let Some(task) = timer.task.take() {
@@ -79,7 +70,7 @@ impl Services {
             anyhow::bail!("Timer requires an Object context");
         };
         let id = reference
-            .object
+            .object()
             .context("Timer requires a non-null context")?;
         if operation == "@initialize" {
             self.timers.entry(id).or_default();
@@ -158,19 +149,12 @@ impl Services {
             "onTimer" => {
                 let owner = timer.owner.clone();
                 let action = timer.action.clone();
-                if matches!(owner, Value::Object(ObjectRef { object: None, .. })) {
+                if matches!(owner, Value::Object(r) if r.object().is_none()) {
                     return Ok(Value::Void);
                 }
                 let event = vm.new_dictionary()?;
                 vm.set_member(&event, &Value::string("type"), Value::string("onTimer"))?;
-                vm.set_member(
-                    &event,
-                    &Value::string("target"),
-                    Value::Object(ObjectRef {
-                        object: Some(id),
-                        context: Some(id),
-                    }),
-                )?;
+                vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
                 let callback = if action == Value::string("") {
                     owner.clone()
                 } else {

@@ -1,33 +1,61 @@
-use crate::object::{Object, ObjectKind, Thrown};
-use crate::{Class, Function, ObjectRef, Property, Value, VmAbort, unsupported};
+use crate::{
+    BinaryOp, Class, Function, Property, UnaryOp, Value, VmAbort,
+    dispatch::MemberLookup,
+    gc::ObjectArena,
+    member_layout::MemberTable,
+    object::{
+        ArrayMethod, BuiltinFn, ClassInitializer, HostTag, NativeLifecycle, NativeTarget, Object,
+        ObjectKind, RegExpMethod, StringMethod, Thrown,
+    },
+    unsupported,
+    value::{HashedKey, TjsString},
+};
 use anyhow::{Context, Result, bail, ensure};
 use krkrz_core::SourceLocation;
-use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, sync::Arc};
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+fn serialize_arc<T: Serialize + ?Sized, S: serde::Serializer>(
+    value: &Arc<T>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    value.as_ref().serialize(serializer)
+}
+
+/// Compact line/column entry stored in `Program::locations` side-table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct LineCol {
+    pub line: u32,
+    pub column: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub enum Argument {
     Value(usize),
     Spread(usize),
     Forward,
     ForwardFrom(usize),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+#[derive(Clone, Debug, Serialize)]
 pub enum Op {
-    Parameter {
-        name: String,
+    ParameterRest {
+        out: usize,
         index: usize,
-        rest: bool,
     },
     ConstantObject {
         out: usize,
         identity: u64,
-        literal: crate::Literal,
+        literal: Box<crate::Literal>,
     },
     DeleteName {
         out: usize,
-        name: String,
+        name: HashedKey,
     },
+    DeleteLocalError,
     DeleteMember {
         out: usize,
         object: usize,
@@ -37,19 +65,28 @@ pub enum Op {
         out: usize,
         value: Value,
     },
+    LoadGlobal {
+        out: usize,
+    },
+    LoadThis {
+        out: usize,
+    },
+    LoadSuper {
+        out: usize,
+    },
     Load {
         out: usize,
-        name: String,
+        name: HashedKey,
         optional: bool,
         raw: bool,
     },
     Store {
-        name: String,
+        name: HashedKey,
         input: usize,
         raw: bool,
     },
     Declare {
-        name: String,
+        name: HashedKey,
         input: usize,
     },
     Move {
@@ -58,12 +95,16 @@ pub enum Op {
     },
     Unary {
         out: usize,
-        op: String,
+        op: UnaryOp,
+        input: usize,
+    },
+    ToBool {
+        out: usize,
         input: usize,
     },
     Binary {
         out: usize,
-        op: String,
+        op: BinaryOp,
         left: usize,
         right: usize,
     },
@@ -71,6 +112,13 @@ pub enum Op {
         out: usize,
         object: usize,
         key: usize,
+        optional: bool,
+        raw: bool,
+    },
+    GetConst {
+        out: usize,
+        object: usize,
+        key: HashedKey,
         optional: bool,
         raw: bool,
     },
@@ -85,6 +133,12 @@ pub enum Op {
         input: usize,
         raw: bool,
     },
+    SetConst {
+        object: usize,
+        key: HashedKey,
+        input: usize,
+        raw: bool,
+    },
     Array {
         out: usize,
         items: Vec<usize>,
@@ -95,12 +149,20 @@ pub enum Op {
     },
     Function {
         out: usize,
-        function: Box<Function>,
+        #[serde(serialize_with = "serialize_arc")]
+        function: Arc<Function>,
     },
     Call {
         out: usize,
         callee: usize,
         context: Option<usize>,
+        args: Vec<Argument>,
+        result_needed: bool,
+    },
+    CallMethod {
+        out: usize,
+        object: usize,
+        method: HashedKey,
         args: Vec<Argument>,
         result_needed: bool,
     },
@@ -111,11 +173,13 @@ pub enum Op {
     },
     Class {
         out: usize,
-        definition: Box<Class>,
+        #[serde(serialize_with = "serialize_arc")]
+        definition: Arc<Class>,
     },
     Property {
         out: usize,
-        definition: Box<Property>,
+        #[serde(serialize_with = "serialize_arc")]
+        definition: Arc<Property>,
     },
     ReadProperty {
         out: usize,
@@ -137,8 +201,10 @@ pub enum Op {
         input: usize,
         target: usize,
     },
-    EnterScope,
-    LeaveScope,
+    JumpIf {
+        input: usize,
+        target: usize,
+    },
     EnterWith {
         input: usize,
     },
@@ -152,7 +218,6 @@ pub enum Op {
     },
     EndTry,
     Unwind {
-        scopes: usize,
         handlers: usize,
         withs: usize,
     },
@@ -163,205 +228,114 @@ pub enum Op {
         input: usize,
     },
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+/// Constructed on demand for `Host::trace` when instruction tracing is enabled.
+#[derive(Clone, Debug)]
 pub struct Instruction {
     pub location: SourceLocation,
     pub op: Op,
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+
+/// Compiled TJS bytecode program. Opaque to external callers so invariants
+/// (valid register indices, jump targets, and limits) hold by construction.
+#[derive(Clone, Debug, Serialize)]
 pub struct Program {
-    pub storage: String,
-    pub registers: usize,
-    pub code: Vec<Instruction>,
+    #[serde(serialize_with = "serialize_arc")]
+    pub(crate) storage: Arc<str>,
+    pub(crate) registers: usize,
+    pub(crate) param_count: usize,
+    pub(crate) code: Vec<Op>,
+    pub(crate) locations: Vec<LineCol>,
 }
+
 impl Program {
-    pub fn validate(&self) -> Result<()> {
-        self.validate_depth(0)
-    }
-    fn validate_depth(&self, depth: usize) -> Result<()> {
-        ensure!(
-            depth < 128 && self.registers <= 1_000_000 && self.code.len() <= 1_000_000,
-            "TJS program exceeds limit"
-        );
-        for i in &self.code {
-            let mut regs = vec![];
-            match &i.op {
-                Op::Parameter { index, .. } => {
-                    ensure!(*index <= 1024, "invalid TJS parameter index")
-                }
-                Op::Constant { out, value } => {
-                    ensure!(
-                        !matches!(value, Value::Object(o) if o.object.is_some() || o.context.is_some()),
-                        "live object handle in TJS constant pool"
-                    );
-                    regs.push(*out);
-                }
-                Op::Load { out, .. } | Op::DeleteName { out, .. } | Op::With { out } => {
-                    regs.push(*out)
-                }
-                Op::Store { input, .. }
-                | Op::Declare { input, .. }
-                | Op::Return { input }
-                | Op::Throw { input }
-                | Op::EnterWith { input } => regs.push(*input),
-                Op::ReadProperty { out, input }
-                | Op::Move { out, input }
-                | Op::Unary { out, input, .. }
-                | Op::Eval { out, input, .. } => regs.extend([*out, *input]),
-                Op::Binary {
-                    out, left, right, ..
-                } => regs.extend([*out, *left, *right]),
-                Op::Get {
-                    out, object, key, ..
-                }
-                | Op::TypeOfMember { out, object, key }
-                | Op::DeleteMember { out, object, key } => regs.extend([*out, *object, *key]),
-                Op::Set {
-                    object, key, input, ..
-                } => regs.extend([*object, *key, *input]),
-                Op::ConstantObject { out, literal, .. } => {
-                    regs.push(*out);
-                    literal.validate(0)?;
-                }
-                Op::Array { out, items } => {
-                    regs.push(*out);
-                    regs.extend(items);
-                }
-                Op::Dictionary { out, items } => {
-                    regs.push(*out);
-                    for (key, value) in items {
-                        regs.extend([*key, *value]);
-                    }
-                }
-                Op::Function { out, function } => {
-                    regs.push(*out);
-                    ensure!(function.parameters.len() <= 1024, "too many TJS parameters");
-                    function.program.validate_depth(depth + 1)?;
-                }
-                Op::WriteProperty { property, input } => regs.extend([*property, *input]),
-                Op::Property { out, definition } => {
-                    regs.push(*out);
-                    for f in [&definition.getter, &definition.setter]
-                        .into_iter()
-                        .flatten()
-                    {
-                        f.program.validate_depth(depth + 1)?;
-                    }
-                }
-                Op::Class { out, definition } => {
-                    regs.push(*out);
-                    for base in &definition.bases {
-                        base.validate_depth(depth + 1)?;
-                    }
-                    for f in &definition.methods {
-                        f.program.validate_depth(depth + 1)?;
-                    }
-                    if let Some(p) = &definition.initializer {
-                        p.validate_depth(depth + 1)?;
-                    }
-                    for p in &definition.properties {
-                        for f in [&p.getter, &p.setter].into_iter().flatten() {
-                            f.program.validate_depth(depth + 1)?;
-                        }
-                    }
-                }
-                Op::Construct { out, callee, args } => {
-                    regs.extend([*out, *callee]);
-                    for arg in args {
-                        if let Argument::Value(r) | Argument::Spread(r) = arg {
-                            regs.push(*r);
-                        }
-                    }
-                }
-                Op::Call {
-                    out,
-                    callee,
-                    context,
-                    args,
-                    ..
-                } => {
-                    ensure!(args.len() <= 1024, "too many TJS arguments");
-                    regs.extend([*out, *callee]);
-                    regs.extend(context);
-                    for arg in args {
-                        if let Argument::Value(r) | Argument::Spread(r) = arg {
-                            regs.push(*r);
-                        }
-                    }
-                }
-                Op::JumpUnless { input, target } => {
-                    regs.push(*input);
-                    ensure!(*target <= self.code.len(), "invalid TJS branch target");
-                }
-                Op::Jump { target } => {
-                    ensure!(*target <= self.code.len(), "invalid TJS branch target")
-                }
-                Op::Try { target, exception } => {
-                    regs.push(*exception);
-                    ensure!(*target < self.code.len(), "invalid TJS handler target");
-                }
-                _ => (),
-            }
-            ensure!(
-                regs.into_iter().all(|r| r < self.registers),
-                "invalid TJS register operand"
-            );
+    pub(crate) fn new(storage: Arc<str>, param_count: usize) -> Self {
+        Self {
+            storage,
+            registers: 0,
+            param_count,
+            code: Vec::new(),
+            locations: Vec::new(),
         }
-        Ok(())
     }
 }
+
+/// Request context for a host native operation invocation.
+pub struct HostCall<'a> {
+    pub tag: HostTag,
+    pub name: &'a str,
+    pub context: &'a Value,
+    pub args: &'a [Value],
+    pub result_needed: bool,
+}
+
 pub trait Host {
     /// Strong roots held by the host between script calls.
-    fn gc_roots(&self) -> Vec<Value> {
-        Vec::new()
-    }
-    /// Native outgoing references owned by a particular dispatch object.
-    fn gc_trace(&self, _id: usize) -> Vec<Value> {
-        Vec::new()
-    }
+    fn gc_roots(&self, _out: &mut Vec<Value>) {}
+    /// O(1) targeted outgoing references owned by a native dispatch object.
+    fn gc_trace(&self, _id: usize, _tag: HostTag, _out: &mut Vec<Value>) {}
     /// Unix wall time for Date. Replay hosts supply an epoch plus session time.
     fn unix_time_ms(&self) -> i64 {
         jiff::Timestamp::now().as_millisecond()
     }
-    fn call(&mut self, vm: &mut Vm, name: &str, args: &[Value], budget: &mut u64) -> Result<Value>;
-    /// Called with the resolved receiver, including an explicitly bound context.
-    fn call_with_context(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        _context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-    ) -> Result<Value> {
-        self.call(vm, name, args, budget)
-    }
-    /// Native calls can observe whether the VM supplied a result destination.
-    #[allow(clippy::too_many_arguments)]
-    fn call_with_result(
-        &mut self,
-        vm: &mut Vm,
-        name: &str,
-        context: &Value,
-        args: &[Value],
-        budget: &mut u64,
-        _result_needed: bool,
-    ) -> Result<Value> {
-        self.call_with_context(vm, name, context, args, budget)
+    /// Execute a host native operation (method, property accessor, or lifecycle hook).
+    fn call(&mut self, vm: &mut Vm, call: HostCall<'_>, budget: &mut u64) -> Result<Value>;
+    /// Fast check so the VM skips constructing `Instruction` when tracing is off.
+    fn trace_enabled(&self) -> bool {
+        false
     }
     fn trace(&mut self, _instruction: &Instruction) -> Result<()> {
         Ok(())
     }
 }
+
 impl Host for () {
-    fn call(&mut self, _: &mut Vm, name: &str, _: &[Value], _: &mut u64) -> Result<Value> {
-        Err(unsupported(format!("unsupported native call: {name}")))
+    fn call(&mut self, _: &mut Vm, call: HostCall<'_>, _: &mut u64) -> Result<Value> {
+        Err(unsupported(format!("unsupported native call: {}", call.name)))
     }
 }
+
+struct StackFrameLoc {
+    storage: Arc<str>,
+    line: u32,
+}
+
+#[derive(Clone, Hash, PartialEq, Eq)]
+struct EvalCacheKey {
+    storage: String,
+    source: String,
+    expression: bool,
+    pp_version: u64,
+}
+
+const EVAL_CACHE_LIMIT: usize = 256;
+
+/// Zero-allocation UTF-16 ASCII matcher for built-in string/regexp method names.
+#[inline]
+fn match_ascii_utf16<T>(units: &[u16], parse: fn(&str) -> Option<T>) -> Option<T> {
+    if units.len() > 16 {
+        return None;
+    }
+    let mut buf = [0u8; 16];
+    let mut ascii = true;
+    for (dst, &u) in buf.iter_mut().zip(units.iter()) {
+        if u >= 128 {
+            ascii = false;
+        }
+        *dst = u as u8;
+    }
+    if !ascii {
+        return None;
+    }
+    std::str::from_utf8(&buf[..units.len()])
+        .ok()
+        .and_then(parse)
+}
+
 pub struct Vm {
     pub preprocessor: crate::Preprocessor,
-    pub globals: BTreeMap<String, Value>,
     pub executed: u64,
-    pub(crate) objects: crate::gc::ObjectArena,
+    pub(crate) objects: ObjectArena,
     pub(crate) allocations_since_gc: usize,
     pub(crate) collecting: bool,
     pub(crate) hash_generation: u64,
@@ -369,15 +343,20 @@ pub struct Vm {
     pub(crate) native_array_class: usize,
     pub(crate) random_state: [u32; 4],
     pub(crate) depth: usize,
-    stack_locations: Vec<SourceLocation>,
+    stack: Vec<Value>,
+    arg_pool: Vec<Vec<Value>>,
+    stack_locations: Vec<StackFrameLoc>,
+    eval_cache: HashMap<EvalCacheKey, Arc<Program>>,
 }
+
 impl Default for Vm {
     fn default() -> Self {
+        let mut global_obj = Object::new(ObjectKind::Global);
+        global_obj.members = Some(Box::new(MemberTable::with_buckets(128)));
         let mut vm = Self {
             preprocessor: crate::Preprocessor::default(),
-            globals: BTreeMap::new(),
             executed: 0,
-            objects: crate::gc::ObjectArena::new(Object::new(ObjectKind::Global)),
+            objects: ObjectArena::new(global_obj),
             allocations_since_gc: 0,
             collecting: false,
             hash_generation: 0,
@@ -385,120 +364,189 @@ impl Default for Vm {
             native_array_class: 0,
             random_state: [123456789, 362436069, 521288629, 88675123],
             depth: 0,
-            stack_locations: vec![],
+            stack: Vec::with_capacity(256),
+            arg_pool: Vec::new(),
+            stack_locations: Vec::with_capacity(32),
+            eval_cache: HashMap::new(),
         };
-        for name in ["Array", "Dictionary", "RegExp"] {
-            vm.register_native(name).expect("initial TJS heap");
+        for (name, ctor) in [
+            ("Array", BuiltinFn::ArrayCtor),
+            ("Dictionary", BuiltinFn::DictCtor),
+            ("RegExp", BuiltinFn::RegExpCtor),
+        ] {
+            let val = vm
+                .allocate(ObjectKind::Native(NativeTarget::Builtin(ctor)))
+                .expect("initial TJS heap");
+            vm.set_global(name, val);
         }
         let exception = vm
-            .define_class(&Class {
+            .define_class(Arc::new(Class {
                 name: "Exception".into(),
                 bases: vec![],
                 methods: vec![],
                 properties: vec![],
                 initializer: None,
-            })
+            }))
             .expect("initial Exception class");
-        vm.register_native_method(&exception, "Exception", "Exception.construct")
-            .expect("Exception constructor");
-        vm.register_native_method(&exception, "finalize", "Exception.finalize")
-            .expect("Exception finalizer");
-        vm.globals.insert("Exception".into(), exception);
+        let exception_id = vm.object_id(&exception).expect("Exception class id");
+        vm.register_builtin(
+            exception_id,
+            "Exception",
+            BuiltinFn::ExceptionConstruct,
+            0,
+            false,
+        )
+        .expect("Exception constructor");
+        vm.register_builtin(
+            exception_id,
+            "finalize",
+            BuiltinFn::ExceptionFinalize,
+            0,
+            false,
+        )
+        .expect("Exception finalizer");
+        vm.set_global("Exception", exception);
         vm.register_serialization(false)
             .expect("initial serialization members");
-        let array = vm.globals["Array"].clone();
-        for method in [
-            "Array",
-            "pack",
-            "assign",
-            "assignStruct",
-            "split",
-            "sort",
-            "add",
-            "push",
-            "pop",
-            "shift",
-            "unshift",
-            "erase",
-            "remove",
-            "insert",
-            "clear",
-            "reverse",
-            "join",
-            "find",
+
+        let array = vm.global("Array").expect("Array class");
+        let array_id = vm.object_id(&array).expect("Array class id");
+        for (name, builtin) in [
+            ("Array", BuiltinFn::ArrayMethod(ArrayMethod::Ctor)),
+            ("pack", BuiltinFn::ArrayMethod(ArrayMethod::Pack)),
+            ("assign", BuiltinFn::ArrayAssign),
+            ("assignStruct", BuiltinFn::ArrayAssignStruct),
+            ("split", BuiltinFn::ArraySplit),
+            ("sort", BuiltinFn::ArraySort),
+            ("add", BuiltinFn::ArrayMethod(ArrayMethod::Add)),
+            ("push", BuiltinFn::ArrayMethod(ArrayMethod::Push)),
+            ("pop", BuiltinFn::ArrayMethod(ArrayMethod::Pop)),
+            ("shift", BuiltinFn::ArrayMethod(ArrayMethod::Shift)),
+            ("unshift", BuiltinFn::ArrayMethod(ArrayMethod::Unshift)),
+            ("erase", BuiltinFn::ArrayMethod(ArrayMethod::Erase)),
+            ("remove", BuiltinFn::ArrayMethod(ArrayMethod::Remove)),
+            ("insert", BuiltinFn::ArrayMethod(ArrayMethod::Insert)),
+            ("clear", BuiltinFn::ArrayMethod(ArrayMethod::Clear)),
+            ("reverse", BuiltinFn::ArrayMethod(ArrayMethod::Reverse)),
+            ("join", BuiltinFn::ArrayMethod(ArrayMethod::Join)),
+            ("find", BuiltinFn::ArrayMethod(ArrayMethod::Find)),
         ] {
-            vm.register_native_method(&array, method, &format!("Array.{method}"))
+            vm.register_builtin(array_id, name, builtin, 0, false)
                 .expect("initial Array member");
         }
         for property in ["count", "length"] {
-            vm.register_native_property(
-                &array,
+            vm.register_builtin_property(
+                array_id,
                 property,
-                Some("Array.get:count"),
-                Some("Array.set:count"),
+                Some(BuiltinFn::ArrayMethod(ArrayMethod::GetCount)),
+                Some(BuiltinFn::ArrayMethod(ArrayMethod::SetCount)),
+                0,
             )
             .expect("initial Array property");
         }
-        let dictionary = vm.globals["Dictionary"].clone();
-        for method in ["assign", "assignStruct", "clear"] {
-            vm.register_native_static_method(&dictionary, method, &format!("Dictionary.{method}"))
-                .expect("initial Dictionary members");
-            let function = vm
-                .get_member(&dictionary, &Value::string(method), false)
-                .expect("Dictionary method");
-            let id = vm.object_id(&function).expect("Dictionary method object");
-            vm.objects[id].native_static = true;
+
+        let dictionary = vm.global("Dictionary").expect("Dictionary class");
+        let dict_id = vm.object_id(&dictionary).expect("Dictionary class id");
+        for (name, builtin) in [
+            ("assign", BuiltinFn::DictAssign),
+            ("assignStruct", BuiltinFn::DictAssignStruct),
+            ("clear", BuiltinFn::DictClear),
+        ] {
+            vm.register_builtin(dict_id, name, builtin, crate::scripts_ex::STATIC, true)
+                .expect("initial Dictionary member");
         }
-        let id = vm.object_id(&array).expect("Array class");
-        vm.native_array_class = vm.objects.next_id();
-        vm.objects.push(vm.objects[id].clone());
+
+        let native_array_clone = vm.objects[array_id].clone();
+        vm.native_array_class = vm.objects.alloc(native_array_clone);
         vm.register_math().expect("initial Math members");
         vm.register_date().expect("initial Date members");
         vm
     }
 }
+
 struct Handler {
     target: usize,
     exception: usize,
-    scopes: usize,
     withs: usize,
 }
+
 pub(crate) struct Frame {
-    scopes: Vec<BTreeMap<String, Value>>,
     handlers: Vec<Handler>,
     withs: Vec<Value>,
     pub(crate) context: usize,
     owner: Option<usize>,
     arguments: Vec<Value>,
 }
+
 impl Frame {
     pub(crate) fn global() -> Self {
         Self {
-            scopes: vec![],
-            handlers: vec![],
-            withs: vec![],
+            handlers: Vec::new(),
+            withs: Vec::new(),
             context: 0,
             owner: None,
-            arguments: vec![],
+            arguments: Vec::new(),
         }
     }
 }
+
 impl Vm {
+    /// Read a global binding directly (without invoking property getters).
+    pub fn global(&self, name: &str) -> Option<Value> {
+        let key = HashedKey::from_str(name);
+        self.objects[0]
+            .members_ref()
+            .and_then(|table| table.get(&key))
+            .map(|entry| entry.value.clone())
+    }
+
+    /// Set a global binding directly on the `global` object (`objects[0]`).
+    pub fn set_global(&mut self, name: &str, value: Value) {
+        self.objects[0]
+            .members_mut()
+            .insert(HashedKey::from_str(name), value, 0);
+    }
+
+    /// Check whether a global binding exists on the `global` object.
+    pub fn has_global(&self, name: &str) -> bool {
+        let key = HashedKey::from_str(name);
+        self.objects[0]
+            .members_ref()
+            .is_some_and(|table| table.contains_key(&key))
+    }
+
     // TJS GPD/GPI/SPD/SPI use the current `this` when the receiver closure
     // has no bound context. This also applies to properties on class objects.
+    #[inline]
     fn property_receiver(value: &Value, context: usize) -> Value {
-        let mut value = value.clone();
-        if let Value::Object(reference) = &mut value {
-            reference.context.get_or_insert(context);
+        if let Value::Object(reference) = value
+            && reference.context().is_none()
+        {
+            Value::Object(reference.with_context(Some(context)))
+        } else {
+            value.clone()
         }
-        value
+    }
+
+    /// Return (and cache) the immutable non-static member snapshot of a class.
+    /// Shared across both `Array` and `Instance` objects via COW `Object.template`.
+    pub(crate) fn class_template(&mut self, class_id: usize) -> Arc<MemberTable> {
+        if let Some(template) = &self.objects[class_id].class_template_cache {
+            return Arc::clone(template);
+        }
+        let snapshot = self.objects[class_id]
+            .members_ref()
+            .map(|table| table.non_static_snapshot(crate::scripts_ex::STATIC))
+            .unwrap_or_default();
+        let template = Arc::new(snapshot);
+        self.objects[class_id].class_template_cache = Some(Arc::clone(&template));
+        template
     }
 
     pub(crate) fn allocate(&mut self, kind: ObjectKind) -> Result<Value> {
         if self.objects.len() >= 100_000 {
             return Err(unsupported("TJS object allocation limit exceeded"));
         }
-        let id = self.objects.next_id();
         let bound = matches!(
             kind,
             ObjectKind::Array(_)
@@ -507,67 +555,90 @@ impl Vm {
                 | ObjectKind::Instance
                 | ObjectKind::RegExp { .. }
         );
-        self.objects.push(Object::new(kind));
+        let mut obj = Object::new(kind);
+        obj.hash_generation = self.hash_generation;
+        let id = self.objects.alloc(obj);
         self.allocations_since_gc += 1;
-        self.objects[id].hash_generation = self.hash_generation;
-        let mut value = Value::object(id);
-        if bound && let Value::Object(reference) = &mut value {
-            reference.context = Some(id);
-        }
-        if matches!(self.objects[id].kind, ObjectKind::Array(_)) {
-            let class = self
-                .globals
-                .get("Array")
-                .cloned()
-                .context("Array class is missing")?;
-            let class_id = self.object_id(&class)?;
-            for (key, mut member) in self.objects[class_id].members.clone() {
-                let flags = self.objects[class_id]
-                    .member_flags
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0);
-                if flags & crate::scripts_ex::STATIC != 0 {
-                    continue;
-                }
-                if let Value::Object(reference) = &mut member {
-                    reference.context = Some(id);
-                }
-                // Copy descriptors without invoking Array's count/length setters.
-                self.objects[id].member_layout.insert(&key);
-                self.objects[id].members.insert(key.clone(), member);
-                self.objects[id].member_flags.insert(key, flags);
-            }
-        }
-        Ok(value)
+        Ok(if bound {
+            Value::bound_object(id)
+        } else {
+            Value::object(id)
+        })
     }
+
+    #[inline]
     pub(crate) fn object_id(&self, value: &Value) -> Result<usize> {
         let id = self.object_handle(value)?;
         ensure!(self.objects[id].valid, "TJS object is invalid");
         Ok(id)
     }
+
     // Validity checks themselves must accept handles to invalidated objects.
+    #[inline]
     pub(crate) fn object_handle(&self, value: &Value) -> Result<usize> {
-        let Value::Object(ObjectRef {
-            object: Some(id), ..
-        }) = value
-        else {
+        let Value::Object(reference) = value else {
             bail!("TJS value is not a non-null object");
         };
-        ensure!(self.objects.get(*id).is_some(), "invalid TJS object handle");
-        Ok(*id)
+        let Some(id) = reference.object() else {
+            bail!("TJS value is not a non-null object");
+        };
+        ensure!(self.objects.get(id).is_some(), "invalid TJS object handle");
+        Ok(id)
     }
+
+    pub(crate) fn register_builtin(
+        &mut self,
+        receiver_id: usize,
+        name: &str,
+        builtin: BuiltinFn,
+        flags: u32,
+        native_static: bool,
+    ) -> Result<()> {
+        let value = self.allocate(ObjectKind::Native(NativeTarget::Builtin(builtin)))?;
+        if native_static {
+            let fn_id = self.object_id(&value)?;
+            self.objects[fn_id].native_static = true;
+        }
+        self.set_member_key(receiver_id, HashedKey::from_str(name), value, flags)
+    }
+
+    pub(crate) fn register_builtin_property(
+        &mut self,
+        receiver_id: usize,
+        name: &str,
+        getter: Option<BuiltinFn>,
+        setter: Option<BuiltinFn>,
+        flags: u32,
+    ) -> Result<()> {
+        let getter = getter
+            .map(|b| self.allocate(ObjectKind::Native(NativeTarget::Builtin(b))))
+            .transpose()?;
+        let setter = setter
+            .map(|b| self.allocate(ObjectKind::Native(NativeTarget::Builtin(b))))
+            .transpose()?;
+        let prop = self.allocate(ObjectKind::Property { getter, setter })?;
+        self.set_member_key(receiver_id, HashedKey::from_str(name), prop, flags)
+    }
+
     pub fn register_namespace(&mut self, name: &str) -> Result<Value> {
-        if let Some(value) = self.globals.get(name) {
-            return Ok(value.clone());
+        if let Some(value) = self.global(name) {
+            return Ok(value);
         }
         let value = self.allocate(ObjectKind::Namespace)?;
-        self.globals.insert(name.into(), value.clone());
+        self.set_global(name, value.clone());
         Ok(value)
     }
+
     pub fn new_array(&mut self, items: Vec<Value>) -> Result<Value> {
-        self.allocate(ObjectKind::Array(items))
+        let class = self.global("Array").context("Array class is missing")?;
+        let class_id = self.object_id(&class)?;
+        let template = self.class_template(class_id);
+        let value = self.allocate(ObjectKind::Array(items))?;
+        let id = self.object_id(&value)?;
+        self.objects[id].template = Some(template);
+        Ok(value)
     }
+
     /// Read native elements without invoking replaceable script properties.
     pub fn array_items(&self, array: &Value) -> Result<&[Value]> {
         let id = self.object_id(array)?;
@@ -576,6 +647,7 @@ impl Vm {
         };
         Ok(items)
     }
+
     /// Clear native elements without invoking replaceable script properties.
     pub fn clear_array(&mut self, array: &Value) -> Result<()> {
         let id = self.object_id(array)?;
@@ -585,141 +657,144 @@ impl Vm {
         items.clear();
         Ok(())
     }
+
     /// TVPCreateArrayObject uses the engine's private builtin class, not the
     /// script-visible Array class that plugins can extend.
     pub fn new_native_array(&mut self, items: Vec<Value>) -> Result<Value> {
-        let class = self
-            .globals
-            .insert("Array".into(), Value::object(self.native_array_class));
-        let result = self.new_array(items);
-        if let Some(class) = class {
-            self.globals.insert("Array".into(), class);
-        } else {
-            self.globals.remove("Array");
-        }
-        result
+        let template = self.class_template(self.native_array_class);
+        let value = self.allocate(ObjectKind::Array(items))?;
+        let id = self.object_id(&value)?;
+        self.objects[id].template = Some(template);
+        Ok(value)
     }
+
     pub fn new_dictionary(&mut self) -> Result<Value> {
         self.allocate(ObjectKind::Dictionary)
     }
-    pub fn register_native(&mut self, name: &str) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(name.into()))?;
-        if let Some((namespace, member)) = name.split_once('.') {
-            ensure!(
-                !member.contains('.'),
-                "native registration supports one namespace component"
-            );
-            let receiver = self.register_namespace(namespace)?;
-            self.set_member(&receiver, &Value::string(member), value)?;
-        } else {
-            self.globals.insert(name.into(), value);
-        }
-        Ok(())
+
+    fn allocate_host_fn(&mut self, tag: HostTag, name: &str) -> Result<Value> {
+        self.allocate(ObjectKind::Native(NativeTarget::Host {
+            tag,
+            name: Arc::from(name),
+        }))
     }
-    /// Native classes participate in ordinary TJS inheritance and property dispatch.
-    /// The host receives `NAME.@initialize` before the derived class's field initializers.
-    pub fn register_native_class(&mut self, name: &str) -> Result<Value> {
+
+    /// Bind tagged functions, properties, or values directly onto `global` (`objects[0]`).
+    pub fn bind_global(&mut self, tag: HostTag) -> NativeBinding<'_> {
+        NativeBinding {
+            vm: self,
+            receiver: Value::object(0),
+            receiver_id: 0,
+            tag,
+        }
+    }
+
+    /// Get or create a global namespace object and return a scoped `NativeBinding`.
+    pub fn bind_namespace(&mut self, name: &str, tag: HostTag) -> Result<NativeBinding<'_>> {
+        let receiver = self.register_namespace(name)?;
+        self.bind_native(&receiver, tag)
+    }
+
+    /// Register a global native class tagged with `HostTag` for O(1) dispatch and GC tracing.
+    /// Its lifecycle operations are `"@initialize"` and `"@invalidate"`.
+    pub fn register_class(&mut self, name: &str, tag: HostTag) -> Result<NativeBinding<'_>> {
         ensure!(
-            !self.globals.contains_key(name),
+            !self.has_global(name),
             "class is already registered: {name}"
         );
-        let value = self.new_native_class(name, &format!("{name}.@initialize"))?;
-        self.globals.insert(name.into(), value.clone());
-        Ok(value)
+        let binding = self.new_class(name, tag, "@initialize", "@invalidate")?;
+        let class = binding.value();
+        let receiver_id = binding.receiver_id;
+        self.set_global(name, class.clone());
+        Ok(NativeBinding {
+            vm: self,
+            receiver: class,
+            receiver_id,
+            tag,
+        })
     }
-    /// Create a native class without adding a global name, for nested plugin classes.
-    pub fn new_native_class(&mut self, name: &str, initializer: &str) -> Result<Value> {
-        ensure!(
-            initializer.ends_with(".@initialize"),
-            "invalid native initializer name"
-        );
-        let value = self.define_class(&crate::Class {
+
+    /// Create a non-global native class tagged with `HostTag` and explicit lifecycle ops.
+    pub fn new_class(
+        &mut self,
+        name: &str,
+        tag: HostTag,
+        init_op: &str,
+        finalize_op: &str,
+    ) -> Result<NativeBinding<'_>> {
+        let value = self.define_class(Arc::new(crate::Class {
             name: name.into(),
             bases: vec![],
             methods: vec![],
             properties: vec![],
             initializer: None,
-        })?;
+        }))?;
         let id = self.object_id(&value)?;
-        if let ObjectKind::Class {
-            native_initializer, ..
-        } = &mut self.objects[id].kind
-        {
-            *native_initializer = Some(initializer.into());
+        if let ObjectKind::Class { initializer, .. } = &mut self.objects[id].kind {
+            *initializer = ClassInitializer::Host(NativeLifecycle {
+                tag,
+                init: Arc::from(init_op),
+                finalize: Arc::from(finalize_op),
+            });
         }
-        Ok(value)
+        Ok(NativeBinding {
+            vm: self,
+            receiver: value,
+            receiver_id: id,
+            tag,
+        })
     }
-    /// Install a class member that is not copied into constructed instances.
-    pub fn register_native_static_value(
+
+    /// Bind additional tagged methods, properties, or static values to an existing class/namespace.
+    pub fn bind_native(&mut self, receiver: &Value, tag: HostTag) -> Result<NativeBinding<'_>> {
+        let receiver_id = self.object_id(receiver)?;
+        Ok(NativeBinding {
+            vm: self,
+            receiver: receiver.clone(),
+            receiver_id,
+            tag,
+        })
+    }
+
+    /// Compile `source` with a small bounded cache when it contains no `@`
+    /// preprocessor directives (so preprocessor mutations can never be skipped).
+    pub fn compile_cached(
         &mut self,
-        receiver: &Value,
-        member: &str,
-        value: Value,
-    ) -> Result<()> {
-        self.set_member(receiver, &Value::string(member), value)?;
-        let id = self.object_id(receiver)?;
-        self.objects[id]
-            .member_flags
-            .insert(member.encode_utf16().collect(), crate::scripts_ex::STATIC);
-        Ok(())
+        storage: &str,
+        source: &str,
+        expression: bool,
+    ) -> Result<Arc<Program>> {
+        if !source.contains('@') && source.len() <= 4096 {
+            let key = EvalCacheKey {
+                storage: storage.to_owned(),
+                source: source.to_owned(),
+                expression,
+                pp_version: self.preprocessor.version(),
+            };
+            if let Some(cached) = self.eval_cache.get(&key) {
+                return Ok(Arc::clone(cached));
+            }
+            let compiled = Arc::new(crate::compile_with_preprocessor(
+                storage,
+                source,
+                expression,
+                &mut self.preprocessor,
+            )?);
+            if self.eval_cache.len() >= EVAL_CACHE_LIMIT {
+                self.eval_cache.clear();
+            }
+            self.eval_cache.insert(key, Arc::clone(&compiled));
+            Ok(compiled)
+        } else {
+            Ok(Arc::new(crate::compile_with_preprocessor(
+                storage,
+                source,
+                expression,
+                &mut self.preprocessor,
+            )?))
+        }
     }
-    /// Attach an explicitly named host operation to an object or nested class.
-    pub fn register_native_method(
-        &mut self,
-        receiver: &Value,
-        member: &str,
-        operation: &str,
-    ) -> Result<()> {
-        let value = self.allocate(ObjectKind::Native(operation.into()))?;
-        self.set_member(receiver, &Value::string(member), value)
-    }
-    /// Install an accessor descriptor. Host operation names are explicit to avoid
-    /// confusing a method and a property with the same script-visible name.
-    pub fn register_native_property(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        getter: Option<&str>,
-        setter: Option<&str>,
-    ) -> Result<()> {
-        let mut accessor = |name: Option<&str>| -> Result<Option<Value>> {
-            name.map(|name| self.allocate(ObjectKind::Native(name.into())))
-                .transpose()
-        };
-        let getter = accessor(getter)?;
-        let setter = accessor(setter)?;
-        let property = self.allocate(ObjectKind::Property { getter, setter })?;
-        self.set_member(receiver, &Value::string(name), property)
-    }
-    /// Register a class method that is not copied into instances.
-    pub fn register_native_static_method(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        operation: &str,
-    ) -> Result<()> {
-        self.register_native_method(receiver, name, operation)?;
-        let id = self.object_id(receiver)?;
-        self.objects[id]
-            .member_flags
-            .insert(name.encode_utf16().collect(), crate::scripts_ex::STATIC);
-        Ok(())
-    }
-    /// Register a class property that is not copied into instances.
-    pub fn register_native_static_property(
-        &mut self,
-        receiver: &Value,
-        name: &str,
-        getter: Option<&str>,
-        setter: Option<&str>,
-    ) -> Result<()> {
-        self.register_native_property(receiver, name, getter, setter)?;
-        let id = self.object_id(receiver)?;
-        self.objects[id]
-            .member_flags
-            .insert(name.encode_utf16().collect(), crate::scripts_ex::STATIC);
-        Ok(())
-    }
+
     /// Execute a top-level script in the supplied object context (Scripts.exec).
     pub fn execute_in_context(
         &mut self,
@@ -732,6 +807,7 @@ impl Vm {
         frame.context = self.object_id(context)?;
         self.run(program, host, budget, frame)
     }
+
     /// Invoke a script callback from a native service using the same budget.
     pub fn call_event_handler(
         &mut self,
@@ -755,6 +831,7 @@ impl Vm {
         self.invoke_result(function, context, args, host, budget, false)?;
         Ok(true)
     }
+
     /// Invoke a script callback and return its result using the same budget.
     pub fn call_function(
         &mut self,
@@ -766,6 +843,7 @@ impl Vm {
     ) -> Result<Value> {
         self.invoke(function, context, args, host, budget)
     }
+
     pub fn execute(
         &mut self,
         program: &Program,
@@ -774,6 +852,7 @@ impl Vm {
     ) -> Result<Value> {
         self.run(program, host, budget, Frame::global())
     }
+
     pub(crate) fn run(
         &mut self,
         program: &Program,
@@ -781,23 +860,26 @@ impl Vm {
         budget: &mut u64,
         frame: Frame,
     ) -> Result<Value> {
-        program
-            .validate()
-            .map_err(|e| unsupported(format!("invalid TJS program: {e}")))?;
         if self.depth >= 128 {
             return Err(unsupported("TJS call stack depth exceeded"));
         }
         self.depth += 1;
-        self.stack_locations.push(SourceLocation {
-            storage: program.storage.clone(),
+        self.stack_locations.push(StackFrameLoc {
+            storage: Arc::clone(&program.storage),
             line: 1,
-            column: 1,
         });
-        let result = self.run_inner(program, host, budget, frame);
+        let base = self.stack.len();
+        self.stack.resize(base + program.registers, Value::Void);
+        for (i, arg) in frame.arguments.iter().take(program.param_count).enumerate() {
+            self.stack[base + i] = arg.clone();
+        }
+        let result = self.run_inner(program, host, budget, frame, base);
+        self.stack.truncate(base);
         self.stack_locations.pop();
         self.depth -= 1;
         result
     }
+
     /// Current script frames, innermost first. Zero selects all frames.
     pub fn stack_trace(&self, limit: usize) -> String {
         let count = if limit == 0 {
@@ -813,534 +895,67 @@ impl Vm {
             .collect::<Vec<_>>()
             .join(" <-- ")
     }
+
     fn load_name(
         &mut self,
         frame: &Frame,
-        name: &str,
+        name: &HashedKey,
         optional: bool,
         raw: bool,
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<Value> {
-        if name == "global" {
-            return Ok(Value::object(0));
-        }
-        if name == "this" {
-            return Ok(Value::Object(ObjectRef {
-                object: Some(frame.context),
-                context: Some(frame.context),
-            }));
-        }
-        if name == "super" {
-            let owner = frame.owner.context("super outside class method")?;
-            let ObjectKind::Class { definition, .. } = &self.objects[owner].kind else {
-                bail!("invalid super owner")
-            };
-            let base = definition
-                .bases
-                .first()
-                .context("class has no super expression")?
-                .clone();
-            let base = self.run(&base, host, budget, Frame::global())?;
-            let base = self.object_id(&base)?;
-            return self.allocate(ObjectKind::Super {
-                bases: vec![base],
-                context: frame.context,
-            });
-        }
-        for scope in frame.scopes.iter().rev() {
-            if let Some(value) = scope.get(name) {
-                return Ok(value.clone());
-            }
-        }
+        let key_val = Value::String(name.text.clone());
         if frame.context != 0 {
-            self.object_id(&Value::object(frame.context))?;
-            let key: Vec<u16> = name.encode_utf16().collect();
+            let ctx_val = Value::object(frame.context);
+            self.object_id(&ctx_val)?;
             // Dictionary PropGet succeeds with void for absent keys, so a
             // dictionary-bound function also shadows global names with void.
-            if self.objects[frame.context].members.contains_key(&key)
-                || matches!(self.objects[frame.context].kind, ObjectKind::Dictionary)
-            {
-                return self.get_property(
-                    &Value::object(frame.context),
-                    &Value::string(name),
-                    optional,
-                    raw,
-                    host,
-                    budget,
-                );
-            }
-        }
-        if frame.context != 0 && self.objects[frame.context].call_missing {
-            let (value, found) = self.get_property_presence(
-                &Value::object(frame.context),
-                &Value::string(name),
+            let (value, found) = self.get_property_hashed(
+                &ctx_val,
+                &key_val,
+                Some(name),
                 true,
                 raw,
                 host,
                 budget,
             )?;
-            if found {
+            if found || matches!(self.objects[frame.context].kind, ObjectKind::Dictionary) {
                 return Ok(value);
             }
         }
-        if self.globals.contains_key(name) || self.objects[0].call_missing {
-            return self.get_property(
+        Ok(self
+            .get_property_hashed(
                 &Value::object(0),
-                &Value::string(name),
+                &key_val,
+                Some(name),
                 optional,
                 raw,
                 host,
                 budget,
-            );
-        }
-        if optional {
-            Ok(Value::Void)
-        } else {
-            bail!("member not found: {name}")
+            )?
+            .0)
+    }
+
+    fn take_arg_vec(&mut self) -> Vec<Value> {
+        self.arg_pool.pop().unwrap_or_default()
+    }
+
+    fn recycle_arg_vec(&mut self, mut buf: Vec<Value>) {
+        if self.arg_pool.len() < 32 {
+            buf.clear();
+            self.arg_pool.push(buf);
         }
     }
-    fn store_name(
-        &mut self,
-        frame: &mut Frame,
-        name: &str,
-        value: Value,
-        declare: bool,
-    ) -> Result<()> {
-        if declare {
-            if let Some(scope) = frame.scopes.last_mut() {
-                scope.insert(name.into(), value);
-            } else {
-                self.set_member(&Value::object(frame.context), &Value::string(name), value)?;
-            }
-            return Ok(());
-        }
-        for scope in frame.scopes.iter_mut().rev() {
-            if let Some(member) = scope.get_mut(name) {
-                *member = value;
-                return Ok(());
-            }
-        }
-        if frame.context != 0 {
-            let key: Vec<u16> = name.encode_utf16().collect();
-            if let Some(member) = self.objects[frame.context].members.get_mut(&key) {
-                *member = value;
-                return Ok(());
-            }
-        }
-        self.globals.insert(name.into(), value);
-        Ok(())
-    }
-    fn run_inner(
-        &mut self,
-        program: &Program,
-        host: &mut impl Host,
-        budget: &mut u64,
-        mut frame: Frame,
-    ) -> Result<Value> {
-        let mut registers = vec![Value::Void; program.registers];
-        let mut ip = 0;
-        while let Some(instruction) = program.code.get(ip) {
-            let at = &instruction.location;
-            if let Some(location) = self.stack_locations.last_mut() {
-                location.line = at.line;
-                location.column = at.column;
-            }
-            if *budget == 0 {
-                return Err(unsupported(format!(
-                    "{}:{}:{}: execution budget exhausted after {} instructions",
-                    at.storage, at.line, at.column, self.executed
-                )));
-            }
-            *budget -= 1;
-            self.executed += 1;
-            host.trace(instruction)
-                .map_err(|e| unsupported(format!("trace failed: {e:#}")))?;
-            let executing = ip;
-            ip += 1;
-            let result = (|| -> Result<Option<Value>> {
-                match &instruction.op {
-                    Op::DeleteName { out, name } => {
-                        if frame.scopes.iter().any(|s| s.contains_key(name)) {
-                            return Err(unsupported(
-                                "deleting a lexical local requires compile-time binding removal",
-                            ));
-                        }
-                        let context = if self
-                            .has_member(&Value::object(frame.context), &Value::string(name))?
-                        {
-                            frame.context
-                        } else {
-                            0
-                        };
-                        registers[*out] =
-                            self.delete_member(&Value::object(context), &Value::string(name))?;
-                    }
-                    Op::DeleteMember { out, object, key } => {
-                        registers[*out] =
-                            self.delete_member(&registers[*object], &registers[*key])?
-                    }
-                    Op::Constant { out, value } => registers[*out] = value.clone(),
-                    Op::Parameter { name, index, rest } => {
-                        ensure!(
-                            !frame.scopes.is_empty(),
-                            "parameter binding outside function"
-                        );
-                        let value = if *rest {
-                            self.new_array(
-                                frame.arguments.get(*index..).unwrap_or_default().to_vec(),
-                            )?
-                        } else {
-                            frame.arguments.get(*index).cloned().unwrap_or(Value::Void)
-                        };
-                        self.store_name(&mut frame, name, value, true)?;
-                    }
-                    Op::Load {
-                        out,
-                        name,
-                        optional,
-                        raw,
-                    } => {
-                        registers[*out] =
-                            self.load_name(&frame, name, *optional, *raw, host, budget)?
-                    }
-                    Op::Declare { name, input } => {
-                        self.store_name(&mut frame, name, registers[*input].clone(), true)?
-                    }
-                    Op::Store { name, input, raw } => {
-                        let local = frame.scopes.iter().any(|s| s.contains_key(name));
-                        if local {
-                            self.store_name(&mut frame, name, registers[*input].clone(), false)?;
-                        } else {
-                            self.object_id(&Value::object(frame.context))?;
-                            let receiver = Value::object(frame.context);
-                            let key = Value::string(name);
-                            if frame.context != 0
-                                && self.missing_candidate(&receiver, &key, host, budget)?
-                                && self
-                                    .call_missing(
-                                        &receiver,
-                                        &key,
-                                        Some(registers[*input].clone()),
-                                        host,
-                                        budget,
-                                    )?
-                                    .is_some()
-                            {
-                                return Ok(None);
-                            }
-                            let context = if self.objects[frame.context]
-                                .members
-                                .contains_key(&name.encode_utf16().collect::<Vec<_>>())
-                            {
-                                frame.context
-                            } else {
-                                0
-                            };
-                            self.set_property(
-                                &Value::object(context),
-                                &Value::string(name),
-                                registers[*input].clone(),
-                                *raw,
-                                host,
-                                budget,
-                            )?;
-                        }
-                    }
-                    Op::Move { out, input } => registers[*out] = registers[*input].clone(),
-                    Op::Unary { out, op, input } => {
-                        registers[*out] = match op.as_str() {
-                            "isvalid" => self.is_valid(&registers[*input])?,
-                            "invalidate" => self.invalidate(&registers[*input], host, budget)?,
-                            _ => registers[*input].unary(op)?,
-                        }
-                    }
-                    Op::Binary {
-                        out,
-                        op,
-                        left,
-                        right,
-                    } => {
-                        registers[*out] = if op == "incontextof" {
-                            let Value::Object(mut object) = registers[*left] else {
-                                bail!("incontextof requires an object");
-                            };
-                            let Value::Object(context) = registers[*right] else {
-                                bail!("incontextof context must be an object");
-                            };
-                            if context.object.is_some() {
-                                self.object_handle(&registers[*right])?;
-                            }
-                            object.context = context.object;
-                            Value::Object(object)
-                        } else if op == "instanceof" {
-                            self.instance_of(&registers[*left], &registers[*right].text())?
-                        } else {
-                            registers[*left].binary(op, &registers[*right])?
-                        };
-                    }
-                    Op::Get {
-                        out,
-                        object,
-                        key,
-                        optional,
-                        raw,
-                    } => {
-                        registers[*out] = self.get_property(
-                            &Self::property_receiver(&registers[*object], frame.context),
-                            &registers[*key],
-                            *optional,
-                            *raw,
-                            host,
-                            budget,
-                        )?
-                    }
-                    Op::TypeOfMember { out, object, key } => {
-                        let (value, found) = self.get_property_presence(
-                            &Self::property_receiver(&registers[*object], frame.context),
-                            &registers[*key],
-                            true,
-                            false,
-                            host,
-                            budget,
-                        )?;
-                        registers[*out] = if !found {
-                            Value::string("undefined")
-                        } else {
-                            value.unary("typeof")?
-                        };
-                    }
-                    Op::Set {
-                        object,
-                        key,
-                        input,
-                        raw,
-                    } => self.set_property(
-                        &Self::property_receiver(&registers[*object], frame.context),
-                        &registers[*key],
-                        registers[*input].clone(),
-                        *raw,
-                        host,
-                        budget,
-                    )?,
-                    Op::ConstantObject {
-                        out,
-                        identity,
-                        literal,
-                    } => {
-                        let value = if let Some(value) = self.literal_objects.get(identity) {
-                            value.clone()
-                        } else {
-                            let value = self.materialize_literal(literal, budget)?;
-                            self.literal_objects.insert(*identity, value.clone());
-                            value
-                        };
-                        registers[*out] = value;
-                    }
-                    Op::Array { out, items } => {
-                        registers[*out] = self.allocate(ObjectKind::Array(
-                            items.iter().map(|i| registers[*i].clone()).collect(),
-                        ))?
-                    }
-                    Op::Dictionary { out, items } => {
-                        let value = self.allocate(ObjectKind::Dictionary)?;
-                        for (key, input) in items {
-                            self.set_member(&value, &registers[*key], registers[*input].clone())?;
-                        }
-                        registers[*out] = value;
-                    }
-                    Op::Function { out, function } => {
-                        registers[*out] =
-                            self.allocate(ObjectKind::Function(Arc::new(*function.clone())))?
-                    }
-                    Op::Call {
-                        out,
-                        callee,
-                        context,
-                        args,
-                        result_needed,
-                    } => {
-                        let static_call = self
-                            .object_id(&registers[*callee])
-                            .ok()
-                            .is_some_and(|id| self.objects[id].native_static);
-                        let context = context
-                            .as_ref()
-                            .filter(|_| !static_call)
-                            .and_then(|r| match &registers[*r] {
-                                Value::Object(reference) => reference.context.map(Value::object),
-                                value => Some(value.clone()),
-                            })
-                            .unwrap_or(Value::object(frame.context));
-                        let args = self.expand_args(args, &registers, &frame.arguments)?;
-                        registers[*out] = self.invoke_result(
-                            &registers[*callee],
-                            &context,
-                            &args,
-                            host,
-                            budget,
-                            *result_needed,
-                        )?;
-                    }
-                    Op::Construct { out, callee, args } => {
-                        let args = self.expand_args(args, &registers, &frame.arguments)?;
-                        registers[*out] =
-                            self.construct(&registers[*callee], &args, host, budget)?;
-                    }
-                    Op::Class { out, definition } => {
-                        registers[*out] = self.define_class(definition)?;
-                    }
-                    Op::Property { out, definition } => {
-                        registers[*out] = self.define_property(definition, None)?
-                    }
-                    Op::ReadProperty { out, input } => {
-                        registers[*out] = self.read_property(
-                            &registers[*input],
-                            &Value::object(frame.context),
-                            host,
-                            budget,
-                        )?
-                    }
-                    Op::WriteProperty { property, input } => {
-                        self.write_property(
-                            &registers[*property],
-                            &Value::object(frame.context),
-                            registers[*input].clone(),
-                            host,
-                            budget,
-                        )?;
-                    }
-                    Op::Eval {
-                        out,
-                        input,
-                        result_needed,
-                    } => {
-                        let p = crate::compile_with_preprocessor(
-                            "<eval operator>",
-                            &registers[*input].text(),
-                            *result_needed,
-                            &mut self.preprocessor,
-                        )?;
-                        // TJS eval sees the current object context, not local lexical variables.
-                        let mut eval = Frame::global();
-                        eval.context = frame.context;
-                        registers[*out] = self.run(&p, host, budget, eval)?;
-                    }
-                    Op::Jump { target } => ip = *target,
-                    Op::JumpUnless { input, target } => {
-                        if !registers[*input].truth()? {
-                            ip = *target;
-                        }
-                    }
-                    Op::EnterScope => frame.scopes.push(BTreeMap::new()),
-                    Op::LeaveScope => {
-                        frame.scopes.pop().context("TJS scope stack underflow")?;
-                    }
-                    Op::EnterWith { input } => {
-                        self.object_id(&registers[*input])?;
-                        frame.withs.push(registers[*input].clone());
-                    }
-                    Op::LeaveWith => {
-                        frame.withs.pop().context("TJS with stack underflow")?;
-                    }
-                    Op::With { out } => {
-                        registers[*out] = frame
-                            .withs
-                            .last()
-                            .context("dot member outside with")?
-                            .clone()
-                    }
-                    Op::Try { target, exception } => frame.handlers.push(Handler {
-                        target: *target,
-                        exception: *exception,
-                        scopes: frame.scopes.len(),
-                        withs: frame.withs.len(),
-                    }),
-                    Op::EndTry => {
-                        frame
-                            .handlers
-                            .pop()
-                            .context("TJS handler stack underflow")?;
-                    }
-                    Op::Unwind {
-                        scopes,
-                        handlers,
-                        withs,
-                    } => {
-                        ensure!(
-                            *scopes <= frame.scopes.len()
-                                && *handlers <= frame.handlers.len()
-                                && *withs <= frame.withs.len(),
-                            "invalid TJS unwind depth"
-                        );
-                        frame.scopes.truncate(*scopes);
-                        frame.handlers.truncate(*handlers);
-                        frame.withs.truncate(*withs);
-                    }
-                    Op::Throw { input } => {
-                        let value = registers[*input].clone();
-                        let message = self
-                            .get_member(&value, &Value::string("message"), true)
-                            .ok()
-                            .filter(|v| {
-                                matches!(v, Value::String(_) | Value::Integer(_) | Value::Real(_))
-                            })
-                            .unwrap_or_else(|| value.clone())
-                            .text();
-                        return Err(anyhow::Error::new(Thrown {
-                            value,
-                            message: format!("TJS throw: {message}"),
-                        }));
-                    }
-                    Op::Return { input } => return Ok(Some(registers[*input].clone())),
-                }
-                Ok(None)
-            })();
-            match result {
-                Ok(Some(value)) => return Ok(value),
-                Ok(None) => (),
-                Err(error) => {
-                    let error = error.context(format!(
-                        "{}:{}:{} at VM instruction {executing}",
-                        at.storage, at.line, at.column
-                    ));
-                    if error.downcast_ref::<VmAbort>().is_some()
-                        || error.downcast_ref::<crate::VmExit>().is_some()
-                    {
-                        return Err(error);
-                    }
-                    if let Some(handler) = frame.handlers.pop() {
-                        registers[handler.exception] =
-                            if let Some(thrown) = error.downcast_ref::<Thrown>() {
-                                thrown.value.clone()
-                            } else {
-                                let exception =
-                                    self.exception_object(&error.root_cause().to_string())?;
-                                self.set_member(
-                                    &exception,
-                                    &Value::string("trace"),
-                                    Value::string(&format!("{error:#}")),
-                                )?;
-                                exception
-                            };
-                        frame.scopes.truncate(handler.scopes);
-                        frame.withs.truncate(handler.withs);
-                        ip = handler.target;
-                    } else {
-                        return Err(error);
-                    }
-                }
-            }
-        }
-        Ok(Value::Void)
-    }
-    fn expand_args(
+
+    fn expand_args_into(
         &self,
         args: &[Argument],
-        registers: &[Value],
+        base: usize,
         forwarded: &[Value],
-    ) -> Result<Vec<Value>> {
-        let mut values = vec![];
+        out: &mut Vec<Value>,
+    ) -> Result<()> {
+        let registers = &self.stack[base..];
         for arg in args {
             let expanded: &[Value] = match arg {
                 Argument::Value(r) => std::slice::from_ref(&registers[*r]),
@@ -1354,13 +969,637 @@ impl Vm {
                     items
                 }
             };
-            if values.len() + expanded.len() > 1024 {
+            if out.len() + expanded.len() > 1024 {
                 return Err(unsupported("too many expanded TJS arguments"));
             }
-            values.extend_from_slice(expanded);
+            out.extend_from_slice(expanded);
         }
-        Ok(values)
+        Ok(())
     }
+
+    fn run_inner(
+        &mut self,
+        program: &Program,
+        host: &mut impl Host,
+        budget: &mut u64,
+        mut frame: Frame,
+        base: usize,
+    ) -> Result<Value> {
+        let code = &program.code;
+        let locations = &program.locations;
+        let frame_loc_idx = self.stack_locations.len() - 1;
+        let mut ip = 0usize;
+        while ip < code.len() {
+            let loc = locations[ip];
+            if *budget == 0 {
+                return Err(unsupported(format!(
+                    "{}:{}:{}: execution budget exhausted after {} instructions",
+                    program.storage, loc.line, loc.column, self.executed
+                )));
+            }
+            *budget -= 1;
+            self.executed += 1;
+            if host.trace_enabled() {
+                let instruction = Instruction {
+                    location: SourceLocation {
+                        storage: program.storage.to_string(),
+                        line: loc.line as usize,
+                        column: loc.column as usize,
+                    },
+                    op: code[ip].clone(),
+                };
+                host.trace(&instruction)
+                    .map_err(|e| unsupported(format!("trace failed: {e:#}")))?;
+            }
+            let executing = ip;
+            ip += 1;
+            let op = &code[executing];
+
+            // Fast inline handling for pure register/control-flow ops that cannot call out.
+            let step_result: Result<Option<Value>> = match op {
+                Op::Move { out, input } => {
+                    let v = self.stack[base + *input].clone();
+                    self.stack[base + *out] = v;
+                    Ok(None)
+                }
+                Op::Constant { out, value } => {
+                    self.stack[base + *out] = value.clone();
+                    Ok(None)
+                }
+                Op::LoadGlobal { out } => {
+                    self.stack[base + *out] = Value::object(0);
+                    Ok(None)
+                }
+                Op::LoadThis { out } => {
+                    self.stack[base + *out] = Value::bound_object(frame.context);
+                    Ok(None)
+                }
+                Op::Jump { target } => {
+                    ip = *target;
+                    Ok(None)
+                }
+                Op::JumpUnless { input, target } => match self.stack[base + *input].truth() {
+                    Ok(true) => Ok(None),
+                    Ok(false) => {
+                        ip = *target;
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                Op::JumpIf { input, target } => match self.stack[base + *input].truth() {
+                    Ok(true) => {
+                        ip = *target;
+                        Ok(None)
+                    }
+                    Ok(false) => Ok(None),
+                    Err(e) => Err(e),
+                },
+                Op::ToBool { out, input } => match self.stack[base + *input].truth() {
+                    Ok(b) => {
+                        self.stack[base + *out] = Value::Integer(i64::from(b));
+                        Ok(None)
+                    }
+                    Err(e) => Err(e),
+                },
+                Op::Binary {
+                    out,
+                    op: bin_op,
+                    left,
+                    right,
+                } if !matches!(bin_op, BinaryOp::InContextOf | BinaryOp::InstanceOf) => {
+                    match self.stack[base + *left].binary_op(*bin_op, &self.stack[base + *right]) {
+                        Ok(v) => {
+                            self.stack[base + *out] = v;
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::Unary {
+                    out,
+                    op: un_op,
+                    input,
+                } if !matches!(un_op, UnaryOp::IsValid | UnaryOp::Invalidate) => {
+                    match self.stack[base + *input].unary_op(*un_op) {
+                        Ok(v) => {
+                            self.stack[base + *out] = v;
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                Op::Return { input } => Ok(Some(self.stack[base + *input].clone())),
+                Op::Try { target, exception } => {
+                    frame.handlers.push(Handler {
+                        target: *target,
+                        exception: *exception,
+                        withs: frame.withs.len(),
+                    });
+                    Ok(None)
+                }
+                Op::EndTry => frame
+                    .handlers
+                    .pop()
+                    .context("TJS handler stack underflow")
+                    .map(|_| None),
+                Op::Unwind { handlers, withs } => {
+                    if *handlers <= frame.handlers.len() && *withs <= frame.withs.len() {
+                        frame.handlers.truncate(*handlers);
+                        frame.withs.truncate(*withs);
+                        Ok(None)
+                    } else {
+                        Err(anyhow::anyhow!("invalid TJS unwind depth"))
+                    }
+                }
+                Op::LeaveWith => frame
+                    .withs
+                    .pop()
+                    .context("TJS with stack underflow")
+                    .map(|_| None),
+                Op::With { out } => match frame.withs.last() {
+                    Some(v) => {
+                        self.stack[base + *out] = v.clone();
+                        Ok(None)
+                    }
+                    None => Err(anyhow::anyhow!("dot member outside with")),
+                },
+                _ => {
+                    self.stack_locations[frame_loc_idx].line = loc.line;
+                    self.exec_complex_op(op, &mut frame, base, host, budget)
+                }
+            };
+
+            match step_result {
+                Ok(Some(value)) => return Ok(value),
+                Ok(None) => (),
+                Err(error) => {
+                    let error = error.context(format!(
+                        "{}:{}:{} at VM instruction {executing}",
+                        program.storage, loc.line, loc.column
+                    ));
+                    if error.downcast_ref::<VmAbort>().is_some()
+                        || error.downcast_ref::<crate::VmExit>().is_some()
+                    {
+                        return Err(error);
+                    }
+                    if let Some(handler) = frame.handlers.pop() {
+                        self.stack[base + handler.exception] =
+                            if let Some(thrown) = error.downcast_ref::<Thrown>() {
+                                thrown.value.clone()
+                            } else {
+                                let exception =
+                                    self.exception_object(&error.root_cause().to_string())?;
+                                self.set_member(
+                                    &exception,
+                                    &Value::string("trace"),
+                                    Value::string(&format!("{error:#}")),
+                                )?;
+                                exception
+                            };
+                        frame.withs.truncate(handler.withs);
+                        ip = handler.target;
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(Value::Void)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn exec_complex_op(
+        &mut self,
+        op: &Op,
+        frame: &mut Frame,
+        base: usize,
+        host: &mut impl Host,
+        budget: &mut u64,
+    ) -> Result<Option<Value>> {
+        match op {
+            Op::DeleteLocalError => {
+                return Err(unsupported(
+                    "deleting a lexical local requires compile-time binding removal",
+                ));
+            }
+            Op::DeleteName { out, name } => {
+                let key = Value::String(name.text.clone());
+                let context = if self.has_member(&Value::object(frame.context), &key)? {
+                    frame.context
+                } else {
+                    0
+                };
+                self.stack[base + *out] = self.delete_member(&Value::object(context), &key)?;
+            }
+            Op::DeleteMember { out, object, key } => {
+                let obj = self.stack[base + *object].clone();
+                let k = self.stack[base + *key].clone();
+                self.stack[base + *out] = self.delete_member(&obj, &k)?;
+            }
+            Op::ParameterRest { out, index } => {
+                let slice = frame.arguments.get(*index..).unwrap_or_default().to_vec();
+                self.stack[base + *out] = self.new_array(slice)?;
+            }
+            Op::LoadSuper { out } => {
+                let owner = frame.owner.context("super outside class method")?;
+                let base_expr = match &self.objects[owner].kind {
+                    ObjectKind::Class { definition, .. } => definition
+                        .bases
+                        .first()
+                        .context("class has no super expression")?
+                        .clone(),
+                    _ => bail!("invalid super owner"),
+                };
+                let base_val = self.run(&base_expr, host, budget, Frame::global())?;
+                let base_id = self.object_id(&base_val)?;
+                self.stack[base + *out] = self.allocate(ObjectKind::Super {
+                    bases: vec![base_id],
+                    context: frame.context,
+                })?;
+            }
+            Op::Load {
+                out,
+                name,
+                optional,
+                raw,
+            } => {
+                self.stack[base + *out] =
+                    self.load_name(frame, name, *optional, *raw, host, budget)?;
+            }
+            Op::Declare { name, input } => {
+                let value = self.stack[base + *input].clone();
+                self.set_member_key(frame.context, name.clone(), value, 0)?;
+            }
+            Op::Store { name, input, raw } => {
+                let value = self.stack[base + *input].clone();
+                let ctx_val = Value::object(frame.context);
+                self.object_id(&ctx_val)?;
+                let key_val = Value::String(name.text.clone());
+                let target = if frame.context != 0 {
+                    let obj = &self.objects[frame.context];
+                    let in_ctx = obj.members_ref().is_some_and(|t| t.contains_key(name))
+                        || obj.template.as_ref().is_some_and(|t| t.contains_key(name));
+                    if in_ctx {
+                        frame.context
+                    } else if obj.call_missing {
+                        match self.lookup_member(&ctx_val, &key_val, Some(name), host, budget)? {
+                            MemberLookup::Found(_) => frame.context,
+                            MemberLookup::Missing { .. } => {
+                                if self
+                                    .call_missing(
+                                        &ctx_val,
+                                        &key_val,
+                                        Some(value.clone()),
+                                        host,
+                                        budget,
+                                    )?
+                                    .is_some()
+                                {
+                                    return Ok(None);
+                                }
+                                0
+                            }
+                        }
+                    } else {
+                        0
+                    }
+                } else {
+                    0
+                };
+                self.set_property_hashed(
+                    &Value::object(target),
+                    &key_val,
+                    Some(name),
+                    value,
+                    *raw,
+                    0,
+                    host,
+                    budget,
+                )?;
+            }
+            Op::Unary {
+                out,
+                op: UnaryOp::IsValid,
+                input,
+            } => {
+                let v = self.stack[base + *input].clone();
+                self.stack[base + *out] = self.is_valid(&v)?;
+            }
+            Op::Unary {
+                out,
+                op: UnaryOp::Invalidate,
+                input,
+            } => {
+                let v = self.stack[base + *input].clone();
+                self.stack[base + *out] = self.invalidate(&v, host, budget)?;
+            }
+            Op::Binary {
+                out,
+                op: BinaryOp::InContextOf,
+                left,
+                right,
+            } => {
+                let Value::Object(mut object) = self.stack[base + *left] else {
+                    bail!("incontextof requires an object");
+                };
+                let right_val = self.stack[base + *right].clone();
+                let Value::Object(context) = right_val else {
+                    bail!("incontextof context must be an object");
+                };
+                if context.object().is_some() {
+                    self.object_handle(&right_val)?;
+                }
+                object.set_context(context.object());
+                self.stack[base + *out] = Value::Object(object);
+            }
+            Op::Binary {
+                out,
+                op: BinaryOp::InstanceOf,
+                left,
+                right,
+            } => {
+                let lhs = self.stack[base + *left].clone();
+                let rhs = self.stack[base + *right].text();
+                self.stack[base + *out] = self.instance_of(&lhs, &rhs)?;
+            }
+            Op::Get {
+                out,
+                object,
+                key,
+                optional,
+                raw,
+            } => {
+                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let k = self.stack[base + *key].clone();
+                self.stack[base + *out] =
+                    self.get_property(&receiver, &k, *optional, *raw, host, budget)?;
+            }
+            Op::GetConst {
+                out,
+                object,
+                key,
+                optional,
+                raw,
+            } => {
+                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let k = Value::String(key.text.clone());
+                self.stack[base + *out] = self
+                    .get_property_hashed(&receiver, &k, Some(key), *optional, *raw, host, budget)?
+                    .0;
+            }
+            Op::TypeOfMember { out, object, key } => {
+                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let k = self.stack[base + *key].clone();
+                let (value, found) =
+                    self.get_property_hashed(&receiver, &k, None, true, false, host, budget)?;
+                self.stack[base + *out] = if !found {
+                    Value::string("undefined")
+                } else {
+                    Value::string(value.type_name())
+                };
+            }
+            Op::Set {
+                object,
+                key,
+                input,
+                raw,
+            } => {
+                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let k = self.stack[base + *key].clone();
+                let val = self.stack[base + *input].clone();
+                self.set_property(&receiver, &k, val, *raw, host, budget)?;
+            }
+            Op::SetConst {
+                object,
+                key,
+                input,
+                raw,
+            } => {
+                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let k = Value::String(key.text.clone());
+                let val = self.stack[base + *input].clone();
+                self.set_property_hashed(&receiver, &k, Some(key), val, *raw, 0, host, budget)?;
+            }
+            Op::ConstantObject {
+                out,
+                identity,
+                literal,
+            } => {
+                let value = if let Some(value) = self.literal_objects.get(identity) {
+                    value.clone()
+                } else {
+                    let value = self.materialize_literal(literal, budget)?;
+                    self.literal_objects.insert(*identity, value.clone());
+                    value
+                };
+                self.stack[base + *out] = value;
+            }
+            Op::Array { out, items } => {
+                let elems: Vec<Value> = items
+                    .iter()
+                    .map(|i| self.stack[base + *i].clone())
+                    .collect();
+                self.stack[base + *out] = self.new_array(elems)?;
+            }
+            Op::Dictionary { out, items } => {
+                let value = self.allocate(ObjectKind::Dictionary)?;
+                let dict_id = self.object_id(&value)?;
+                for &(key, input) in items {
+                    let key_str = HashedKey::from_tjs_string(self.stack[base + key].to_tjs_string()?);
+                    let val = self.stack[base + input].clone();
+                    self.set_member_key(dict_id, key_str, val, 0)?;
+                }
+                self.stack[base + *out] = value;
+            }
+            Op::Function { out, function } => {
+                self.stack[base + *out] =
+                    self.allocate(ObjectKind::Function(Arc::clone(function)))?;
+            }
+            Op::Call {
+                out,
+                callee,
+                context,
+                args,
+                result_needed,
+            } => {
+                let callee_val = self.stack[base + *callee].clone();
+                let static_call = self
+                    .object_id(&callee_val)
+                    .ok()
+                    .is_some_and(|id| self.objects[id].native_static);
+                let ctx_val = context
+                    .as_ref()
+                    .filter(|_| !static_call)
+                    .and_then(|r| match &self.stack[base + *r] {
+                        Value::Object(reference) => reference.context().map(Value::object),
+                        value => Some(value.clone()),
+                    })
+                    .unwrap_or_else(|| Value::object(frame.context));
+                let mut expanded = self.take_arg_vec();
+                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
+                let call_res = match expand_res {
+                    Ok(()) => self.invoke_result(
+                        &callee_val,
+                        &ctx_val,
+                        &expanded,
+                        host,
+                        budget,
+                        *result_needed,
+                    ),
+                    Err(e) => Err(e),
+                };
+                self.recycle_arg_vec(expanded);
+                self.stack[base + *out] = call_res?;
+            }
+            Op::CallMethod {
+                out,
+                object,
+                method,
+                args,
+                result_needed,
+            } => {
+                let obj_val = self.stack[base + *object].clone();
+                let mut expanded = self.take_arg_vec();
+                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
+                let call_res = match expand_res {
+                    Ok(()) => self.call_method_direct(
+                        &obj_val,
+                        method,
+                        frame.context,
+                        &expanded,
+                        host,
+                        budget,
+                        *result_needed,
+                    ),
+                    Err(e) => Err(e),
+                };
+                self.recycle_arg_vec(expanded);
+                self.stack[base + *out] = call_res?;
+            }
+            Op::Construct { out, callee, args } => {
+                let callee_val = self.stack[base + *callee].clone();
+                let mut expanded = self.take_arg_vec();
+                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
+                let call_res = match expand_res {
+                    Ok(()) => self.construct(&callee_val, &expanded, host, budget),
+                    Err(e) => Err(e),
+                };
+                self.recycle_arg_vec(expanded);
+                self.stack[base + *out] = call_res?;
+            }
+            Op::Class { out, definition } => {
+                self.stack[base + *out] = self.define_class(Arc::clone(definition))?;
+            }
+            Op::Property { out, definition } => {
+                self.stack[base + *out] = self.define_property(definition, None)?;
+            }
+            Op::ReadProperty { out, input } => {
+                let v = self.stack[base + *input].clone();
+                self.stack[base + *out] =
+                    self.read_property(&v, &Value::object(frame.context), host, budget)?;
+            }
+            Op::WriteProperty { property, input } => {
+                let prop = self.stack[base + *property].clone();
+                let val = self.stack[base + *input].clone();
+                self.write_property(&prop, &Value::object(frame.context), val, host, budget)?;
+            }
+            Op::Eval {
+                out,
+                input,
+                result_needed,
+            } => {
+                let source = self.stack[base + *input].text();
+                let p = self.compile_cached("<eval operator>", &source, *result_needed)?;
+                // TJS eval sees the current object context, not local lexical variables.
+                let mut eval = Frame::global();
+                eval.context = frame.context;
+                self.stack[base + *out] = self.run(&p, host, budget, eval)?;
+            }
+            Op::EnterWith { input } => {
+                let v = self.stack[base + *input].clone();
+                self.object_id(&v)?;
+                frame.withs.push(v);
+            }
+            Op::Throw { input } => {
+                let value = self.stack[base + *input].clone();
+                let message = self
+                    .get_member(&value, &Value::string("message"), true)
+                    .ok()
+                    .filter(|v| {
+                        matches!(v, Value::String(_) | Value::Integer(_) | Value::Real(_))
+                    })
+                    .unwrap_or_else(|| value.clone())
+                    .text();
+                return Err(anyhow::Error::new(Thrown {
+                    value,
+                    message: format!("TJS throw: {message}"),
+                }));
+            }
+            _ => unreachable!("handled in fast path"),
+        }
+        Ok(None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_method_direct(
+        &mut self,
+        obj_val: &Value,
+        method: &HashedKey,
+        frame_context: usize,
+        args: &[Value],
+        host: &mut impl Host,
+        budget: &mut u64,
+        result_needed: bool,
+    ) -> Result<Value> {
+        // Fast path: String built-in methods avoid allocating ObjectKind::Method.
+        if let Value::String(s) = obj_val {
+            if let Some(m) = match_ascii_utf16(&method.text, StringMethod::parse) {
+                return self.string_method(s, m, args, host, budget, result_needed);
+            }
+            bail!("string member not found: {}", method.text.to_utf8_lossy());
+        }
+        // Fast path: RegExp built-in methods (when not shadowed by own members) avoid Method alloc.
+        if let Value::Object(reference) = obj_val
+            && let Some(id) = reference.object()
+            && let Some(obj) = self.objects.get(id)
+            && obj.valid
+            && !obj.call_missing
+            && matches!(obj.kind, ObjectKind::RegExp { .. })
+            && !obj.members_ref().is_some_and(|t| t.contains_key(method))
+            && let Some(m) = match_ascii_utf16(&method.text, RegExpMethod::parse)
+        {
+            return self.regexp_method(obj_val, m, args, host, budget);
+        }
+        let receiver = Self::property_receiver(obj_val, frame_context);
+        let callee_val = self
+            .get_property_hashed(
+                &receiver,
+                &Value::String(method.text.clone()),
+                Some(method),
+                false,
+                false,
+                host,
+                budget,
+            )?
+            .0;
+        let static_call = self
+            .object_id(&callee_val)
+            .ok()
+            .is_some_and(|id| self.objects[id].native_static);
+        let ctx_val = if static_call {
+            Value::object(frame_context)
+        } else {
+            match obj_val {
+                Value::Object(reference) => reference
+                    .context()
+                    .map(Value::object)
+                    .unwrap_or_else(|| Value::object(frame_context)),
+                value => value.clone(),
+            }
+        };
+        self.invoke_result(&callee_val, &ctx_val, args, host, budget, result_needed)
+    }
+
     pub(crate) fn invoke(
         &mut self,
         callee: &Value,
@@ -1371,6 +1610,7 @@ impl Vm {
     ) -> Result<Value> {
         self.invoke_result(callee, context, args, host, budget, true)
     }
+
     #[allow(clippy::too_many_arguments)]
     fn invoke_result(
         &mut self,
@@ -1385,152 +1625,276 @@ impl Vm {
         let Value::Object(reference) = callee else {
             unreachable!()
         };
-        let kind = self.objects[id].kind.clone();
-        match kind {
-            ObjectKind::Native(name) => match name.as_str() {
-                "Array.sort" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.array_sort(&context, args, host, budget)
-                }
-                "Array.assignStruct" | "Dictionary.assignStruct" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.assign_structure(&context, args, name.starts_with("Array."), budget)
-                }
-                "Array.assign" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.array_assign(&context, args, budget)
-                }
-                "Array.split" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.array_split(&context, args, host, budget)
-                }
-                _ if name.starts_with("Array.") => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.method(&context, &name[6..], args, host, budget, result_needed)
-                }
-                "Dictionary.assign" | "Dictionary.clear" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.dictionary_assign(&context, args, name == "Dictionary.clear", budget)
-                }
-                "RegExp" => self.regexp_new(args),
-                "Dictionary" => self.allocate(ObjectKind::Dictionary),
-                "Array" => self.allocate(ObjectKind::Array(vec![])),
-                "Exception.construct" => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.set_member(
-                        &context,
-                        &Value::string("message"),
-                        args.first()
-                            .filter(|v| !matches!(v, Value::Void))
-                            .cloned()
-                            .unwrap_or_else(|| Value::string("")),
-                    )?;
-                    self.set_member(
-                        &context,
-                        &Value::string("trace"),
-                        args.get(1)
-                            .filter(|v| !matches!(v, Value::Void))
-                            .cloned()
-                            .unwrap_or_else(|| Value::string("")),
-                    )?;
-                    Ok(Value::Void)
-                }
-                "Exception.finalize" => Ok(Value::Void),
-                _ if name.starts_with("Date.") => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.date_call(&name[5..], &context, args, host, result_needed)
-                }
-                _ if name.starts_with("RandomGenerator.") => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.random_generator_call(&name[16..], &context, args, host, budget)
-                }
-                _ if name.starts_with("Math.") => self.math_call(&name[5..], args, result_needed),
-                _ if name.starts_with("ScriptsEx.") => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.scripts_ex(&name[10..], &context, args, host, budget, result_needed)
-                }
-                _ if name.starts_with("Serialization.") => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.serialization_call(
-                        &name[14..],
-                        &context,
-                        args,
-                        host,
-                        budget,
-                        result_needed,
-                    )
-                }
-                _ => {
-                    let context = reference
-                        .context
-                        .map(Value::object)
-                        .unwrap_or_else(|| context.clone());
-                    self.object_id(&context)?;
-                    host.call_with_result(self, &name, &context, args, budget, result_needed)
-                }
-            },
+        enum CallTarget {
+            Builtin(BuiltinFn),
+            Host(HostTag, Arc<str>),
+            Function(Arc<Function>, Option<usize>),
+            Method(Value, crate::object::BoundMethod),
+        }
+        let target = match &self.objects[id].kind {
+            ObjectKind::Native(NativeTarget::Builtin(builtin)) => CallTarget::Builtin(*builtin),
+            ObjectKind::Native(NativeTarget::Host { tag, name }) => {
+                CallTarget::Host(*tag, Arc::clone(name))
+            }
             ObjectKind::Function(function) => {
+                CallTarget::Function(Arc::clone(function), self.objects[id].owner)
+            }
+            ObjectKind::Method { receiver, method } => {
+                CallTarget::Method(receiver.clone(), *method)
+            }
+            _ => bail!("TJS object is not callable"),
+        };
+        match target {
+            CallTarget::Builtin(builtin) => {
+                let bound_ctx = || {
+                    reference
+                        .context()
+                        .map(Value::object)
+                        .unwrap_or_else(|| context.clone())
+                };
+                match builtin {
+                    BuiltinFn::ArraySort => {
+                        let ctx = bound_ctx();
+                        self.array_sort(&ctx, args, host, budget)
+                    }
+                    BuiltinFn::ArrayAssignStruct => {
+                        let ctx = bound_ctx();
+                        self.assign_structure(&ctx, args, true, budget)
+                    }
+                    BuiltinFn::DictAssignStruct => {
+                        let ctx = bound_ctx();
+                        self.assign_structure(&ctx, args, false, budget)
+                    }
+                    BuiltinFn::ArrayAssign => {
+                        let ctx = bound_ctx();
+                        self.array_assign(&ctx, args, budget)
+                    }
+                    BuiltinFn::ArraySplit => {
+                        let ctx = bound_ctx();
+                        self.array_split(&ctx, args, host, budget)
+                    }
+                    BuiltinFn::ArrayMethod(method) => {
+                        let ctx = bound_ctx();
+                        self.array_method(&ctx, method, args, budget)
+                    }
+                    BuiltinFn::DictAssign => {
+                        let ctx = bound_ctx();
+                        self.dictionary_assign(&ctx, args, false, budget)
+                    }
+                    BuiltinFn::DictClear => {
+                        let ctx = bound_ctx();
+                        self.dictionary_assign(&ctx, args, true, budget)
+                    }
+                    BuiltinFn::RegExpCtor => self.regexp_new(args),
+                    BuiltinFn::DictCtor => self.allocate(ObjectKind::Dictionary),
+                    BuiltinFn::ArrayCtor => self.new_array(Vec::new()),
+                    BuiltinFn::ExceptionConstruct => {
+                        let ctx = bound_ctx();
+                        self.set_member(
+                            &ctx,
+                            &Value::string("message"),
+                            args.first()
+                                .filter(|v| !matches!(v, Value::Void))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(TjsString::empty())),
+                        )?;
+                        self.set_member(
+                            &ctx,
+                            &Value::string("trace"),
+                            args.get(1)
+                                .filter(|v| !matches!(v, Value::Void))
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(TjsString::empty())),
+                        )?;
+                        Ok(Value::Void)
+                    }
+                    BuiltinFn::ExceptionFinalize => Ok(Value::Void),
+                    BuiltinFn::Date(name) => {
+                        let ctx = bound_ctx();
+                        self.date_call(name, &ctx, args, host, result_needed)
+                    }
+                    BuiltinFn::RandomGenerator(name) => {
+                        let ctx = bound_ctx();
+                        self.random_generator_call(name, &ctx, args, host, budget)
+                    }
+                    BuiltinFn::Math(op) => self.math_call(op, args, result_needed),
+                    BuiltinFn::ScriptsEx(name) => {
+                        let ctx = bound_ctx();
+                        self.scripts_ex(name, &ctx, args, host, budget, result_needed)
+                    }
+                    BuiltinFn::Serialization { array, method } => {
+                        let ctx = bound_ctx();
+                        self.serialization_call(array, method, &ctx, args, host, budget, result_needed)
+                    }
+                }
+            }
+            CallTarget::Host(tag, name) => {
+                let ctx = reference
+                    .context()
+                    .map(Value::object)
+                    .unwrap_or_else(|| context.clone());
+                self.object_id(&ctx)?;
+                host.call(
+                    self,
+                    HostCall {
+                        tag,
+                        name: &name,
+                        context: &ctx,
+                        args,
+                        result_needed,
+                    },
+                    budget,
+                )
+            }
+            CallTarget::Function(function, owner) => {
                 let mut frame = Frame::global();
-                frame.context = match reference.context {
+                frame.context = match reference.context() {
                     Some(context) => context,
                     None => self.object_handle(context)?,
                 };
-                frame.owner = self.objects[id].owner;
+                frame.owner = owner;
                 frame.arguments = args.to_vec();
                 ensure!(
                     self.objects.get(frame.context).is_some(),
                     "invalid TJS bound context"
                 );
-                frame.scopes.push(BTreeMap::new());
                 self.run(&function.program, host, budget, frame)
             }
-            ObjectKind::Method { receiver, name } => {
-                self.method(&receiver, &name, args, host, budget, result_needed)
+            CallTarget::Method(receiver, method) => {
+                self.bound_method(&receiver, method, args, host, budget, result_needed)
             }
-            _ => bail!("TJS object is not callable"),
         }
     }
+
     pub(crate) fn exception_object(&mut self, message: &str) -> Result<Value> {
         let value = self.allocate(ObjectKind::Instance)?;
         let id = self.object_id(&value)?;
         self.objects[id].classes.push("Exception".into());
-        self.register_native_method(&value, "Exception", "Exception.construct")?;
-        self.register_native_method(&value, "finalize", "Exception.finalize")?;
-        self.set_member(&value, &Value::string("message"), Value::string(message))?;
-        self.set_member(&value, &Value::string("trace"), Value::string(""))?;
+        self.register_builtin(id, "Exception", BuiltinFn::ExceptionConstruct, 0, false)?;
+        self.register_builtin(id, "finalize", BuiltinFn::ExceptionFinalize, 0, false)?;
+        self.set_member_key(id, HashedKey::from_str("message"), Value::string(message), 0)?;
+        self.set_member_key(
+            id,
+            HashedKey::from_str("trace"),
+            Value::String(TjsString::empty()),
+            0,
+        )?;
         Ok(value)
+    }
+}
+
+/// Scoped declarative builder for registering tagged native methods, properties,
+/// and static members on a class or namespace without repeating prefixes.
+pub struct NativeBinding<'a> {
+    vm: &'a mut Vm,
+    receiver: Value,
+    receiver_id: usize,
+    tag: HostTag,
+}
+
+impl NativeBinding<'_> {
+    pub fn value(&self) -> Value {
+        self.receiver.clone()
+    }
+
+    pub fn method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+        let value = self.vm.allocate_host_fn(self.tag, operation)?;
+        self.vm
+            .set_member_key(self.receiver_id, HashedKey::from_str(member), value, 0)?;
+        Ok(self)
+    }
+
+    pub fn methods(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.method(name, name)?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+        let value = self.vm.allocate_host_fn(self.tag, operation)?;
+        self.vm.set_member_key(
+            self.receiver_id,
+            HashedKey::from_str(member),
+            value,
+            crate::scripts_ex::STATIC,
+        )?;
+        Ok(self)
+    }
+
+    pub fn property(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+    ) -> Result<&mut Self> {
+        self.property_with_flags(name, getter, setter, 0)
+    }
+
+    pub fn static_property(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+    ) -> Result<&mut Self> {
+        self.property_with_flags(name, getter, setter, crate::scripts_ex::STATIC)
+    }
+
+    fn property_with_flags(
+        &mut self,
+        name: &str,
+        getter: Option<&str>,
+        setter: Option<&str>,
+        flags: u32,
+    ) -> Result<&mut Self> {
+        let getter = getter
+            .map(|n| self.vm.allocate_host_fn(self.tag, n))
+            .transpose()?;
+        let setter = setter
+            .map(|n| self.vm.allocate_host_fn(self.tag, n))
+            .transpose()?;
+        let property = self.vm.allocate(ObjectKind::Property { getter, setter })?;
+        self.vm
+            .set_member_key(self.receiver_id, HashedKey::from_str(name), property, flags)?;
+        Ok(self)
+    }
+
+    pub fn ro_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.property(name, Some(&format!("get:{name}")), None)?;
+        }
+        Ok(self)
+    }
+
+    pub fn rw_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.property(
+                name,
+                Some(&format!("get:{name}")),
+                Some(&format!("set:{name}")),
+            )?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_rw_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
+        for &name in names {
+            self.static_property(
+                name,
+                Some(&format!("get:{name}")),
+                Some(&format!("set:{name}")),
+            )?;
+        }
+        Ok(self)
+    }
+
+    pub fn static_value(&mut self, member: &str, value: Value) -> Result<&mut Self> {
+        self.vm.set_member_key(
+            self.receiver_id,
+            HashedKey::from_str(member),
+            value,
+            crate::scripts_ex::STATIC,
+        )?;
+        Ok(self)
     }
 }

@@ -1,28 +1,21 @@
 use anyhow::{Result, bail};
-use krkrz_tjs::{Host, Value, Vm, compile};
+use krkrz_tjs::{Host, HostCall, HostTag, Value, Vm, compile};
 use std::collections::BTreeMap;
+
+const NATIVE_TAG: HostTag = HostTag(1);
 
 #[derive(Default)]
 struct NativeHost {
     instances: BTreeMap<usize, i64>,
 }
 impl Host for NativeHost {
-    fn call(&mut self, _: &mut Vm, name: &str, _: &[Value], _: &mut u64) -> Result<Value> {
-        bail!("receiver required for {name}")
-    }
-    fn call_with_context(
-        &mut self,
-        _: &mut Vm,
-        name: &str,
-        context: &Value,
-        args: &[Value],
-        _: &mut u64,
-    ) -> Result<Value> {
-        let Value::Object(reference) = context else {
+    fn call(&mut self, _: &mut Vm, call: HostCall<'_>, _: &mut u64) -> Result<Value> {
+        assert_eq!(call.tag, NATIVE_TAG);
+        let Value::Object(reference) = call.context else {
             bail!("object context required")
         };
-        let id = reference.object.unwrap();
-        if name == "Native.@initialize" {
+        let id = reference.object().unwrap();
+        if call.name == "@initialize" {
             self.instances.insert(id, 2);
             return Ok(Value::Void);
         }
@@ -30,10 +23,10 @@ impl Host for NativeHost {
             .instances
             .get_mut(&id)
             .ok_or_else(|| anyhow::anyhow!("missing instance"))?;
-        match name {
-            "Native.Native" | "Native.setValue" => *state = args[0].integer()?,
-            "Native.getValue" | "Native.read" => return Ok(Value::Integer(*state)),
-            _ => bail!("unexpected native call: {name}"),
+        match call.name {
+            "Native" | "setValue" => *state = call.args[0].integer()?,
+            "getValue" | "read" => return Ok(Value::Integer(*state)),
+            _ => bail!("unexpected native call: {}", call.name),
         }
         Ok(Value::Void)
     }
@@ -42,16 +35,12 @@ impl Host for NativeHost {
 #[test]
 fn native_instances_inherit_and_bind_properties_and_methods() {
     let mut vm = Vm::default();
-    let class = vm.register_native_class("Native").unwrap();
-    vm.register_native("Native.Native").unwrap();
-    vm.register_native("Native.read").unwrap();
-    vm.register_native_property(
-        &class,
-        "value",
-        Some("Native.getValue"),
-        Some("Native.setValue"),
-    )
-    .unwrap();
+    vm.register_class("Native", NATIVE_TAG)
+        .unwrap()
+        .methods(&["Native", "read"])
+        .unwrap()
+        .property("value", Some("getValue"), Some("setValue"))
+        .unwrap();
     let source = r#"
         class Derived extends Native {
             var initial=value;

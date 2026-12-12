@@ -37,7 +37,7 @@ fn dialog_preserves_hidden_values_and_returns_changed_octets() {
     assert_eq!(s.evaluate(INIT).unwrap(), Value::Integer(1));
     assert_eq!(
         s.evaluate("ktSndOptDlg_GetState()").unwrap(),
-        Value::Octet(vec![60, 0, 25, 50, 1, 35, 100, 0, 40])
+        Value::octet(vec![60, 0, 25, 50, 1, 35, 100, 0, 40])
     );
     assert_eq!(s.evaluate("ktSndOptDlg_Final()").unwrap(), Value::Void);
     assert!(s.evaluate("ktSndOptDlg_GetState()").is_err());

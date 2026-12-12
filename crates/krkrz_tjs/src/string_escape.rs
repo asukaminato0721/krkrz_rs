@@ -44,5 +44,5 @@ pub(crate) fn escape(units: &[u16], budget: &mut u64) -> Result<Value> {
             return Err(unsupported("escaped string exceeds limit"));
         }
     }
-    Ok(Value::String(output))
+    Ok(Value::from_utf16(output))
 }

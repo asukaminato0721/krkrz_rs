@@ -274,17 +274,20 @@ fn bgm_crossfade_is_independent_of_host_buffer_size() -> Result<()> {
 #[test]
 #[ignore = "requires the installed Otome Domain game and KRKRZ_PROJECT_DIR"]
 fn original_startup_reaches_framework_handoff() -> Result<()> {
-    use krkrz_tjs::{Host, Value, Vm, VmAbort, compile, unsupported};
+    use krkrz_tjs::{Host, HostCall, HostTag, Value, Vm, VmAbort, compile, unsupported};
     struct Handoff {
         storage: Option<String>,
     }
     impl Host for Handoff {
-        fn call(&mut self, _: &mut Vm, name: &str, args: &[Value], _: &mut u64) -> Result<Value> {
-            if name == "Scripts.execStorage" {
-                self.storage = args.first().map(Value::text);
+        fn call(&mut self, _: &mut Vm, call: HostCall<'_>, _: &mut u64) -> Result<Value> {
+            if call.name == "Scripts.execStorage" {
+                self.storage = call.args.first().map(Value::text);
                 return Err(unsupported("test stopped at framework handoff"));
             }
-            anyhow::bail!("unexpected native call during startup handoff test: {name}")
+            anyhow::bail!(
+                "unexpected native call during startup handoff test: {}",
+                call.name
+            )
         }
     }
     let project = std::env::var_os("KRKRZ_PROJECT_DIR").context("set KRKRZ_PROJECT_DIR")?;
@@ -296,8 +299,10 @@ fn original_startup_reaches_framework_handoff() -> Result<()> {
     let source = text::decode(&storage.read("startup.tjs")?)?;
     let program = compile("startup.tjs", &source)?;
     let mut vm = Vm::default();
-    vm.register_native("Plugins.link")?;
-    vm.register_native("Scripts.execStorage")?;
+    vm.bind_namespace("Plugins", HostTag::NONE)?
+        .method("link", "Plugins.link")?;
+    vm.bind_namespace("Scripts", HostTag::NONE)?
+        .method("execStorage", "Scripts.execStorage")?;
     let mut host = Handoff { storage: None };
     let error = vm.execute(&program, &mut host, &mut 10_000).unwrap_err();
     assert!(error.downcast_ref::<VmAbort>().is_some(), "{error:#}");

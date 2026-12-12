@@ -8,8 +8,12 @@ use anyhow::Result;
 use krkrz_tjs::{Value, Vm};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let motion = vm.register_native_class("Motion")?;
-    vm.register_native_static_value(&motion, "PlayFlagForce", Value::Integer(1))?;
+    let tag = crate::NativeDomain::Motion.tag();
+    let motion = {
+        let mut binding = vm.register_class("Motion", tag)?;
+        binding.static_value("PlayFlagForce", Value::Integer(1))?;
+        binding.value()
+    };
     for (name, methods) in [
         (
             "ResourceManager",
@@ -39,58 +43,64 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
             ][..],
         ),
     ] {
-        let prefix = format!("Motion.{name}");
-        let class = vm.new_native_class(name, &format!("{prefix}.@initialize"))?;
-        for method in methods {
-            vm.register_native_method(&class, method, &format!("{prefix}.{method}"))?;
-        }
-        if name == "Player" {
-            for property in [
-                "resourceManager",
-                "chara",
-                "motion",
-                "stealthChara",
-                "stealthMotion",
-                "tickCount",
-                "frameTickCount",
-                "frameLastTime",
-                "frameLoopTime",
-                "playing",
-                "allplaying",
-                "hasCamera",
-                "syncWaiting",
-                "speed",
-                "x",
-                "y",
-                "left",
-                "top",
-                "zoomX",
-                "zoomY",
-                "angleDeg",
-                "angleRad",
-                "opacity",
-            ] {
-                let readonly = matches!(
-                    property,
-                    "resourceManager"
-                        | "frameLastTime"
-                        | "frameLoopTime"
-                        | "playing"
-                        | "allplaying"
-                        | "hasCamera"
-                        | "syncWaiting"
-                );
-                vm.register_native_property(
-                    &class,
-                    property,
-                    Some(&format!("{prefix}.get:{property}")),
-                    (!readonly)
-                        .then(|| format!("{prefix}.set:{property}"))
-                        .as_deref(),
-                )?;
+        let class = {
+            let mut binding = vm.new_class(
+                name,
+                tag,
+                &format!("{name}.@initialize"),
+                &format!("{name}.@invalidate"),
+            )?;
+            for method in methods {
+                binding.method(method, &format!("{name}.{method}"))?;
             }
-        }
-        vm.register_native_static_value(&motion, name, class)?;
+            if name == "Player" {
+                for property in [
+                    "resourceManager",
+                    "chara",
+                    "motion",
+                    "stealthChara",
+                    "stealthMotion",
+                    "tickCount",
+                    "frameTickCount",
+                    "frameLastTime",
+                    "frameLoopTime",
+                    "playing",
+                    "allplaying",
+                    "hasCamera",
+                    "syncWaiting",
+                    "speed",
+                    "x",
+                    "y",
+                    "left",
+                    "top",
+                    "zoomX",
+                    "zoomY",
+                    "angleDeg",
+                    "angleRad",
+                    "opacity",
+                ] {
+                    let readonly = matches!(
+                        property,
+                        "resourceManager"
+                            | "frameLastTime"
+                            | "frameLoopTime"
+                            | "playing"
+                            | "allplaying"
+                            | "hasCamera"
+                            | "syncWaiting"
+                    );
+                    binding.property(
+                        property,
+                        Some(&format!("{name}.get:{property}")),
+                        (!readonly)
+                            .then(|| format!("{name}.set:{property}"))
+                            .as_deref(),
+                    )?;
+                }
+            }
+            binding.value()
+        };
+        vm.bind_native(&motion, tag)?.static_value(name, class)?;
     }
     Ok(())
 }

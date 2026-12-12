@@ -145,7 +145,7 @@ fn client_and_outer_dimensions_account_for_host_decorations() {
     session
         .services
         .windows
-        .get_mut(&reference.object.unwrap())
+        .get_mut(&reference.object().unwrap())
         .unwrap()
         .frame_insets = [4, 24, 4, 4];
     session.evaluate("w.setPos(30,40)").unwrap();

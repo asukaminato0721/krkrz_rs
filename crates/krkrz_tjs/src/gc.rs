@@ -1,4 +1,5 @@
-//! Collection at explicit host safe points. IDs are never reused, so a stale
+//! O(1) generational object arena and stop-the-world mark-sweep collection at
+//! explicit host safe points. Generational IDs are never reused, so a stale
 //! external handle fails validation instead of naming an unrelated object.
 use crate::{
     Host, ReadOnlyData, Value, Vm,
@@ -6,66 +7,165 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::HashSet,
     ops::{Index, IndexMut},
     sync::Arc,
 };
 
-pub(crate) struct ObjectArena {
-    entries: BTreeMap<usize, Object>,
-    next: usize,
+const INDEX_BITS: u32 = 20;
+const INDEX_MASK: usize = (1usize << INDEX_BITS) - 1;
+const MAX_SLOTS: usize = INDEX_MASK;
+
+struct Slot {
+    generation: usize,
+    object: Option<Object>,
 }
+
+pub(crate) struct ObjectArena {
+    slots: Vec<Slot>,
+    free: Vec<usize>,
+    live: usize,
+}
+
 impl ObjectArena {
     pub fn new(global: Object) -> Self {
         Self {
-            entries: BTreeMap::from([(0, global)]),
-            next: 1,
+            slots: vec![Slot {
+                generation: 0,
+                object: Some(global),
+            }],
+            free: Vec::new(),
+            live: 1,
         }
     }
+
+    #[inline]
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.live
     }
-    pub fn next_id(&self) -> usize {
-        self.next
+
+    #[inline]
+    pub fn slot_count(&self) -> usize {
+        self.slots.len()
     }
-    pub fn push(&mut self, object: Object) {
-        self.entries.insert(self.next, object);
-        self.next = self
-            .next
-            .checked_add(1)
-            .expect("TJS handle space exhausted");
+
+    #[inline]
+    pub fn decode(id: usize) -> (usize, usize) {
+        (id & INDEX_MASK, id >> INDEX_BITS)
     }
+
+    #[inline]
+    fn encode(index: usize, generation: usize) -> usize {
+        (generation << INDEX_BITS) | index
+    }
+
+    pub fn alloc(&mut self, object: Object) -> usize {
+        if let Some(index) = self.free.pop() {
+            let slot = &mut self.slots[index];
+            slot.object = Some(object);
+            self.live += 1;
+            Self::encode(index, slot.generation)
+        } else {
+            let index = self.slots.len();
+            assert!(index <= MAX_SLOTS, "TJS slot space exhausted");
+            self.slots.push(Slot {
+                generation: 0,
+                object: Some(object),
+            });
+            self.live += 1;
+            Self::encode(index, 0)
+        }
+    }
+
+    #[inline]
     pub fn get(&self, id: usize) -> Option<&Object> {
-        self.entries.get(&id)
+        let (index, generation) = Self::decode(id);
+        let slot = self.slots.get(index)?;
+        if slot.generation == generation {
+            slot.object.as_ref()
+        } else {
+            None
+        }
     }
-}
-impl Index<usize> for ObjectArena {
-    type Output = Object;
-    fn index(&self, id: usize) -> &Object {
-        &self.entries[&id]
+
+    #[inline]
+    pub fn get_mut(&mut self, id: usize) -> Option<&mut Object> {
+        let (index, generation) = Self::decode(id);
+        let slot = self.slots.get_mut(index)?;
+        if slot.generation == generation {
+            slot.object.as_mut()
+        } else {
+            None
+        }
     }
-}
-impl IndexMut<usize> for ObjectArena {
-    fn index_mut(&mut self, id: usize) -> &mut Object {
-        self.entries
-            .get_mut(&id)
-            .expect("validated TJS object handle")
+
+    pub fn remove(&mut self, id: usize) -> bool {
+        let (index, generation) = Self::decode(id);
+        if let Some(slot) = self.slots.get_mut(index)
+            && slot.generation == generation
+            && slot.object.is_some()
+        {
+            slot.object = None;
+            slot.generation = slot
+                .generation
+                .checked_add(1)
+                .expect("TJS handle generation space exhausted");
+            self.live -= 1;
+            self.free.push(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn live_ids(&self) -> Vec<usize> {
+        let mut ids = Vec::with_capacity(self.live);
+        for (index, slot) in self.slots.iter().enumerate() {
+            if slot.object.is_some() {
+                ids.push(Self::encode(index, slot.generation));
+            }
+        }
+        ids
     }
 }
 
-fn references(value: &Value, pending: &mut Vec<usize>) {
-    if let Value::Object(reference) = value {
-        pending.extend(reference.object);
-        pending.extend(reference.context);
+impl Index<usize> for ObjectArena {
+    type Output = Object;
+    #[inline]
+    fn index(&self, id: usize) -> &Object {
+        self.get(id).expect("validated TJS object handle")
     }
 }
+
+impl IndexMut<usize> for ObjectArena {
+    #[inline]
+    fn index_mut(&mut self, id: usize) -> &mut Object {
+        self.get_mut(id).expect("validated TJS object handle")
+    }
+}
+
+#[inline]
+fn references(value: &Value, pending: &mut Vec<usize>) {
+    if let Value::Object(reference) = value {
+        if let Some(id) = reference.object() {
+            pending.push(id);
+        }
+        if let Some(id) = reference.context() {
+            pending.push(id);
+        }
+    }
+}
+
 impl Vm {
     pub fn live_objects(&self) -> usize {
         self.objects.len()
     }
 
+    /// Adaptive collection threshold: scales with live heap size to avoid
+    /// repeated full-heap scans when many objects are intentionally live.
     pub fn should_collect_garbage(&self) -> bool {
-        self.allocations_since_gc >= 8192
+        let threshold = 8192usize.max(self.objects.len() / 2);
+        self.allocations_since_gc >= threshold
     }
 
     fn mark_objects(
@@ -73,77 +173,108 @@ impl Vm {
         host: &impl Host,
         roots: &[Value],
         budget: &mut u64,
-    ) -> Result<BTreeSet<usize>> {
-        let mut pending = vec![0, self.native_array_class];
-        for value in self
-            .globals
-            .values()
-            .chain(self.literal_objects.values())
-            .chain(roots)
-        {
+    ) -> Result<Vec<bool>> {
+        let mut pending = Vec::with_capacity(64);
+        pending.push(0);
+        pending.push(self.native_array_class);
+        for value in self.literal_objects.values().chain(roots) {
             references(value, &mut pending);
         }
-        for value in host.gc_roots() {
+        let mut scratch = Vec::new();
+        host.gc_roots(&mut scratch);
+        for value in scratch.drain(..) {
             references(&value, &mut pending);
         }
-        let mut marked = BTreeSet::new();
-        let mut readonly_seen = BTreeSet::new();
+
+        let mut marked = vec![false; self.objects.slot_count()];
+        let mut readonly_seen: HashSet<usize> = HashSet::new();
+        let mut template_seen: HashSet<usize> = HashSet::new();
+        let mut trees = Vec::new();
+
         while let Some(id) = pending.pop() {
-            if !marked.insert(id) {
-                continue;
-            }
-            *budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| crate::unsupported("TJS collection budget exceeded"))?;
+            let (slot_index, _) = ObjectArena::decode(id);
             let object = self
                 .objects
                 .get(id)
                 .ok_or_else(|| anyhow::anyhow!("invalid TJS collection root: {id}"))?;
-            pending.extend(object.owner);
-            for value in object.members.values() {
-                references(value, &mut pending);
-            }
-            match &object.kind {
-                ObjectKind::Array(items) => {
-                    for value in items {
+            if !marked[slot_index] {
+                marked[slot_index] = true;
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or_else(|| crate::unsupported("TJS collection budget exceeded"))?;
+                if let Some(owner) = object.owner {
+                    pending.push(owner);
+                }
+                if let Some(table) = object.members_ref() {
+                    for value in table.values() {
                         references(value, &mut pending);
                     }
                 }
-                ObjectKind::Property { getter, setter } => {
-                    for value in getter.iter().chain(setter) {
-                        references(value, &mut pending);
-                    }
-                }
-                ObjectKind::VariantProperty(value)
-                | ObjectKind::Method {
-                    receiver: value, ..
-                } => references(value, &mut pending),
-                ObjectKind::Super { bases, context } => {
-                    pending.extend(bases);
-                    pending.push(*context);
-                }
-                ObjectKind::ReadOnly(view) => {
-                    let mut trees = vec![view.data.clone()];
-                    while let Some(tree) = trees.pop() {
-                        if !readonly_seen.insert(Arc::as_ptr(&tree) as usize) {
-                            continue;
+                for template in [&object.template, &object.class_template_cache]
+                    .into_iter()
+                    .flatten()
+                {
+                    if template_seen.insert(Arc::as_ptr(template) as usize) {
+                        for value in template.values() {
+                            references(value, &mut pending);
                         }
-                        *budget = budget
-                            .checked_sub(1)
-                            .ok_or_else(|| crate::unsupported("TJS collection budget exceeded"))?;
-                        match tree.as_ref() {
-                            ReadOnlyData::Scalar(value) => references(value, &mut pending),
-                            ReadOnlyData::Array(items) => trees.extend(items.iter().cloned()),
-                            ReadOnlyData::Dictionary(items) => {
-                                trees.extend(items.values().cloned())
+                    }
+                }
+                match &object.kind {
+                    ObjectKind::Array(items) => {
+                        for value in items {
+                            references(value, &mut pending);
+                        }
+                    }
+                    ObjectKind::Property { getter, setter } => {
+                        for value in getter.iter().chain(setter) {
+                            references(value, &mut pending);
+                        }
+                    }
+                    ObjectKind::VariantProperty(value)
+                    | ObjectKind::Method {
+                        receiver: value, ..
+                    } => references(value, &mut pending),
+                    ObjectKind::Super { bases, context } => {
+                        pending.extend(bases);
+                        pending.push(*context);
+                    }
+                    ObjectKind::ReadOnly(view) => {
+                        trees.push(view.data.clone());
+                        while let Some(tree) = trees.pop() {
+                            if readonly_seen.insert(Arc::as_ptr(&tree) as usize) {
+                                *budget = budget.checked_sub(1).ok_or_else(|| {
+                                    crate::unsupported("TJS collection budget exceeded")
+                                })?;
+                                match tree.as_ref() {
+                                    ReadOnlyData::Scalar(value) => references(value, &mut pending),
+                                    ReadOnlyData::Array(items) => {
+                                        trees.extend(items.iter().cloned())
+                                    }
+                                    ReadOnlyData::Dictionary(items) => {
+                                        trees.extend(items.values().cloned())
+                                    }
+                                }
                             }
                         }
                     }
+                    _ => {}
                 }
-                _ => {}
-            }
-            for value in host.gc_trace(id) {
-                references(&value, &mut pending);
+                // Only native instances and namespaces can carry host-owned outgoing edges;
+                // each native finalizer carries its HostTag for O(1) targeted tracing.
+                if !object.native_finalizers.is_empty() {
+                    for finalizer in &object.native_finalizers {
+                        host.gc_trace(id, finalizer.tag, &mut scratch);
+                    }
+                    for value in scratch.drain(..) {
+                        references(&value, &mut pending);
+                    }
+                } else if matches!(object.kind, ObjectKind::Namespace) {
+                    host.gc_trace(id, crate::HostTag::NONE, &mut scratch);
+                    for value in scratch.drain(..) {
+                        references(&value, &mut pending);
+                    }
+                }
             }
         }
         Ok(marked)
@@ -179,29 +310,39 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<usize> {
         let marked = self.mark_objects(host, roots, budget)?;
-        let dead: Vec<_> = self
+        let dead: Vec<usize> = self
             .objects
-            .entries
-            .keys()
-            .filter(|id| !marked.contains(id))
-            .copied()
+            .live_ids()
+            .into_iter()
+            .filter(|&id| {
+                let (slot_index, _) = ObjectArena::decode(id);
+                !marked.get(slot_index).copied().unwrap_or(false)
+            })
             .collect();
         // Keep the whole unreachable graph allocated throughout finalization:
         // a finalizer may call another object which is also unreachable.
+        let mut finalized_any = false;
         for &id in &dead {
-            let object = &self.objects[id];
-            if object.valid
-                && (matches!(object.kind, ObjectKind::Instance)
-                    || !object.native_finalizers.is_empty())
-            {
+            let needs_finalize = self.objects.get(id).is_some_and(|object| {
+                object.valid
+                    && (matches!(object.kind, ObjectKind::Instance)
+                        || !object.native_finalizers.is_empty())
+            });
+            if needs_finalize {
+                finalized_any = true;
                 self.invalidate(&Value::object(id), host, budget)?;
             }
         }
-        let marked = self.mark_objects(host, roots, budget)?;
+        // Only re-mark when finalizers actually ran (resurrection check).
+        let final_marked = if finalized_any {
+            self.mark_objects(host, roots, budget)?
+        } else {
+            marked
+        };
         let mut reclaimed = 0;
         for id in dead {
-            if !marked.contains(&id) {
-                self.objects.entries.remove(&id);
+            let (slot_index, _) = ObjectArena::decode(id);
+            if !final_marked.get(slot_index).copied().unwrap_or(false) && self.objects.remove(id) {
                 reclaimed += 1;
             }
         }
@@ -254,17 +395,15 @@ mod tests {
             edge: Value,
         }
         impl Host for Native {
-            fn call(&mut self, _: &mut Vm, _: &str, _: &[Value], _: &mut u64) -> Result<Value> {
+            fn call(&mut self, _: &mut Vm, _: crate::HostCall<'_>, _: &mut u64) -> Result<Value> {
                 unreachable!()
             }
-            fn gc_roots(&self) -> Vec<Value> {
-                vec![self.root.clone()]
+            fn gc_roots(&self, out: &mut Vec<Value>) {
+                out.push(self.root.clone());
             }
-            fn gc_trace(&self, id: usize) -> Vec<Value> {
+            fn gc_trace(&self, id: usize, _: crate::HostTag, out: &mut Vec<Value>) {
                 if self.root == Value::object(id) {
-                    vec![self.edge.clone()]
-                } else {
-                    vec![]
+                    out.push(self.edge.clone());
                 }
             }
         }
@@ -275,13 +414,13 @@ mod tests {
             edge: eval(&mut vm, "[123]"),
         };
         vm.collect_garbage(&mut host, &[], &mut 1_000_000)?;
-        assert_eq!(vm.globals["done"], Value::Integer(1));
+        assert_eq!(vm.global("done"), Some(Value::Integer(1)));
         assert_eq!(
             vm.get_member(&host.edge, &Value::Integer(0), false)?,
             Value::Integer(123)
         );
         vm.collect_garbage(&mut host, &[], &mut 1_000_000)?;
-        assert_eq!(vm.globals["done"], Value::Integer(1));
+        assert_eq!(vm.global("done"), Some(Value::Integer(1)));
         Ok(())
     }
 
@@ -320,8 +459,7 @@ mod tests {
             fn call(
                 &mut self,
                 vm: &mut Vm,
-                _: &str,
-                _: &[Value],
+                _: crate::HostCall<'_>,
                 budget: &mut u64,
             ) -> Result<Value> {
                 assert!(vm.collect_garbage(self, &[], budget).is_err());
@@ -329,10 +467,11 @@ mod tests {
             }
         }
         let mut vm = Vm::default();
-        vm.register_native("reenter")?;
+        vm.bind_global(crate::HostTag::NONE)
+            .method("reenter", "reenter")?;
         vm.execute(&compile("gc", "var retained=null;class C{function finalize(){reenter();global.retained=this;}} function f(){new C();}f();")?, &mut Reenter, &mut 1_000_000)?;
         vm.collect_garbage(&mut Reenter, &[], &mut 1_000_000)?;
-        let retained = vm.globals["retained"].clone();
+        let retained = vm.global("retained").unwrap();
         assert_eq!(vm.is_valid(&retained)?, Value::Integer(0));
         vm.collect_garbage(&mut Reenter, &[], &mut 1_000_000)?;
         assert_eq!(vm.is_valid(&retained)?, Value::Integer(0));

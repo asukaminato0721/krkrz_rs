@@ -19,11 +19,9 @@ impl Drop for File {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("PSBFile")?;
-    for method in ["PSBFile", "finalize"] {
-        vm.register_native(&format!("PSBFile.{method}"))?;
-    }
-    vm.register_native_property(&class, "root", Some("PSBFile.get:root"), None)?;
+    vm.register_class("PSBFile", crate::NativeDomain::PsbFile.tag())?
+        .methods(&["PSBFile", "finalize"])?
+        .ro_properties(&["root"])?;
     Ok(())
 }
 pub(crate) fn convert(value: Psb, bytes: &[u8], budget: &mut u64) -> Result<Arc<ReadOnlyData>> {
@@ -50,11 +48,10 @@ pub(crate) fn convert(value: Psb, bytes: &[u8], budget: &mut u64) -> Result<Arc<
             let end = offset
                 .checked_add(length)
                 .context("PSB resource range overflow")?;
-            ReadOnlyData::Scalar(Value::Octet(
+            ReadOnlyData::Scalar(Value::octet(
                 bytes
                     .get(offset..end)
-                    .context("PSB resource outside storage")?
-                    .to_vec(),
+                    .context("PSB resource outside storage")?,
             ))
         }
     };
@@ -73,7 +70,7 @@ impl Services {
             anyhow::bail!("PSBFile requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("PSBFile requires a non-null context")?;
         match operation {
             "@initialize" => {

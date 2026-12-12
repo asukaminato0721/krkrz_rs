@@ -35,11 +35,14 @@ impl ReadOnlyView {
             ReadOnlyData::Array(items) => {
                 (0..items.len()).map(|i| Value::Integer(i as i64)).collect()
             }
-            ReadOnlyData::Dictionary(items) => items.keys().cloned().map(Value::String).collect(),
+            ReadOnlyData::Dictionary(items) => items
+                .keys()
+                .map(|k| Value::from_utf16(k.as_slice()))
+                .collect(),
             ReadOnlyData::Scalar(_) => unreachable!(),
         })
     }
-    fn lookup(&self, key: &Value) -> Result<Option<Arc<ReadOnlyData>>> {
+    pub(crate) fn lookup(&self, key: &Value) -> Result<Option<Arc<ReadOnlyData>>> {
         self.check()?;
         Ok(match self.data.as_ref() {
             ReadOnlyData::Array(items) => {
@@ -57,10 +60,8 @@ impl ReadOnlyView {
                 }
             }
             ReadOnlyData::Dictionary(items) => {
-                let Value::String(key) = key.unary("string")? else {
-                    unreachable!()
-                };
-                items.get(&key).cloned()
+                let key = key.to_tjs_string()?;
+                items.get(key.as_slice()).cloned()
             }
             ReadOnlyData::Scalar(_) => unreachable!(),
         })
@@ -84,23 +85,6 @@ impl Vm {
         match data.as_ref() {
             ReadOnlyData::Scalar(v) => Ok(v.clone()),
             _ => self.allocate(ObjectKind::ReadOnly(ReadOnlyView { data, alive })),
-        }
-    }
-    pub(crate) fn readonly_member(
-        &mut self,
-        view: ReadOnlyView,
-        key: &Value,
-        optional: bool,
-    ) -> Result<Value> {
-        match view.lookup(key)? {
-            Some(data) => self.new_readonly_data(data, view.alive),
-            None if optional
-                || matches!(view.data.as_ref(), ReadOnlyData::Dictionary(_))
-                || key.text().parse::<u64>().is_ok() =>
-            {
-                Ok(Value::Void)
-            }
-            None => bail!("native data member not found: {}", key.text()),
         }
     }
 }

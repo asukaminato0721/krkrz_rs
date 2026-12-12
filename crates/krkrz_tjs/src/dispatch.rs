@@ -1,22 +1,42 @@
-use crate::object::ObjectKind;
-use crate::{Host, Value, Vm, unsupported};
+use crate::{
+    Host, Value, Vm,
+    object::{ArrayMethod, BoundMethod, ObjectKind, RegExpMethod, StringMethod},
+    unsupported,
+    value::{HashedKey, TjsString},
+};
 use anyhow::{Context, Result, bail, ensure};
 
-fn units(value: &Value) -> Result<Vec<u16>> {
-    match value.unary("string")? {
-        Value::String(s) => Ok(s),
-        _ => unreachable!(),
-    }
-}
+#[inline]
 pub(crate) fn index(key: &Value) -> Option<i64> {
     match key {
         Value::Integer(n) => Some(*n),
-        Value::String(s) => String::from_utf16(s).ok()?.parse().ok(),
+        Value::String(s) => parse_ascii_i64(s),
         _ => None,
     }
 }
 
-fn array_index(index: i64, count: usize) -> Option<usize> {
+/// Parse an exact signed decimal integer directly from UTF-16 units without
+/// allocating a temporary UTF-8 `String`. Matches `str::parse::<i64>()`.
+#[inline]
+fn parse_ascii_i64(units: &[u16]) -> Option<i64> {
+    if units.is_empty() || units.len() > 21 {
+        return None;
+    }
+    let mut bytes = [0u8; 21];
+    for (dst, &unit) in bytes.iter_mut().zip(units.iter()) {
+        if unit >= 128 {
+            return None;
+        }
+        *dst = unit as u8;
+    }
+    std::str::from_utf8(&bytes[..units.len()])
+        .ok()?
+        .parse::<i64>()
+        .ok()
+}
+
+#[inline]
+pub(crate) fn array_index(index: i64, count: usize) -> Option<usize> {
     let index = if index < 0 {
         index.checked_add(i64::try_from(count).ok()?)?
     } else {
@@ -24,7 +44,303 @@ fn array_index(index: i64, count: usize) -> Option<usize> {
     };
     usize::try_from(index).ok()
 }
+
+/// Result of a single member lookup before property unwrapping or `missing` fallback.
+pub(crate) enum MemberLookup {
+    Found(Value),
+    Missing { default_void: bool },
+}
+
 impl Vm {
+    /// Merge an object's COW `template` and own `members` into a single `MemberTable`
+    /// in exact insertion order (template first, then own overrides/additions).
+    pub(crate) fn materialize_template(&mut self, id: usize) {
+        if let Some(template) = self.objects[id].template.take() {
+            let mut merged = template.materialize_for_context(id);
+            if let Some(own) = self.objects[id].members.take() {
+                for entry in own.iter_entries() {
+                    merged.insert(entry.key.clone(), entry.value.clone(), entry.flags);
+                }
+            }
+            self.objects[id].members = Some(Box::new(merged));
+            self.objects[id].class_template_cache = None;
+        }
+    }
+
+    /// Look up a member on `receiver` without invoking host expressions (used by
+    /// public `get_member` and as the fast path of `lookup_member`).
+    pub(crate) fn lookup_member_local(
+        &mut self,
+        receiver: &Value,
+        key: &Value,
+        hashed_hint: Option<&HashedKey>,
+    ) -> Result<MemberLookup> {
+        if let Value::Octet(bytes) = receiver {
+            let key_str = key.to_tjs_string()?;
+            let name = key_str.to_utf8_lossy();
+            if name == "length" {
+                return Ok(MemberLookup::Found(Value::Integer(bytes.len() as i64)));
+            }
+            let idx = match key {
+                Value::Integer(_) | Value::Real(_) => Some(key.integer()? as i32),
+                Value::String(_) if name.starts_with(|c: char| c.is_ascii_digit()) => Some(
+                    name.chars()
+                        .take_while(char::is_ascii_digit)
+                        .collect::<String>()
+                        .parse::<i64>()? as i32,
+                ),
+                _ => None,
+            };
+            if let Some(idx) = idx {
+                ensure!(
+                    idx >= 0 && (idx as usize) < bytes.len(),
+                    "octet index out of range"
+                );
+                return Ok(MemberLookup::Found(Value::Integer(
+                    bytes[idx as usize].into(),
+                )));
+            }
+            return Ok(MemberLookup::Missing { default_void: false });
+        }
+
+        if let Value::String(s) = receiver {
+            if let Some(i) = index(key) {
+                ensure!(i >= 0 && i as usize <= s.len(), "string index out of range");
+                let ch = if let Some(&unit) = s.get(i as usize) {
+                    Value::String(TjsString::from_units_slice(&[unit]))
+                } else {
+                    Value::String(TjsString::empty())
+                };
+                return Ok(MemberLookup::Found(ch));
+            }
+            let name = key.to_tjs_string()?.to_utf8_lossy();
+            if name == "length" {
+                return Ok(MemberLookup::Found(Value::Integer(s.len() as i64)));
+            }
+            if let Some(method) = StringMethod::parse(&name) {
+                let bound = self.allocate(ObjectKind::Method {
+                    receiver: receiver.clone(),
+                    method: BoundMethod::String(method),
+                })?;
+                return Ok(MemberLookup::Found(bound));
+            }
+            return Ok(MemberLookup::Missing { default_void: false });
+        }
+
+        let id = self.object_id(receiver)?;
+
+        // Fast path: Array[integer] indexing skips all string/hash conversion.
+        if let Value::Integer(idx) = key
+            && let ObjectKind::Array(items) = &self.objects[id].kind
+            && self.objects[id].members.is_none()
+        {
+            return Ok(
+                if let Some(val) = array_index(*idx, items.len()).and_then(|pos| items.get(pos)) {
+                    MemberLookup::Found(val.clone())
+                } else {
+                    MemberLookup::Missing { default_void: true }
+                },
+            );
+        }
+
+        if let ObjectKind::ReadOnly(view) = &self.objects[id].kind {
+            let view = view.clone();
+            return Ok(match view.lookup(key)? {
+                Some(data) => MemberLookup::Found(self.new_readonly_data(data, view.alive)?),
+                None => MemberLookup::Missing {
+                    default_void: matches!(view.data.as_ref(), crate::ReadOnlyData::Dictionary(_))
+                        || key.text().parse::<u64>().is_ok(),
+                },
+            });
+        }
+
+        let owned_key;
+        let hashed = if let Some(h) = hashed_hint {
+            h
+        } else {
+            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+            &owned_key
+        };
+
+        if self.objects[id].hash_generation != self.hash_generation {
+            let count = self.objects[id].member_count();
+            if let Some(table) = self.objects[id].members.as_deref_mut() {
+                table.rehash(count);
+            }
+            self.objects[id].hash_generation = self.hash_generation;
+        }
+        if let Some(table) = self.objects[id].members.as_deref_mut()
+            && let Some(entry) = table.get_touch(hashed)
+        {
+            return Ok(MemberLookup::Found(entry.value.clone()));
+        }
+        if let Some(template) = &self.objects[id].template
+            && let Some(entry) = template.get(hashed)
+        {
+            let mut value = entry.value.clone();
+            if let Value::Object(reference) = &mut value {
+                reference.set_context(Some(id));
+            }
+            return Ok(MemberLookup::Found(value));
+        }
+
+        match &self.objects[id].kind {
+            ObjectKind::Array(items) => {
+                if let Some(i) = index(key) {
+                    return Ok(
+                        if let Some(val) = array_index(i, items.len()).and_then(|pos| items.get(pos))
+                        {
+                            MemberLookup::Found(val.clone())
+                        } else {
+                            MemberLookup::Missing { default_void: true }
+                        },
+                    );
+                }
+            }
+            ObjectKind::RegExp { .. } => {
+                let name = hashed.text.to_utf8_lossy();
+                if let Some(method) = RegExpMethod::parse(&name) {
+                    let bound = self.allocate(ObjectKind::Method {
+                        receiver: receiver.clone(),
+                        method: BoundMethod::RegExp(method),
+                    })?;
+                    return Ok(MemberLookup::Found(bound));
+                }
+            }
+            ObjectKind::Super { bases, context } => {
+                let context = *context;
+                let bases = bases.clone();
+                for base in bases.iter().rev() {
+                    if let Some(mut value) = self.class_member(*base, hashed, 0)? {
+                        if let Value::Object(reference) = &mut value
+                            && reference.context().is_none()
+                            && reference.object().is_some_and(|oid| {
+                                matches!(
+                                    self.objects[oid].kind,
+                                    ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
+                                )
+                            })
+                        {
+                            reference.set_context(Some(context));
+                        }
+                        return Ok(MemberLookup::Found(value));
+                    }
+                }
+            }
+            ObjectKind::Dictionary => return Ok(MemberLookup::Missing { default_void: true }),
+            _ => {}
+        }
+        Ok(MemberLookup::Missing { default_void: false })
+    }
+
+    pub fn get_member(&mut self, receiver: &Value, key: &Value, optional: bool) -> Result<Value> {
+        match self.lookup_member_local(receiver, key, None)? {
+            MemberLookup::Found(value) => Ok(value),
+            MemberLookup::Missing { default_void } if default_void || optional => Ok(Value::Void),
+            MemberLookup::Missing { .. } => bail!("member not found: {}", key.text()),
+        }
+    }
+
+    /// Check whether a member exists without invoking its getter.
+    pub fn has_member(&self, receiver: &Value, key: &Value) -> Result<bool> {
+        if matches!(receiver, Value::String(_)) {
+            return Ok(false);
+        }
+        let id = self.object_id(receiver)?;
+        let object = &self.objects[id];
+        if let ObjectKind::Array(items) = &object.kind
+            && let Some(i) = index(key)
+        {
+            return Ok(array_index(i, items.len()).is_some_and(|pos| pos < items.len()));
+        }
+        let hashed = HashedKey::from_tjs_string(key.to_tjs_string()?);
+        if object.members_ref().is_some_and(|t| t.contains_key(&hashed))
+            || object.template.as_ref().is_some_and(|t| t.contains_key(&hashed))
+        {
+            return Ok(true);
+        }
+        match &object.kind {
+            ObjectKind::ReadOnly(view) => view.has(key),
+            ObjectKind::Class { .. } => Ok(self.class_member(id, &hashed, 0)?.is_some()),
+            ObjectKind::Super { bases, .. } => {
+                for base in bases {
+                    if self.class_member(*base, &hashed, 0)?.is_some() {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    pub(crate) fn set_member_key(
+        &mut self,
+        id: usize,
+        key: HashedKey,
+        value: Value,
+        flags: u32,
+    ) -> Result<()> {
+        ensure!(
+            !matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)),
+            "native data is read-only"
+        );
+        ensure!(
+            self.objects[id].member_count() < 100_000,
+            "object member limit exceeded"
+        );
+        self.objects[id].members_mut().insert(key, value, flags);
+        Ok(())
+    }
+
+    pub fn set_member(&mut self, receiver: &Value, key: &Value, value: Value) -> Result<()> {
+        let id = self.object_id(receiver)?;
+        ensure!(
+            !matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)),
+            "native data is read-only"
+        );
+        if let ObjectKind::Array(items) = &mut self.objects[id].kind
+            && let Some(idx) = index(key)
+        {
+            let pos = array_index(idx, items.len()).context("array index out of range")?;
+            ensure!(pos < 1_000_000, "array index exceeds limit");
+            if items.len() <= pos {
+                items.resize(pos + 1, Value::Void);
+            }
+            items[pos] = value;
+            return Ok(());
+        }
+        let hashed = HashedKey::from_tjs_string(key.to_tjs_string()?);
+        self.set_member_key(id, hashed, value, 0)
+    }
+
+    pub fn delete_member(&mut self, receiver: &Value, key: &Value) -> Result<Value> {
+        let id = self.object_handle(receiver)?;
+        if !self.objects[id].valid || matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)) {
+            return Ok(Value::Integer(0));
+        }
+        if let ObjectKind::Array(items) = &mut self.objects[id].kind
+            && let Some(idx) = index(key)
+        {
+            let removed = if let Some(pos) = array_index(idx, items.len()).filter(|i| *i < items.len())
+            {
+                items.remove(pos);
+                true
+            } else {
+                false
+            };
+            return Ok(Value::Integer(i64::from(removed)));
+        }
+        let hashed = HashedKey::from_tjs_string(key.to_tjs_string()?);
+        self.materialize_template(id);
+        self.objects[id].class_template_cache = None;
+        let removed = self.objects[id]
+            .members
+            .as_deref_mut()
+            .is_some_and(|table| table.remove(&hashed));
+        Ok(Value::Integer(i64::from(removed)))
+    }
+
     pub(crate) fn assign_structure(
         &mut self,
         receiver: &Value,
@@ -54,8 +370,8 @@ impl Vm {
         };
         let source = self.object_id(&Value::object(
             reference
-                .context
-                .or(reference.object)
+                .context()
+                .or(reference.object())
                 .context("null assignStruct source")?,
         ))?;
         ensure!(
@@ -82,10 +398,11 @@ impl Vm {
         stack.push(source);
         if let ObjectKind::Array(items) = &mut self.objects[target].kind {
             items.clear();
-            let ObjectKind::Array(items) = self.objects[source].kind.clone() else {
-                unreachable!()
+            let source_items = match &self.objects[source].kind {
+                ObjectKind::Array(items) => items.clone(),
+                _ => unreachable!(),
             };
-            for value in items {
+            for value in source_items {
                 let value = self.copy_structure_value(value, stack, budget)?;
                 let ObjectKind::Array(items) = &mut self.objects[target].kind else {
                     unreachable!()
@@ -93,29 +410,33 @@ impl Vm {
                 items.push(value);
             }
         } else {
-            self.objects[target].members.clear();
-            self.objects[target].member_flags.clear();
-            self.objects[target].member_layout = Default::default();
-            let count = self.objects[source].members.len();
+            self.objects[target].members = None;
+            self.objects[target].template = None;
+            self.objects[target].class_template_cache = None;
+            self.materialize_template(source);
+            let count = self.objects[source].member_count();
             if self.objects[source].hash_generation != self.hash_generation {
-                self.objects[source].member_layout.rehash(count);
+                if let Some(table) = self.objects[source].members.as_deref_mut() {
+                    table.rehash(count);
+                }
                 self.objects[source].hash_generation = self.hash_generation;
             }
-            self.objects[target].member_layout.rehash(count);
-            for key in self.objects[source].member_layout.keys() {
-                if self.objects[source]
-                    .member_flags
-                    .get(&key)
-                    .copied()
-                    .unwrap_or(0)
-                    & crate::scripts_ex::HIDDEN
-                    != 0
-                {
-                    continue;
-                }
-                let value = self.objects[source].members[&key].clone();
+            if count > 0 {
+                self.objects[target].members_mut().rehash(count);
+            }
+            let entries: Vec<(HashedKey, Value)> = self.objects[source]
+                .members_ref()
+                .map(|table| {
+                    table
+                        .iter_entries()
+                        .filter(|entry| entry.flags & crate::scripts_ex::HIDDEN == 0)
+                        .map(|entry| (entry.key.clone(), entry.value.clone()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (key, value) in entries {
                 let value = self.copy_structure_value(value, stack, budget)?;
-                self.set_member(&Value::object(target), &Value::String(key), value)?;
+                self.set_member_key(target, key, value, 0)?;
             }
         }
         stack.pop();
@@ -132,7 +453,7 @@ impl Vm {
             .checked_sub(1)
             .ok_or_else(|| unsupported("assignStruct execution budget exceeded"))?;
         if let Value::Object(reference) = &value
-            && let Some(id) = reference.object
+            && let Some(id) = reference.object()
         {
             let kind = &self
                 .objects
@@ -150,10 +471,7 @@ impl Vm {
                 };
                 let target = self.object_id(&copy)?;
                 self.copy_structure_into(target, id, stack, budget)?;
-                return Ok(Value::Object(crate::ObjectRef {
-                    object: Some(target),
-                    context: Some(target),
-                }));
+                return Ok(Value::bound_object(target));
             }
         }
         Ok(value)
@@ -175,17 +493,17 @@ impl Vm {
             "Array.split requires a delimiter and a string"
         );
         items.clear();
-        let subject = units(&args[1])?;
+        let subject = args[1].to_tjs_string()?;
         let purge = args.get(3).map(Value::truth).transpose()?.unwrap_or(false);
         let parts = if let Value::Object(reference) = args[0]
-            && let Some(regex) = reference.object
+            && let Some(regex) = reference.object()
             && matches!(
                 self.objects.get(regex).map(|o| &o.kind),
                 Some(ObjectKind::RegExp { .. })
             ) {
             let result = self.regexp_method(
                 &args[0],
-                "split",
+                RegExpMethod::Split,
                 &[
                     Value::String(subject),
                     Value::Void,
@@ -200,15 +518,15 @@ impl Vm {
             };
             std::mem::take(parts)
         } else {
-            let separators = units(&args[0])?;
+            let separators = args[0].to_tjs_string()?;
             split_characters(&subject, &separators, purge, budget)?
         };
-        self.objects[id].kind = ObjectKind::Array(parts);
-        Ok(Value::Object(crate::ObjectRef {
-            object: Some(id),
-            context: Some(id),
-        }))
+        if let ObjectKind::Array(items) = &mut self.objects[id].kind {
+            *items = parts;
+        }
+        Ok(Value::bound_object(id))
     }
+
     pub fn dictionary_assign(
         &mut self,
         receiver: &Value,
@@ -241,47 +559,47 @@ impl Vm {
             Some(
                 self.object_id(&Value::object(
                     reference
-                        .context
-                        .or(reference.object)
+                        .context()
+                        .or(reference.object())
                         .context("null Dictionary.assign source")?,
                 ))?,
             )
         };
         if clear {
-            self.objects[target].members.clear();
-            self.objects[target].member_flags.clear();
-            self.objects[target].member_layout = Default::default();
+            self.objects[target].members = None;
+            self.objects[target].template = None;
+            self.objects[target].class_template_cache = None;
         }
         let Some(source) = source else {
             return Ok(Value::Void);
         };
-        let mut entries = Vec::new();
-        let reserve = match self.objects[source].kind.clone() {
+        let mut entries: Vec<(HashedKey, Value, u32)> = Vec::new();
+        let reserve = match &self.objects[source].kind {
             ObjectKind::Array(items) => {
                 let count = items.len();
                 for pair in items.as_chunks::<2>().0 {
-                    entries.push((pair[0].unary("string")?, pair[1].clone(), 0));
+                    entries.push((
+                        HashedKey::from_tjs_string(pair[0].to_tjs_string()?),
+                        pair[1].clone(),
+                        0,
+                    ));
                 }
                 count
             }
             ObjectKind::Dictionary | ObjectKind::Instance | ObjectKind::Namespace => {
+                self.materialize_template(source);
                 if self.objects[source].hash_generation != self.hash_generation {
-                    let count = self.objects[source].members.len();
-                    self.objects[source].member_layout.rehash(count);
+                    let count = self.objects[source].member_count();
+                    if let Some(table) = self.objects[source].members.as_deref_mut() {
+                        table.rehash(count);
+                    }
                     self.objects[source].hash_generation = self.hash_generation;
                 }
-                for key in self.objects[source].member_layout.keys() {
-                    let flags = self.objects[source]
-                        .member_flags
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(0);
-                    if flags & crate::scripts_ex::HIDDEN == 0 {
-                        entries.push((
-                            Value::String(key.clone()),
-                            self.objects[source].members[&key].clone(),
-                            flags,
-                        ));
+                if let Some(table) = self.objects[source].members_ref() {
+                    for entry in table.iter_entries() {
+                        if entry.flags & crate::scripts_ex::HIDDEN == 0 {
+                            entries.push((entry.key.clone(), entry.value.clone(), entry.flags));
+                        }
                     }
                 }
                 entries.len()
@@ -295,14 +613,12 @@ impl Vm {
         *budget = budget
             .checked_sub(entries.len() as u64)
             .ok_or_else(|| unsupported("Dictionary.assign execution budget exceeded"))?;
-        let count = self.objects[target].members.len() + reserve;
+        let count = self.objects[target].member_count() + reserve;
         ensure!(count <= 100_000, "Dictionary.assign member limit exceeded");
-        self.objects[target].member_layout.rehash(count);
+        let table = self.objects[target].members_mut();
+        table.rehash(count);
         for (key, value, flags) in entries {
-            self.set_member(receiver, &key, value)?;
-            self.objects[target]
-                .member_flags
-                .insert(units(&key)?, flags);
+            table.insert(key, value, flags);
         }
         Ok(Value::Void)
     }
@@ -323,34 +639,32 @@ impl Vm {
         let source = if let Value::Object(reference) = source {
             Value::object(
                 reference
-                    .context
-                    .or(reference.object)
+                    .context()
+                    .or(reference.object())
                     .context("null Array.assign source")?,
             )
         } else {
             bail!("Array.assign requires an Object source");
         };
         let source_id = self.object_id(&source)?;
-        let values = match self.objects[source_id].kind.clone() {
-            ObjectKind::Array(items) => items,
+        let values = match &self.objects[source_id].kind {
+            ObjectKind::Array(items) => items.clone(),
             ObjectKind::Dictionary | ObjectKind::Instance | ObjectKind::Namespace => {
+                self.materialize_template(source_id);
                 if self.objects[source_id].hash_generation != self.hash_generation {
-                    let count = self.objects[source_id].members.len();
-                    self.objects[source_id].member_layout.rehash(count);
+                    let count = self.objects[source_id].member_count();
+                    if let Some(table) = self.objects[source_id].members.as_deref_mut() {
+                        table.rehash(count);
+                    }
                     self.objects[source_id].hash_generation = self.hash_generation;
                 }
                 let mut values = Vec::new();
-                for key in self.objects[source_id].member_layout.keys() {
-                    if self.objects[source_id]
-                        .member_flags
-                        .get(&key)
-                        .copied()
-                        .unwrap_or(0)
-                        & crate::scripts_ex::HIDDEN
-                        == 0
-                    {
-                        values.push(Value::String(key.clone()));
-                        values.push(self.objects[source_id].members[&key].clone());
+                if let Some(table) = self.objects[source_id].members_ref() {
+                    for entry in table.iter_entries() {
+                        if entry.flags & crate::scripts_ex::HIDDEN == 0 {
+                            values.push(Value::String(entry.key.text.clone()));
+                            values.push(entry.value.clone());
+                        }
                     }
                 }
                 values
@@ -368,230 +682,16 @@ impl Vm {
             values.len() <= 1_000_000,
             "Array.assign exceeds array limit"
         );
-        self.objects[target].kind = ObjectKind::Array(values);
+        if let ObjectKind::Array(items) = &mut self.objects[target].kind {
+            *items = values;
+        }
         Ok(Value::Void)
     }
 
-    pub fn delete_member(&mut self, receiver: &Value, key: &Value) -> Result<Value> {
-        let id = self.object_handle(receiver)?;
-        if !self.objects[id].valid || matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)) {
-            return Ok(Value::Integer(0));
-        }
-        self.objects[id].member_flags.remove(&units(key)?);
-        self.objects[id].member_layout.remove(&units(key)?);
-        let removed = if id == 0 {
-            self.globals.remove(&key.unary("string")?.text()).is_some()
-        } else if let ObjectKind::Array(items) = &mut self.objects[id].kind
-            && let Some(index) = index(key)
-        {
-            if let Some(index) = array_index(index, items.len()).filter(|i| *i < items.len()) {
-                items.remove(index);
-                true
-            } else {
-                false
-            }
-        } else {
-            self.objects[id].members.remove(&units(key)?).is_some()
-        };
-        Ok(Value::Integer(i64::from(removed)))
-    }
-
-    /// Check whether a member exists without invoking its getter.
-    pub fn has_member(&self, receiver: &Value, key: &Value) -> Result<bool> {
-        if matches!(receiver, Value::String(_)) {
-            return Ok(false);
-        }
-        let id = self.object_id(receiver)?;
-        if id == 0 {
-            return Ok(self.globals.contains_key(&key.unary("string")?.text()));
-        }
-        if self.objects[id].members.contains_key(&units(key)?) {
-            return Ok(true);
-        }
-        match &self.objects[id].kind {
-            ObjectKind::ReadOnly(view) => view.has(key),
-            ObjectKind::Class { .. } => Ok(self.class_member(id, &units(key)?, 0)?.is_some()),
-            ObjectKind::Super { bases, .. } => {
-                for base in bases {
-                    if self.class_member(*base, &units(key)?, 0)?.is_some() {
-                        return Ok(true);
-                    }
-                }
-                Ok(false)
-            }
-            ObjectKind::Array(items) => Ok(index(key)
-                .and_then(|i| array_index(i, items.len()))
-                .is_some_and(|i| i < items.len())),
-            _ => Ok(false),
-        }
-    }
-    pub fn get_member(&mut self, receiver: &Value, key: &Value, optional: bool) -> Result<Value> {
-        let name = key.unary("string")?.text();
-        if let Value::Octet(bytes) = receiver {
-            if name == "length" {
-                return Ok(Value::Integer(bytes.len() as i64));
-            }
-            let index = match key {
-                Value::Integer(_) | Value::Real(_) => Some(key.integer()? as i32),
-                Value::String(_) if name.starts_with(|c: char| c.is_ascii_digit()) => Some(
-                    name.chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect::<String>()
-                        .parse::<i64>()? as i32,
-                ),
-                _ => None,
-            };
-            if let Some(index) = index {
-                ensure!(
-                    index >= 0 && (index as usize) < bytes.len(),
-                    "octet index out of range"
-                );
-                return Ok(Value::Integer(bytes[index as usize].into()));
-            }
-            if optional {
-                return Ok(Value::Void);
-            }
-            bail!("octet member not found: {name}");
-        }
-        if let Value::String(s) = receiver {
-            if name == "length" {
-                return Ok(Value::Integer(s.len() as i64));
-            }
-            if let Some(i) = index(key) {
-                ensure!(i >= 0 && i as usize <= s.len(), "string index out of range");
-                return Ok(Value::String(
-                    s.get(i as usize).copied().into_iter().collect(),
-                ));
-            }
-            if [
-                "sprintf",
-                "escape",
-                "replace",
-                "match",
-                "reverse",
-                "trim",
-                "repeat",
-                "split",
-                "substring",
-                "substr",
-                "indexOf",
-                "charAt",
-                "charCodeAt",
-                "toLowerCase",
-                "toUpperCase",
-            ]
-            .contains(&name.as_str())
-            {
-                return self.allocate(ObjectKind::Method {
-                    receiver: receiver.clone(),
-                    name,
-                });
-            }
-            if optional {
-                return Ok(Value::Void);
-            }
-            bail!("string member not found: {name}");
-        }
-        let id = self.object_id(receiver)?;
-        if id == 0 {
-            return self
-                .globals
-                .get(&name)
-                .cloned()
-                .or_else(|| optional.then_some(Value::Void))
-                .with_context(|| format!("member not found: {name}"));
-        }
-        if let ObjectKind::ReadOnly(view) = &self.objects[id].kind {
-            return self.readonly_member(view.clone(), key, optional);
-        }
-        if self.objects[id].hash_generation != self.hash_generation {
-            let count = self.objects[id].members.len();
-            self.objects[id].member_layout.rehash(count);
-            self.objects[id].hash_generation = self.hash_generation;
-        }
-        self.objects[id].member_layout.touch(&units(key)?);
-        let object = &self.objects[id];
-        if let Some(value) = object.members.get(&units(key)?) {
-            return Ok(value.clone());
-        }
-        if let ObjectKind::Class { .. } = &object.kind
-            && let Some(value) = self.class_member(id, &units(key)?, 0)?
-        {
-            return Ok(value);
-        }
-        if let ObjectKind::Super { bases, context } = &object.kind {
-            for base in bases.iter().rev() {
-                if let Some(mut value) = self.class_member(*base, &units(key)?, 0)? {
-                    if let Value::Object(reference) = &mut value
-                        && reference.context.is_none()
-                        && reference.object.is_some_and(|id| {
-                            matches!(
-                                self.objects[id].kind,
-                                ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                            )
-                        })
-                    {
-                        reference.context = Some(*context);
-                    }
-                    return Ok(value);
-                }
-            }
-        }
-        if matches!(object.kind, ObjectKind::RegExp { .. })
-            && ["replace", "split", "match", "test", "exec"].contains(&name.as_str())
-        {
-            return self.allocate(ObjectKind::Method {
-                receiver: receiver.clone(),
-                name,
-            });
-        }
-        if let ObjectKind::Array(items) = &object.kind
-            && let Some(i) = index(key)
-        {
-            return Ok(array_index(i, items.len())
-                .and_then(|i| items.get(i))
-                .cloned()
-                .unwrap_or(Value::Void));
-        }
-        if matches!(object.kind, ObjectKind::Dictionary) || optional {
-            return Ok(Value::Void);
-        }
-        bail!("member not found: {name}")
-    }
-    pub fn set_member(&mut self, receiver: &Value, key: &Value, value: Value) -> Result<()> {
-        let id = self.object_id(receiver)?;
-        ensure!(
-            !matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)),
-            "native data is read-only"
-        );
-        self.objects[id].member_flags.remove(&units(key)?);
-        if id == 0 {
-            self.globals.insert(key.unary("string")?.text(), value);
-            return Ok(());
-        }
-        if let ObjectKind::Array(items) = &mut self.objects[id].kind
-            && let Some(index) = index(key)
-        {
-            let index = array_index(index, items.len()).context("array index out of range")?;
-            ensure!(index < 1_000_000, "array index exceeds limit");
-            if items.len() <= index {
-                items.resize(index + 1, Value::Void);
-            }
-            items[index] = value;
-            return Ok(());
-        }
-        ensure!(
-            self.objects[id].members.len() < 100_000,
-            "object member limit exceeded"
-        );
-        self.objects[id].member_layout.insert(&units(key)?);
-        self.objects[id].members.insert(units(key)?, value);
-        Ok(())
-    }
-    pub(crate) fn method(
+    pub(crate) fn string_method(
         &mut self,
-        receiver: &Value,
-        name: &str,
+        s: &TjsString,
+        method: StringMethod,
         args: &[Value],
         host: &mut impl Host,
         budget: &mut u64,
@@ -599,159 +699,177 @@ impl Vm {
     ) -> Result<Value> {
         let arg = |i| {
             args.get(i)
-                .with_context(|| format!("{name}: missing argument {i}"))
+                .with_context(|| format!("{}: missing argument {i}", method.as_str()))
         };
-        if let Value::Object(_) = receiver
-            && matches!(
-                self.objects[self.object_id(receiver)?].kind,
-                ObjectKind::RegExp { .. }
-            )
+        if matches!(
+            method,
+            StringMethod::Replace | StringMethod::Match | StringMethod::Split
+        ) && matches!(args.first(), Some(Value::Object(_)))
         {
-            return self.regexp_method(receiver, name, args, host, budget);
-        }
-        if let Value::String(s) = receiver {
-            if ["replace", "match", "split"].contains(&name)
-                && matches!(args.first(), Some(Value::Object(_)))
-            {
-                let mut forwarded = vec![receiver.clone()];
-                forwarded.extend_from_slice(&args[1..]);
-                return self.regexp_method(&args[0], name, &forwarded, host, budget);
-            }
-            return match name {
-                "escape" => {
-                    if !result_needed {
-                        return Ok(Value::Void);
-                    }
-                    crate::string_escape::escape(s, budget)
-                }
-                "sprintf" => {
-                    if !result_needed {
-                        return Ok(Value::Void);
-                    }
-                    crate::string_format::sprintf(s, args, budget)
-                }
-                "trim" => {
-                    ensure!(args.is_empty(), "trim expects no arguments");
-                    if !result_needed {
-                        return Ok(Value::Void);
-                    }
-                    // Kirikiri trims only nonzero UTF-16 units through U+0020.
-                    let mut start = 0;
-                    let mut end = s.len();
-                    while end > start && (1..=32).contains(&s[end - 1]) {
-                        end -= 1;
-                    }
-                    while start < end && (1..=32).contains(&s[start]) {
-                        start += 1;
-                    }
-                    Ok(Value::String(s[start..end].to_vec()))
-                }
-                "repeat" => {
-                    ensure!(args.len() == 1, "repeat expects one argument");
-                    if !result_needed {
-                        return Ok(Value::Void);
-                    }
-                    let count = args[0].integer()? as i32;
-                    if count <= 0 || s.is_empty() {
-                        return Ok(Value::string(""));
-                    }
-                    let length = s
-                        .len()
-                        .checked_mul(count as usize)
-                        .filter(|n| *n <= 32_000_000)
-                        .ok_or_else(|| unsupported("repeated string exceeds limit"))?;
-                    *budget = budget
-                        .checked_sub(length as u64)
-                        .ok_or_else(|| unsupported("String.repeat execution budget exceeded"))?;
-                    Ok(Value::String(s.repeat(count as usize)))
-                }
-                "reverse" => Ok(Value::String(s.iter().copied().rev().collect())),
-                "toLowerCase" | "toUpperCase" => Ok(Value::String(
-                    s.iter()
-                        .map(|c| {
-                            if name == "toLowerCase" && (65..=90).contains(c) {
-                                c + 32
-                            } else if name == "toUpperCase" && (97..=122).contains(c) {
-                                c - 32
-                            } else {
-                                *c
-                            }
-                        })
-                        .collect(),
-                )),
-                "charAt" | "charCodeAt" => {
-                    let i = arg(0)?.integer()?;
-                    let unit = if i >= 0 {
-                        s.get(i as usize).copied()
-                    } else {
-                        None
-                    };
-                    Ok(if name == "charCodeAt" {
-                        Value::Integer(unit.unwrap_or(0) as i64)
-                    } else {
-                        Value::String(unit.into_iter().collect())
-                    })
-                }
-                "substring" | "substr" => {
-                    ensure!(
-                        (1..=2).contains(&args.len()),
-                        "{name} requires one or two arguments"
-                    );
-                    // Both TJS names use a signed start and a character count.
-                    let start = arg(0)?.integer()? as i32;
-                    if start < 0 || start as usize >= s.len() {
-                        return Ok(Value::String(Vec::new()));
-                    }
-                    let start = start as usize;
-                    let end = if let Some(value) = args.get(1) {
-                        let count = value.integer()? as i32;
-                        start.saturating_add(count.max(0) as usize).min(s.len())
-                    } else {
-                        s.len()
-                    };
-                    Ok(Value::String(s[start..end].to_vec()))
-                }
-                "indexOf" => {
-                    let needle = units(arg(0)?)?;
-                    let start = args
-                        .get(1)
-                        .unwrap_or(&Value::Integer(0))
-                        .integer()?
-                        .clamp(0, s.len() as i64) as usize;
-                    let found = if needle.is_empty() {
-                        None
-                    } else {
-                        s[start..]
-                            .windows(needle.len())
-                            .position(|w| w == needle)
-                            .map(|i| start + i)
-                    };
-                    Ok(Value::Integer(found.map(|n| n as i64).unwrap_or(-1)))
-                }
-                "split" => {
-                    let separators = units(arg(0)?)?;
-                    let purge = args.get(2).map(Value::truth).transpose()?.unwrap_or(false);
-                    // TJS accepts a set of delimiter characters, not a substring separator.
-                    let parts = split_characters(s, &separators, purge, budget)?;
-                    self.allocate(ObjectKind::Array(parts))
-                }
-                _ => Err(unsupported(format!("unsupported string method: {name}"))),
+            let regexp_method = match method {
+                StringMethod::Replace => RegExpMethod::Replace,
+                StringMethod::Match => RegExpMethod::Match,
+                StringMethod::Split => RegExpMethod::Split,
+                _ => unreachable!(),
             };
+            let mut forwarded = Vec::with_capacity(args.len());
+            forwarded.push(Value::String(s.clone()));
+            forwarded.extend_from_slice(&args[1..]);
+            return self.regexp_method(&args[0], regexp_method, &forwarded, host, budget);
         }
+        match method {
+            StringMethod::Escape => {
+                if !result_needed {
+                    return Ok(Value::Void);
+                }
+                crate::string_escape::escape(s, budget)
+            }
+            StringMethod::Sprintf => {
+                if !result_needed {
+                    return Ok(Value::Void);
+                }
+                crate::string_format::sprintf(s, args, budget)
+            }
+            StringMethod::Trim => {
+                ensure!(args.is_empty(), "trim expects no arguments");
+                if !result_needed {
+                    return Ok(Value::Void);
+                }
+                // Kirikiri trims only nonzero UTF-16 units through U+0020.
+                let mut start = 0;
+                let mut end = s.len();
+                while end > start && (1..=32).contains(&s[end - 1]) {
+                    end -= 1;
+                }
+                while start < end && (1..=32).contains(&s[start]) {
+                    start += 1;
+                }
+                Ok(Value::from_utf16(&s[start..end]))
+            }
+            StringMethod::Repeat => {
+                ensure!(args.len() == 1, "repeat expects one argument");
+                if !result_needed {
+                    return Ok(Value::Void);
+                }
+                let count = args[0].integer()? as i32;
+                if count <= 0 || s.is_empty() {
+                    return Ok(Value::String(TjsString::empty()));
+                }
+                let length = s
+                    .len()
+                    .checked_mul(count as usize)
+                    .filter(|n| *n <= 32_000_000)
+                    .ok_or_else(|| unsupported("repeated string exceeds limit"))?;
+                *budget = budget
+                    .checked_sub(length as u64)
+                    .ok_or_else(|| unsupported("String.repeat execution budget exceeded"))?;
+                Ok(Value::from_utf16(s.repeat(count as usize)))
+            }
+            StringMethod::Reverse => {
+                Ok(Value::from_utf16(s.iter().copied().rev().collect::<Vec<_>>()))
+            }
+            StringMethod::ToLowerCase | StringMethod::ToUpperCase => Ok(Value::from_utf16(
+                s.iter()
+                    .map(|c| {
+                        if method == StringMethod::ToLowerCase && (65..=90).contains(c) {
+                            c + 32
+                        } else if method == StringMethod::ToUpperCase && (97..=122).contains(c) {
+                            c - 32
+                        } else {
+                            *c
+                        }
+                    })
+                    .collect::<Vec<_>>(),
+            )),
+            StringMethod::CharAt | StringMethod::CharCodeAt => {
+                let i = arg(0)?.integer()?;
+                let unit = if i >= 0 {
+                    s.get(i as usize).copied()
+                } else {
+                    None
+                };
+                Ok(if method == StringMethod::CharCodeAt {
+                    Value::Integer(unit.unwrap_or(0) as i64)
+                } else if let Some(u) = unit {
+                    Value::String(TjsString::from_units_slice(&[u]))
+                } else {
+                    Value::String(TjsString::empty())
+                })
+            }
+            StringMethod::Substring | StringMethod::Substr => {
+                ensure!(
+                    (1..=2).contains(&args.len()),
+                    "{} requires one or two arguments",
+                    method.as_str()
+                );
+                let start = arg(0)?.integer()? as i32;
+                if start < 0 || start as usize >= s.len() {
+                    return Ok(Value::String(TjsString::empty()));
+                }
+                let start = start as usize;
+                let end = if let Some(value) = args.get(1) {
+                    let count = value.integer()? as i32;
+                    start.saturating_add(count.max(0) as usize).min(s.len())
+                } else {
+                    s.len()
+                };
+                Ok(Value::from_utf16(&s[start..end]))
+            }
+            StringMethod::IndexOf => {
+                let needle = arg(0)?.to_tjs_string()?;
+                let start = args
+                    .get(1)
+                    .unwrap_or(&Value::Integer(0))
+                    .integer()?
+                    .clamp(0, s.len() as i64) as usize;
+                let found = if needle.is_empty() {
+                    None
+                } else {
+                    s[start..]
+                        .windows(needle.len())
+                        .position(|w| w == needle.as_slice())
+                        .map(|i| start + i)
+                };
+                Ok(Value::Integer(found.map(|n| n as i64).unwrap_or(-1)))
+            }
+            StringMethod::Split => {
+                let separators = arg(0)?.to_tjs_string()?;
+                let purge = args.get(2).map(Value::truth).transpose()?.unwrap_or(false);
+                let parts = split_characters(s, &separators, purge, budget)?;
+                self.new_array(parts)
+            }
+            StringMethod::Replace | StringMethod::Match => Err(unsupported(format!(
+                "unsupported string method: {}",
+                method.as_str()
+            ))),
+        }
+    }
+
+    pub(crate) fn array_method(
+        &mut self,
+        receiver: &Value,
+        method: ArrayMethod,
+        args: &[Value],
+        budget: &mut u64,
+    ) -> Result<Value> {
+        let arg = |i| {
+            args.get(i)
+                .with_context(|| format!("{}: missing argument {i}", method.as_str()))
+        };
         let id = self.object_id(receiver)?;
         let ObjectKind::Array(items) = &mut self.objects[id].kind else {
             bail!("array method on non-array object")
         };
-        match name {
-            "Array" => Ok(Value::Void),
-            "get:count" => Ok(Value::Integer(items.len() as i64)),
-            "set:count" => {
+        match method {
+            ArrayMethod::Ctor => Ok(Value::Void),
+            ArrayMethod::GetCount => Ok(Value::Integer(items.len() as i64)),
+            ArrayMethod::SetCount => {
                 let len = arg(0)?.integer()?;
                 ensure!((0..=1_000_000).contains(&len), "array length exceeds limit");
                 items.resize(len as usize, Value::Void);
                 Ok(Value::Void)
             }
-            "remove" => {
+            ArrayMethod::Remove => {
                 let value = arg(0)?;
                 let all = args.get(1).map(Value::truth).transpose()?.unwrap_or(true);
                 *budget = budget
@@ -768,40 +886,40 @@ impl Vm {
                 });
                 Ok(Value::Integer(removed))
             }
-            "add" => {
+            ArrayMethod::Add => {
                 ensure!(items.len() < 1_000_000, "array exceeds limit");
                 let i = items.len();
                 items.push(arg(0)?.clone());
                 Ok(Value::Integer(i as i64))
             }
-            "push" | "unshift" => {
+            ArrayMethod::Push | ArrayMethod::Unshift => {
                 ensure!(items.len() + args.len() <= 1_000_000, "array exceeds limit");
-                if name == "push" {
+                if method == ArrayMethod::Push {
                     items.extend_from_slice(args);
                 } else {
                     items.splice(0..0, args.iter().cloned());
                 }
                 Ok(Value::Integer(items.len() as i64))
             }
-            "pop" => Ok(items.pop().unwrap_or(Value::Void)),
-            "shift" => Ok(if items.is_empty() {
+            ArrayMethod::Pop => Ok(items.pop().unwrap_or(Value::Void)),
+            ArrayMethod::Shift => Ok(if items.is_empty() {
                 Value::Void
             } else {
                 items.remove(0)
             }),
-            "reverse" => {
+            ArrayMethod::Reverse => {
                 items.reverse();
                 Ok(Value::Void)
             }
-            "clear" => {
+            ArrayMethod::Clear => {
                 items.clear();
                 Ok(Value::Void)
             }
-            "erase" | "insert" => {
+            ArrayMethod::Erase | ArrayMethod::Insert => {
                 let i = array_index(arg(0)?.integer()?, items.len())
                     .filter(|i| *i <= items.len())
                     .context("array index out of range")?;
-                if name == "erase" {
+                if method == ArrayMethod::Erase {
                     ensure!(i < items.len(), "array index out of range");
                     items.remove(i);
                 } else {
@@ -810,32 +928,51 @@ impl Vm {
                 }
                 Ok(Value::Void)
             }
-            "find" => Ok(Value::Integer(
+            ArrayMethod::Find => Ok(Value::Integer(
                 items
                     .iter()
                     .position(|v| v.strict_equal(args.first().unwrap_or(&Value::Void)))
                     .map(|i| i as i64)
                     .unwrap_or(-1),
             )),
-            "join" => {
-                let separator = units(arg(0)?)?;
+            ArrayMethod::Join => {
+                let separator = arg(0)?.to_tjs_string()?;
                 let purge = args.get(2).is_some_and(|v| v.truth().unwrap_or(false));
-                let mut result = vec![];
+                let mut result = Vec::new();
                 let mut first = true;
-                for value in items {
-                    if purge && matches!(value, Value::Void) {
-                        continue;
+                for value in items.iter() {
+                    if !(purge && matches!(value, Value::Void)) {
+                        if !first {
+                            result.extend_from_slice(&separator);
+                        }
+                        first = false;
+                        result.extend_from_slice(&value.to_tjs_string()?);
+                        ensure!(result.len() <= 32_000_000, "joined string exceeds limit");
                     }
-                    if !first {
-                        result.extend_from_slice(&separator);
-                    }
-                    first = false;
-                    result.extend(units(value)?);
-                    ensure!(result.len() <= 32_000_000, "joined string exceeds limit");
                 }
-                Ok(Value::String(result))
+                Ok(Value::from_utf16(result))
             }
-            _ => Err(unsupported(format!("unsupported array method: {name}"))),
+            ArrayMethod::Pack => Err(unsupported("unsupported array method: pack")),
+        }
+    }
+
+    pub(crate) fn bound_method(
+        &mut self,
+        receiver: &Value,
+        method: BoundMethod,
+        args: &[Value],
+        host: &mut impl Host,
+        budget: &mut u64,
+        result_needed: bool,
+    ) -> Result<Value> {
+        match method {
+            BoundMethod::RegExp(m) => self.regexp_method(receiver, m, args, host, budget),
+            BoundMethod::String(m) => {
+                let Value::String(s) = receiver else {
+                    bail!("string method on non-string value");
+                };
+                self.string_method(s, m, args, host, budget, result_needed)
+            }
         }
     }
 }
@@ -857,8 +994,6 @@ fn split_characters(
     *budget = budget
         .checked_sub((subject.len() + separators.len()) as u64)
         .ok_or_else(|| unsupported("Array.split execution budget exceeded"))?;
-    // A bit set avoids quadratic searches through a long delimiter string and
-    // preserves individual UTF-16 units, including unmatched surrogates.
     let mut delimiters = [0u64; 1024];
     for unit in separators {
         delimiters[*unit as usize / 64] |= 1u64 << (*unit as usize % 64);
@@ -869,7 +1004,7 @@ fn split_characters(
     {
         if !purge || !part.is_empty() {
             ensure!(parts.len() < 1_000_000, "Array.split exceeds array limit");
-            parts.push(Value::String(part.to_vec()));
+            parts.push(Value::from_utf16(part));
         }
     }
     Ok(parts)

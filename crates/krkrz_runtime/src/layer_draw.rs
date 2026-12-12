@@ -43,16 +43,18 @@ fn number(v: &Value) -> Result<f32> {
 }
 fn id(v: &Value) -> Result<usize> {
     match v {
-        Value::Object(r) => r.object.context("GdiPlus requires a non-null context"),
+        Value::Object(r) => r.object().context("GdiPlus requires a non-null context"),
         _ => bail!("GdiPlus requires an object context"),
     }
 }
 pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
     let exports: Interface = serde_json::from_str(include_str!("../data/layer_draw.json"))?;
-    let root = vm.register_native_class("GdiPlus")?;
-    for method in ["GdiPlus", "finalize", "addPrivateFont", "getFontList"] {
-        vm.register_native_method(&root, method, &format!("GdiPlus.{method}"))?;
-    }
+    let tag = crate::NativeDomain::GdiPlus.tag();
+    let root = {
+        let mut binding = vm.register_class("GdiPlus", tag)?;
+        binding.methods(&["GdiPlus", "finalize", "addPrivateFont", "getFontList"])?;
+        binding.value()
+    };
     for (key, value) in exports.constants {
         vm.set_member(&root, &Value::string(&key), Value::Integer(value))?;
     }
@@ -61,50 +63,55 @@ pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
         ..State::default()
     };
     for (name, exports) in exports.classes {
-        let prefix = format!("GdiPlus.{name}");
-        let class = vm.new_native_class(&name, &format!("{prefix}.@initialize"))?;
-        for method in exports.methods {
-            if name == "RectF" && method == "Union" {
-                vm.register_native_static_method(&class, &method, &format!("{prefix}.{method}"))?;
-            } else {
-                vm.register_native_method(&class, &method, &format!("{prefix}.{method}"))?;
-            }
-        }
-        for property in exports.properties {
-            let writable = match name.as_str() {
-                "PointF" => true,
-                "RectF" => matches!(property.as_str(), "x" | "y" | "width" | "height"),
-                "Font" => matches!(
-                    property.as_str(),
-                    "familyName" | "emSize" | "style" | "forceSelfPathDraw"
-                ),
-                _ => false,
-            };
-            vm.register_native_property(
-                &class,
-                &property,
-                Some(&format!("{prefix}.get:{property}")),
-                writable
-                    .then(|| format!("{prefix}.set:{property}"))
-                    .as_deref(),
+        let class = {
+            let mut binding = vm.new_class(
+                &name,
+                tag,
+                &format!("{name}.@initialize"),
+                &format!("{name}.@invalidate"),
             )?;
-        }
+            for method in exports.methods {
+                let op = format!("{name}.{method}");
+                if name == "RectF" && method == "Union" {
+                    binding.static_method(&method, &op)?;
+                } else {
+                    binding.method(&method, &op)?;
+                }
+            }
+            for property in exports.properties {
+                let writable = match name.as_str() {
+                    "PointF" => true,
+                    "RectF" => matches!(property.as_str(), "x" | "y" | "width" | "height"),
+                    "Font" => matches!(
+                        property.as_str(),
+                        "familyName" | "emSize" | "style" | "forceSelfPathDraw"
+                    ),
+                    _ => false,
+                };
+                binding.property(
+                    &property,
+                    Some(&format!("{name}.get:{property}")),
+                    writable.then(|| format!("{name}.set:{property}")).as_deref(),
+                )?;
+            }
+            binding.value()
+        };
         vm.set_member(&root, &Value::string(&name), class.clone())?;
         state.classes.insert(name, class);
     }
-    if !vm.globals.contains_key("Layer") {
-        plugins::declare_class(vm, "Layer")?;
+    if !vm.has_global("Layer") {
+        plugins::declare_class(vm, "Layer", Some(crate::NativeDomain::Layer))?;
     }
-    let layer = vm.globals["Layer"].clone();
+    let layer = vm.global("Layer").expect("Layer class is missing");
+    let mut layer_binding = vm.bind_native(&layer, crate::NativeDomain::Layer.tag())?;
     for method in exports.layer.methods {
-        vm.register_native_method(&layer, &method, &format!("Layer.{method}"))?;
+        layer_binding.method(&method, &method)?;
     }
     for property in exports.layer.properties {
-        vm.register_native_property(
-            &layer,
+        layer_binding.property(
             &property,
-            Some(&format!("Layer.get:{property}")),
-            Some(&format!("Layer.set:{property}")),
+            Some(&format!("get:{property}")),
+            Some(&format!("set:{property}")),
         )?;
     }
     Ok(state)
@@ -124,10 +131,10 @@ impl Services {
         fields: [&str; N],
         budget: &mut u64,
     ) -> Result<[f32; N]> {
-        if kind == "Matrix" && !matches!(v, Value::Object(r) if r.object.is_some()) {
+        if kind == "Matrix" && !matches!(v, Value::Object(r) if r.object().is_some()) {
             bail!("GdiPlus matrix conversion requires a non-null object");
         }
-        if matches!(v, Value::Object(r) if r.object.is_none()) {
+        if matches!(v, Value::Object(r) if r.object().is_none()) {
             bail!("GdiPlus cannot convert a null object to geometry");
         }
         if let Ok(id) = id(v) {

@@ -1,6 +1,10 @@
-use crate::object::ObjectKind;
-use crate::vm::Frame;
-use crate::{Class, Host, Property, Value, Vm};
+use crate::{
+    Class, Host, Property, Value, Vm,
+    dispatch::MemberLookup,
+    object::{ClassInitializer, NativeFinalizer, NativeTarget, ObjectKind},
+    value::HashedKey,
+    vm::Frame,
+};
 use anyhow::{Context, Result, bail, ensure};
 use std::sync::Arc;
 
@@ -15,7 +19,7 @@ impl Vm {
                 Value::Integer(_) | Value::Real(_) => name == "Number",
                 Value::String(_) => name == "String",
                 Value::Octet(_) => name == "Octet",
-                Value::Object(r) if r.object.is_some() => {
+                Value::Object(r) if r.object().is_some() => {
                     let object = &self.objects[self.object_id(value)?];
                     object.classes.iter().any(|n| n == name)
                         || match &object.kind {
@@ -40,6 +44,7 @@ impl Vm {
         };
         Ok(Value::Integer(i64::from(result)))
     }
+
     /// Native Scripts.getClassNames: registered instance names, descendant first.
     pub fn class_names(&mut self, value: &Value) -> Result<Value> {
         let object = &self.objects[self.object_id(value)?];
@@ -62,6 +67,7 @@ impl Vm {
         }
         self.new_native_array(names)
     }
+
     pub(crate) fn define_property(
         &mut self,
         definition: &Property,
@@ -81,41 +87,44 @@ impl Vm {
         let setter = make(&definition.setter)?;
         self.allocate(ObjectKind::Property { getter, setter })
     }
-    pub(crate) fn define_class(&mut self, definition: &Class) -> Result<Value> {
+
+    pub(crate) fn define_class(&mut self, definition: Arc<Class>) -> Result<Value> {
         let value = self.allocate(ObjectKind::Class {
-            definition: Arc::new(definition.clone()),
-            native_initializer: None,
+            definition: Arc::clone(&definition),
+            initializer: ClassInitializer::None,
         })?;
         let id = self.object_id(&value)?;
         for function in &definition.methods {
             let method = self.allocate(ObjectKind::Function(Arc::new(function.clone())))?;
             let mid = self.object_id(&method)?;
             self.objects[mid].owner = Some(id);
-            self.set_member(&value, &Value::string(&function.name), method)?;
+            self.set_member_key(id, HashedKey::from_str(&function.name), method, 0)?;
         }
         for property in &definition.properties {
             let member = self.define_property(property, Some(id))?;
-            self.set_member(&value, &Value::string(&property.name), member)?;
+            self.set_member_key(id, HashedKey::from_str(&property.name), member, 0)?;
         }
         Ok(value)
     }
+
     pub(crate) fn class_member(
         &self,
         class: usize,
-        key: &[u16],
+        key: &HashedKey,
         depth: usize,
     ) -> Result<Option<Value>> {
         ensure!(depth < 128, "class inheritance depth exceeded");
         self.object_id(&Value::object(class))?;
-        if let Some(value) = self.objects[class].members.get(key) {
-            return Ok(Some(value.clone()));
-        }
-        Ok(None)
+        Ok(self.objects[class]
+            .members_ref()
+            .and_then(|table| table.get(key))
+            .map(|entry| entry.value.clone()))
     }
+
     fn resolve_class_member(
         &mut self,
         class: usize,
-        key: &[u16],
+        key: &HashedKey,
         host: &mut impl Host,
         budget: &mut u64,
         depth: usize,
@@ -124,9 +133,13 @@ impl Vm {
         if let Some(value) = self.class_member(class, key, depth)? {
             return Ok(Some(value));
         }
-        if let ObjectKind::Class { definition, .. } = &self.objects[class].kind {
-            let bases = definition.bases.clone();
-            for expression in bases.iter().rev() {
+        let definition = if let ObjectKind::Class { definition, .. } = &self.objects[class].kind {
+            Some(Arc::clone(definition))
+        } else {
+            None
+        };
+        if let Some(definition) = definition {
+            for expression in definition.bases.iter().rev() {
                 let value = self.run(expression, host, budget, Frame::global())?;
                 let base = self.object_id(&value)?;
                 if let Some(value) =
@@ -138,64 +151,81 @@ impl Vm {
         }
         Ok(None)
     }
-    pub(crate) fn resolve_member(
+
+    /// Unified member lookup primitive: handles all value kinds, COW templates,
+    /// and dynamic Class/Super base resolution in one pass.
+    pub(crate) fn lookup_member(
         &mut self,
         receiver: &Value,
         key: &Value,
-        optional: bool,
+        hashed_hint: Option<&HashedKey>,
         host: &mut impl Host,
         budget: &mut u64,
-    ) -> Result<Value> {
+    ) -> Result<MemberLookup> {
         if let Value::Object(_) = receiver {
             let id = self.object_id(receiver)?;
-            let key_units = key.unary("string")?;
-            let Value::String(units) = &key_units else {
-                unreachable!()
-            };
-            let kind = self.objects[id].kind.clone();
-            let resolved = match kind {
+            match &self.objects[id].kind {
                 ObjectKind::Class { .. } => {
-                    Some(self.resolve_class_member(id, units, host, budget, 0)?)
+                    let owned_key;
+                    let hashed = if let Some(h) = hashed_hint {
+                        h
+                    } else {
+                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                        &owned_key
+                    };
+                    return Ok(
+                        match self.resolve_class_member(id, hashed, host, budget, 0)? {
+                            Some(v) => MemberLookup::Found(v),
+                            None => MemberLookup::Missing {
+                                default_void: false,
+                            },
+                        },
+                    );
                 }
                 ObjectKind::Super { bases, context } => {
+                    let owned_key;
+                    let hashed = if let Some(h) = hashed_hint {
+                        h
+                    } else {
+                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                        &owned_key
+                    };
+                    let bases = bases.clone();
+                    let context = *context;
                     let mut found = None;
                     for base in bases.iter().rev() {
-                        if let Some(mut value) =
-                            self.resolve_class_member(*base, units, host, budget, 0)?
+                        if found.is_none()
+                            && let Some(mut value) =
+                                self.resolve_class_member(*base, hashed, host, budget, 0)?
                         {
-                            // A superclass method remains an unbound closure.
-                            // Only property dispatch receives the current this;
-                            // caching a method must not retain this instance.
                             if let Value::Object(reference) = &mut value
-                                && reference.context.is_none()
-                                && reference.object.is_some_and(|id| {
+                                && reference.context().is_none()
+                                && reference.object().is_some_and(|oid| {
                                     matches!(
-                                        self.objects[id].kind,
+                                        self.objects[oid].kind,
                                         ObjectKind::Property { .. }
                                             | ObjectKind::VariantProperty(_)
                                     )
                                 })
                             {
-                                reference.context = Some(context);
+                                reference.set_context(Some(context));
                             }
                             found = Some(value);
-                            break;
                         }
                     }
-                    Some(found)
+                    return Ok(match found {
+                        Some(v) => MemberLookup::Found(v),
+                        None => MemberLookup::Missing {
+                            default_void: false,
+                        },
+                    });
                 }
-                _ => None,
-            };
-            if let Some(value) = resolved {
-                return match value {
-                    Some(value) => Ok(value),
-                    None if optional => Ok(Value::Void),
-                    None => bail!("member not found: {}", key.text()),
-                };
+                _ => {}
             }
         }
-        self.get_member(receiver, key, optional)
+        self.lookup_member_local(receiver, key, hashed_hint)
     }
+
     fn initialize_instance(
         &mut self,
         class: usize,
@@ -206,12 +236,12 @@ impl Vm {
     ) -> Result<()> {
         ensure!(depth < 128, "class inheritance depth exceeded");
         self.object_id(&Value::object(class))?;
-        let ObjectKind::Class {
-            definition,
-            native_initializer,
-        } = self.objects[class].kind.clone()
-        else {
-            bail!("invalid class object")
+        let (definition, class_init) = match &self.objects[class].kind {
+            ObjectKind::Class {
+                definition,
+                initializer,
+            } => (Arc::clone(definition), initializer.clone()),
+            _ => bail!("invalid class object"),
         };
         let context = self.object_id(instance)?;
         self.objects[context].classes.push(definition.name.clone());
@@ -222,35 +252,50 @@ impl Vm {
             let base = self.object_id(&base)?;
             self.initialize_instance(base, instance, host, budget, depth + 1)?;
         }
-        if let Some(initializer) = native_initializer {
-            if initializer == "Date.@initialize" {
+        match class_init {
+            ClassInitializer::None => {}
+            ClassInitializer::BuiltinDate => {
                 self.objects[context].date = Some(0);
-            } else if initializer == "RandomGenerator.@initialize" {
+            }
+            ClassInitializer::BuiltinRandomGenerator => {
                 self.objects[context].random_generator = None;
-            } else {
-                host.call_with_context(self, &initializer, instance, &[], budget)?;
             }
-            self.objects[context].native_finalizers.push(format!(
-                "{}.@invalidate",
-                initializer
-                    .strip_suffix(".@initialize")
-                    .expect("native initializer suffix")
-            ));
+            ClassInitializer::Host(lifecycle) => {
+                host.call(
+                    self,
+                    crate::HostCall {
+                        tag: lifecycle.tag,
+                        name: &lifecycle.init,
+                        context: instance,
+                        args: &[],
+                        result_needed: false,
+                    },
+                    budget,
+                )?;
+                self.objects[context]
+                    .native_finalizers
+                    .push(NativeFinalizer {
+                        tag: lifecycle.tag,
+                        name: lifecycle.finalize,
+                    });
+            }
         }
-        for (key, mut value) in self.objects[class].members.clone() {
-            let flags = self.objects[class]
-                .member_flags
-                .get(&key)
-                .copied()
-                .unwrap_or(0);
-            if flags & crate::scripts_ex::STATIC != 0 {
-                continue;
+        // Unified COW class member installation: the base class attaches its
+        // cached non-static snapshot in O(1); derived classes overlay only
+        // their own members into `instance.members`.
+        let template = self.class_template(class);
+        if template.len() > 0 {
+            if self.objects[context].members.is_none() && self.objects[context].template.is_none() {
+                self.objects[context].template = Some(template);
+            } else {
+                for entry in template.iter_entries() {
+                    let mut value = entry.value.clone();
+                    if let Value::Object(object) = &mut value {
+                        object.set_context(Some(context));
+                    }
+                    self.set_member_key(context, entry.key.clone(), value, entry.flags)?;
+                }
             }
-            if let Value::Object(object) = &mut value {
-                object.context = Some(context);
-            }
-            self.set_member(instance, &Value::String(key.clone()), value)?;
-            self.objects[context].member_flags.insert(key, flags);
         }
         if let Some(initializer) = &definition.initializer {
             let mut frame = Frame::global();
@@ -259,6 +304,7 @@ impl Vm {
         }
         Ok(())
     }
+
     pub fn construct(
         &mut self,
         callee: &Value,
@@ -267,11 +313,20 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value> {
         let class = self.object_id(callee)?;
-        match self.objects[class].kind.clone() {
-            ObjectKind::Class { definition, .. } => {
+        let ctor_kind = match &self.objects[class].kind {
+            ObjectKind::Class { definition, .. } => Some(Ok(Arc::clone(definition))),
+            ObjectKind::Native(NativeTarget::Builtin(builtin))
+                if builtin.is_builtin_constructor() =>
+            {
+                Some(Err(()))
+            }
+            _ => None,
+        };
+        match ctor_kind {
+            Some(Ok(definition)) => {
                 let instance = self.allocate(ObjectKind::Instance)?;
                 self.initialize_instance(class, &instance, host, budget, 0)?;
-                let key: Vec<_> = definition.name.encode_utf16().collect();
+                let key = HashedKey::from_str(&definition.name);
                 if let Some(constructor) =
                     self.resolve_class_member(class, &key, host, budget, 0)?
                 {
@@ -279,14 +334,11 @@ impl Vm {
                 }
                 Ok(instance)
             }
-            ObjectKind::Native(name)
-                if ["Array", "Dictionary", "Exception", "RegExp"].contains(&name.as_str()) =>
-            {
-                self.invoke(callee, &Value::object(0), args, host, budget)
-            }
-            _ => bail!("TJS object is not a constructor"),
+            Some(Err(())) => self.invoke(callee, &Value::object(0), args, host, budget),
+            None => bail!("TJS object is not a constructor"),
         }
     }
+
     pub fn get_property(
         &mut self,
         receiver: &Value,
@@ -297,30 +349,20 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value> {
         Ok(self
-            .get_property_presence(receiver, key, optional, raw, host, budget)?
+            .get_property_hashed(receiver, key, None, optional, raw, host, budget)?
             .0)
     }
-    pub(crate) fn get_property_presence(
+
+    #[inline]
+    fn maybe_read_property(
         &mut self,
+        mut value: Value,
         receiver: &Value,
-        key: &Value,
-        optional: bool,
-        raw: bool,
         host: &mut impl Host,
         budget: &mut u64,
-    ) -> Result<(Value, bool)> {
-        let missing = self.missing_get(receiver, key, host, budget)?;
-        let handled = missing.is_some();
-        let mut value = if let Some(value) = missing {
-            value
-        } else {
-            self.resolve_member(receiver, key, optional, host, budget)?
-        };
-        let found = handled || !matches!(value, Value::Void) || self.has_member(receiver, key)?;
-        // IGNOREPROP preserves the stored closure and its original context.
-        if !raw
-            && let Value::Object(object) = &mut value
-            && let Some(id) = object.object
+    ) -> Result<Value> {
+        if let Value::Object(object) = &mut value
+            && let Some(id) = object.object()
             && self.objects.get(id).is_some_and(|o| {
                 matches!(
                     o.kind,
@@ -328,18 +370,62 @@ impl Vm {
                 )
             })
         {
-            if object.context.is_none() {
-                object.context = Some(match receiver {
+            if object.context().is_none() {
+                let ctx = match receiver {
                     Value::Object(reference) => {
-                        reference.context.unwrap_or(self.object_id(receiver)?)
+                        reference.context().unwrap_or(self.object_id(receiver)?)
                     }
                     _ => self.object_id(receiver)?,
-                });
+                };
+                object.set_context(Some(ctx));
             }
             value = self.read_property(&value, receiver, host, budget)?;
         }
-        Ok((value, found))
+        Ok(value)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_property_hashed(
+        &mut self,
+        receiver: &Value,
+        key: &Value,
+        hashed_hint: Option<&HashedKey>,
+        optional: bool,
+        raw: bool,
+        host: &mut impl Host,
+        budget: &mut u64,
+    ) -> Result<(Value, bool)> {
+        match self.lookup_member(receiver, key, hashed_hint, host, budget)? {
+            MemberLookup::Found(value) => {
+                let value = if raw {
+                    value
+                } else {
+                    self.maybe_read_property(value, receiver, host, budget)?
+                };
+                Ok((value, true))
+            }
+            MemberLookup::Missing { default_void } => {
+                if let Value::Object(reference) = receiver
+                    && let Some(id) = reference.object()
+                    && self.objects[id].call_missing
+                    && let Some(value) = self.call_missing(receiver, key, None, host, budget)?
+                {
+                    let value = if raw {
+                        value
+                    } else {
+                        self.maybe_read_property(value, receiver, host, budget)?
+                    };
+                    return Ok((value, true));
+                }
+                if default_void || optional {
+                    Ok((Value::Void, false))
+                } else {
+                    bail!("member not found: {}", key.text())
+                }
+            }
+        }
+    }
+
     pub fn set_property(
         &mut self,
         receiver: &Value,
@@ -351,6 +437,7 @@ impl Vm {
     ) -> Result<()> {
         self.set_property_flags(receiver, key, value, raw, 0, host, budget)
     }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn set_property_flags(
         &mut self,
@@ -362,37 +449,78 @@ impl Vm {
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<()> {
+        self.set_property_hashed(receiver, key, None, value, raw, flags, host, budget)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_property_hashed(
+        &mut self,
+        receiver: &Value,
+        key: &Value,
+        hashed_hint: Option<&HashedKey>,
+        value: Value,
+        raw: bool,
+        flags: u32,
+        host: &mut impl Host,
+        budget: &mut u64,
+    ) -> Result<()> {
         let id = self.object_id(receiver)?;
-        let units = match key {
-            Value::String(s) => s.clone(),
-            _ => key.text().encode_utf16().collect(),
-        };
-        if self.missing_candidate(receiver, key, host, budget)?
-            && self
-                .call_missing(receiver, key, Some(value.clone()), host, budget)?
-                .is_some()
+        // Fast path: Array numeric write skips string conversion and missing check.
+        if matches!(self.objects[id].kind, ObjectKind::Array(_))
+            && crate::dispatch::index(key).is_some()
         {
-            return Ok(());
+            return self.set_member(receiver, key, value);
         }
-        self.objects[id].member_flags.insert(units.clone(), flags);
-        if !raw {
-            let existing = self.resolve_member(receiver, key, true, host, budget)?;
-            if let Value::Object(object) = &existing
-                && let Some(id) = object.object
-                && self.objects.get(id).is_some_and(|o| {
-                    matches!(
-                        o.kind,
-                        ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                    )
-                })
-            {
-                return self.write_property(&existing, receiver, value, host, budget);
+        let owned_key;
+        let hashed = if let Some(h) = hashed_hint {
+            h
+        } else {
+            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+            &owned_key
+        };
+        match self.lookup_member(receiver, key, Some(hashed), host, budget)? {
+            MemberLookup::Found(existing) => {
+                if !raw
+                    && let Value::Object(object) = &existing
+                    && let Some(prop_id) = object.object()
+                    && self.objects.get(prop_id).is_some_and(|o| {
+                        matches!(
+                            o.kind,
+                            ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
+                        )
+                    })
+                {
+                    if let Some(table) = self.objects[id].members.as_deref_mut()
+                        && table.set_flags(hashed, flags)
+                    {
+                        self.objects[id].class_template_cache = None;
+                    } else if self.objects[id]
+                        .template
+                        .as_ref()
+                        .is_some_and(|t| t.flags(hashed) != flags)
+                    {
+                        self.materialize_template(id);
+                        if let Some(table) = self.objects[id].members.as_deref_mut() {
+                            table.set_flags(hashed, flags);
+                        }
+                    }
+                    return self.write_property(&existing, receiver, value, host, budget);
+                }
+                self.set_member_key(id, hashed.clone(), value, flags)
+            }
+            MemberLookup::Missing { .. } => {
+                if self.objects[id].call_missing
+                    && self
+                        .call_missing(receiver, key, Some(value.clone()), host, budget)?
+                        .is_some()
+                {
+                    return Ok(());
+                }
+                self.set_member_key(id, hashed.clone(), value, flags)
             }
         }
-        self.set_member(receiver, key, value)?;
-        self.objects[id].member_flags.insert(units, flags);
-        Ok(())
     }
+
     pub(crate) fn read_property(
         &mut self,
         value: &Value,
@@ -401,27 +529,27 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Value> {
         let id = self.object_id(value)?;
-        if let ObjectKind::VariantProperty(value) = &self.objects[id].kind {
-            return Ok(value.clone());
-        }
-        let ObjectKind::Property { getter, .. } = self.objects[id].kind.clone() else {
-            bail!("TJS object is not a property")
+        let getter = match &self.objects[id].kind {
+            ObjectKind::VariantProperty(v) => return Ok(v.clone()),
+            ObjectKind::Property { getter, .. } => getter.clone(),
+            _ => bail!("TJS object is not a property"),
         };
         let getter = getter.context("property has no getter")?;
         let Value::Object(reference) = value else {
             unreachable!()
         };
         let context = reference
-            .context
+            .context()
             .map(Value::object)
             .unwrap_or_else(|| match receiver {
-                Value::Object(reference) if reference.context.is_some() => {
-                    Value::object(reference.context.unwrap())
+                Value::Object(reference) if reference.context().is_some() => {
+                    Value::object(reference.context().unwrap())
                 }
                 _ => receiver.clone(),
             });
         self.invoke(&getter, &context, &[], host, budget)
     }
+
     pub(crate) fn write_property(
         &mut self,
         property: &Value,
@@ -431,23 +559,24 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<()> {
         let id = self.object_id(property)?;
-        if let ObjectKind::VariantProperty(current) = &mut self.objects[id].kind {
-            *current = value;
-            return Ok(());
-        }
-        let ObjectKind::Property { setter, .. } = self.objects[id].kind.clone() else {
-            bail!("TJS object is not a property")
+        let setter = match &mut self.objects[id].kind {
+            ObjectKind::VariantProperty(current) => {
+                *current = value;
+                return Ok(());
+            }
+            ObjectKind::Property { setter, .. } => setter.clone(),
+            _ => bail!("TJS object is not a property"),
         };
         let setter = setter.context("property has no setter")?;
         let Value::Object(reference) = property else {
             unreachable!()
         };
         let context = reference
-            .context
+            .context()
             .map(Value::object)
             .unwrap_or_else(|| match receiver {
-                Value::Object(reference) if reference.context.is_some() => {
-                    Value::object(reference.context.unwrap())
+                Value::Object(reference) if reference.context().is_some() => {
+                    Value::object(reference.context().unwrap())
                 }
                 _ => receiver.clone(),
             });

@@ -3,23 +3,16 @@ use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("CSVParser")?;
-    for method in [
-        "CSVParser",
-        "init",
-        "initStorage",
-        "getNextLine",
-        "parse",
-        "parseStorage",
-    ] {
-        vm.register_native(&format!("CSVParser.{method}"))?;
-    }
-    vm.register_native_property(
-        &class,
-        "currentLineNumber",
-        Some("CSVParser.currentLineNumber"),
-        None,
-    )?;
+    vm.register_class("CSVParser", crate::NativeDomain::CsvParser.tag())?
+        .methods(&[
+            "CSVParser",
+            "init",
+            "initStorage",
+            "getNextLine",
+            "parse",
+            "parseStorage",
+        ])?
+        .property("currentLineNumber", Some("currentLineNumber"), None)?;
     Ok(())
 }
 
@@ -190,7 +183,7 @@ impl Parser {
                     i += 1;
                 }
             }
-            fields.push(Value::String(field));
+            fields.push(Value::from_utf16(field));
             if i >= line.len() {
                 break;
             }
@@ -201,7 +194,7 @@ impl Parser {
 }
 pub(crate) fn units(value: &Value) -> Vec<u16> {
     if let Value::String(value) = value {
-        value.clone()
+        value.to_vec()
     } else {
         value.text().encode_utf16().collect()
     }
@@ -227,7 +220,7 @@ impl crate::Services {
             anyhow::bail!("CSVParser requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("CSVParser requires a non-null context")?;
         if name == "@initialize" {
             self.csv_parsers.entry(id).or_default();
@@ -289,7 +282,7 @@ impl crate::Services {
             // The plugin keeps AsObject(), then calls it with the target. An
             // existing bound context on the stored closure is discarded.
             if let Value::Object(reference) = &mut method {
-                reference.context = None;
+                reference.set_context(None);
             }
             if !matches!(method, Value::Void) {
                 // A callback can invalidate this parser and release its native

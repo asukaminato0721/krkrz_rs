@@ -7,56 +7,15 @@ impl Vm {
         let Value::Object(reference) = value else {
             bail!("Scripts.setCallMissing requires an object");
         };
-        if reference.object.is_some() {
+        if reference.object().is_some() {
             let id = self.object_id(value)?;
             self.objects[id].call_missing = true;
         }
         Ok(())
     }
 
-    pub(crate) fn missing_candidate(
-        &mut self,
-        receiver: &Value,
-        key: &Value,
-        host: &mut impl Host,
-        budget: &mut u64,
-    ) -> Result<bool> {
-        let Value::Object(reference) = receiver else {
-            return Ok(false);
-        };
-        let Some(id) = reference.object else {
-            return Ok(false);
-        };
-        let object = &self.objects[self.object_id(receiver)?];
-        if !object.call_missing || object.processing_missing || self.has_member(receiver, key)? {
-            return Ok(false);
-        }
-        // Array's numeric dispatch precedes its custom named-member dispatch.
-        if matches!(self.objects[id].kind, ObjectKind::Array(_))
-            && crate::dispatch::index(key).is_some()
-        {
-            return Ok(false);
-        }
-        Ok(matches!(
-            self.resolve_member(receiver, key, true, host, budget)?,
-            Value::Void
-        ))
-    }
-
-    pub(crate) fn missing_get(
-        &mut self,
-        receiver: &Value,
-        key: &Value,
-        host: &mut impl Host,
-        budget: &mut u64,
-    ) -> Result<Option<Value>> {
-        if self.missing_candidate(receiver, key, host, budget)? {
-            self.call_missing(receiver, key, None, host, budget)
-        } else {
-            Ok(None)
-        }
-    }
-
+    /// Invoke `receiver.missing(setting, key, &cell)` when `receiver` opts in.
+    /// Callers only invoke this after confirming the member is absent.
     pub(crate) fn call_missing(
         &mut self,
         receiver: &Value,
@@ -66,6 +25,15 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<Option<Value>> {
         let id = self.object_id(receiver)?;
+        if !self.objects[id].call_missing || self.objects[id].processing_missing {
+            return Ok(None);
+        }
+        // Array's numeric dispatch precedes its custom named-member dispatch.
+        if matches!(self.objects[id].kind, ObjectKind::Array(_))
+            && crate::dispatch::index(key).is_some()
+        {
+            return Ok(None);
+        }
         self.objects[id].processing_missing = true;
         let result = (|| {
             let function = self.get_property(
@@ -92,7 +60,7 @@ impl Vm {
                 &Value::object(id),
                 &[
                     Value::Integer(setting.into()),
-                    key.unary("string")?,
+                    Value::String(key.to_tjs_string()?),
                     cell.clone(),
                 ],
                 host,

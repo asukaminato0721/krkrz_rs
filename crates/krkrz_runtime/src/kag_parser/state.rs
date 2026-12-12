@@ -92,7 +92,7 @@ fn save_position(vm: &mut Vm, dict: &Value, position: &Position) -> Result<()> {
         vm,
         dict,
         "lineBuffer",
-        Value::String(position.buffer.clone().unwrap_or_default()),
+        Value::from_utf16(position.buffer.clone().unwrap_or_default()),
     )?;
     set(
         vm,
@@ -126,7 +126,7 @@ impl Parser {
                 ("storage", Value::string(&call.storage)),
                 ("label", Value::string(&call.label)),
                 ("offset", Value::Integer(call.position.line as i64)),
-                ("orgLineStr", Value::String(call.original_line.clone())),
+                ("orgLineStr", Value::from_utf16(call.original_line.as_slice())),
                 ("pos", Value::Integer(call.position.pos as i64)),
                 ("macroArgStackBase", Value::Integer(call.macro_base as i64)),
                 (

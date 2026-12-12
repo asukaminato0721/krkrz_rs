@@ -2,7 +2,7 @@ use krkrz_tjs::{Value, Vm, VmAbort, compile};
 
 fn run(input: Vec<u16>, source: &str, mut budget: u64) -> anyhow::Result<Value> {
     let mut vm = Vm::default();
-    vm.globals.insert("input".into(), Value::String(input));
+    vm.set_global("input", Value::from_utf16(input));
     vm.execute(&compile("escape-test", source)?, &mut (), &mut budget)
 }
 
@@ -38,7 +38,7 @@ fn hex_digit_runs_are_unambiguous_and_round_trip_through_eval() {
     let program = compile("round-trip", &format!("return \"{}\";", escaped.text())).unwrap();
     assert_eq!(
         Vm::default().execute(&program, &mut (), &mut 1000).unwrap(),
-        Value::String(input)
+        Value::from_utf16(input)
     );
 }
 
@@ -47,7 +47,7 @@ fn preserves_utf16_units_stops_at_nul_and_ignores_extra_arguments() {
     let input = vec![0x65e5, 0xd800, 0xdc00, 0xdfff, 0, 65];
     assert_eq!(
         run(input.clone(), "return input.escape(123);", 1000).unwrap(),
-        Value::String(input[..4].to_vec())
+        Value::from_utf16(input[..4].to_vec())
     );
     assert_eq!(
         run(vec![10], "var f=input.escape;return f();", 1000).unwrap(),

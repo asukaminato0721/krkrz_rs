@@ -1,8 +1,8 @@
-use crate::{Value, Vm, object::ObjectKind};
+use crate::{Value, Vm};
 use anyhow::{Result, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize)]
 pub enum Literal {
     Value(Value),
     Array(Vec<Literal>),
@@ -13,7 +13,7 @@ impl Literal {
         ensure!(depth < 128, "constant literal nesting exceeds limit");
         match self {
             Self::Value(Value::Object(reference)) => ensure!(
-                reference.object.is_none() && reference.context.is_none(),
+                reference.object().is_none() && reference.context().is_none(),
                 "object handle in constant literal"
             ),
             Self::Array(items) => {
@@ -53,7 +53,7 @@ impl Vm {
                     .iter()
                     .map(|item| self.materialize_literal(item, budget))
                     .collect::<Result<Vec<_>>>()?;
-                self.allocate(ObjectKind::Array(items))
+                self.new_array(items)
             }
             Literal::Dictionary(items) => {
                 let result = self.new_dictionary()?;

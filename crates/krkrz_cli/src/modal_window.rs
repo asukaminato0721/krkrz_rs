@@ -336,9 +336,9 @@ mod tests {
         };
         validate(&frame).unwrap();
         let image = color_image(&frame);
-        assert_eq!(image.size, [3, 1]);
+        assert_eq!(image.resolution(), [3, 1]);
         assert_eq!(
-            image.pixels,
+            image.pixels(),
             [
                 egui::Color32::from_rgb(240, 240, 240),
                 egui::Color32::from_rgb(120, 100, 80),

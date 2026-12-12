@@ -34,43 +34,37 @@ impl Default for Player {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.new_native_class("AlphaMovie", "AlphaMovie.@initialize")?;
-    for method in [
-        "AlphaMovie",
-        "finalize",
-        "open",
-        "clear",
-        "showNextImage",
-        "isPlaying",
-        "play",
-        "stop",
-        "setPosition",
-        "setNextMovieFile",
-    ] {
-        vm.register_native_method(&class, method, &format!("AlphaMovie.{method}"))?;
-    }
-    for property in [
-        "numOfFrame",
-        "frame",
-        "loop",
-        "nextLoop",
-        "preloadSamples",
-        "screenWidth",
-        "screenHeight",
-        "FPSScale",
-        "FPSRate",
-    ] {
-        let writable = matches!(property, "frame" | "loop" | "nextLoop" | "preloadSamples");
-        vm.register_native_property(
-            &class,
-            property,
-            Some(&format!("AlphaMovie.get:{property}")),
-            writable
-                .then(|| format!("AlphaMovie.set:{property}"))
-                .as_deref(),
+    let class = {
+        let mut binding = vm.new_class(
+            "AlphaMovie",
+            crate::NativeDomain::AlphaMovie.tag(),
+            "@initialize",
+            "@invalidate",
         )?;
-    }
-    vm.globals.insert("AlphaMovie".into(), class);
+        binding
+            .methods(&[
+                "AlphaMovie",
+                "finalize",
+                "open",
+                "clear",
+                "showNextImage",
+                "isPlaying",
+                "play",
+                "stop",
+                "setPosition",
+                "setNextMovieFile",
+            ])?
+            .rw_properties(&["frame", "loop", "nextLoop", "preloadSamples"])?
+            .ro_properties(&[
+                "numOfFrame",
+                "screenWidth",
+                "screenHeight",
+                "FPSScale",
+                "FPSRate",
+            ])?;
+        binding.value()
+    };
+    vm.set_global("AlphaMovie", class);
     Ok(())
 }
 impl Services {
@@ -85,7 +79,7 @@ impl Services {
             anyhow::bail!("AlphaMovie requires an object context");
         };
         let id = reference
-            .object
+            .object()
             .context("AlphaMovie requires a non-null context")?;
         if operation == "@initialize" {
             self.alpha_movies.entry(id).or_default();
@@ -127,7 +121,7 @@ impl Services {
                 anyhow::bail!("AlphaMovie.showNextImage requires a Layer");
             };
             let target = target
-                .object
+                .object()
                 .context("AlphaMovie.showNextImage requires a non-null Layer")?;
             ensure!(
                 self.layers.contains_key(&target),

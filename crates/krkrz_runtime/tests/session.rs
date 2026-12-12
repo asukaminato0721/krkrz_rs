@@ -236,7 +236,7 @@ fn preprocessor_state_persists_across_script_calls_but_is_not_runtime_globals() 
     .unwrap();
     let mut session = Session::open(dir.path(), Some(saves.path()), None, 1000).unwrap();
     assert_eq!(session.startup().unwrap(), Value::Integer(7));
-    assert!(!session.vm.globals.contains_key("SLICE"));
+    assert!(!session.vm.has_global("SLICE"));
 }
 
 #[test]
@@ -258,7 +258,7 @@ fn scripts_use_explicit_context_and_preserve_source_locations() {
     let mut session = Session::open(dir.path(), Some(saves.path()), None, 10_000).unwrap();
     session.services.trace_enabled = true;
     assert_eq!(session.startup().unwrap(), Value::Integer(14));
-    assert!(!session.vm.globals.contains_key("y"));
+    assert!(!session.vm.has_global("y"));
     assert!(
         session
             .services

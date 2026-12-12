@@ -7,21 +7,27 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug)]
 pub struct Preprocessor {
     values: BTreeMap<String, i32>,
+    version: u64,
 }
 impl Default for Preprocessor {
     fn default() -> Self {
         // TJS2 2.4.28, the requested target version. Host flags are registered by the host.
         Self {
             values: BTreeMap::from([("version".into(), 0x0204001c)]),
+            version: 0,
         }
     }
 }
 impl Preprocessor {
+    pub fn version(&self) -> u64 {
+        self.version
+    }
     pub fn get(&self, name: &str) -> i32 {
         self.values.get(name).copied().unwrap_or(0)
     }
     pub fn set(&mut self, name: impl Into<String>, value: i32) {
         self.values.insert(name.into(), value);
+        self.version = self.version.wrapping_add(1);
     }
     pub fn evaluate(&mut self, source: &str) -> Result<i32> {
         ensure!(

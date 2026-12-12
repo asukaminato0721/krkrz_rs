@@ -2,7 +2,7 @@
 //! date-string grammar. Based on upstream tjsDate.cpp and syntax/tjsdate.y.
 use crate::{Host, Value, Vm};
 use anyhow::{Context, Result, bail, ensure};
-use jiff::{SignedDuration, Timestamp, Zoned, civil::DateTime, tz::TimeZone};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::DateTime, tz::TimeZone};
 
 fn calendar(parts: [i32; 6]) -> Result<DateTime> {
     let [year, month, day, hour, minute, second] = parts.map(i64::from);
@@ -25,14 +25,14 @@ fn standard_offset_in(zone: &TimeZone, year: i16) -> Result<i32> {
     let mut offsets = Vec::new();
     for month in [1, 7] {
         let date = DateTime::new(year, month, 15, 12, 0, 0, 0)?;
-        offsets.push(zone.to_zoned(date)?.offset().seconds());
+        offsets.push(zone.to_zoned_datetime(date)?.offset().seconds());
     }
     Ok(*offsets.iter().min().unwrap())
 }
-fn local(seconds: i64) -> Result<Zoned> {
+fn local(seconds: i64) -> Result<ZonedDateTime> {
     Ok(Timestamp::from_second(seconds)
         .context("invalid Date timestamp")?
-        .to_zoned(TimeZone::system()))
+        .to_zoned_datetime(TimeZone::system()))
 }
 fn utc_seconds(date: DateTime) -> Result<i64> {
     Ok(TimeZone::UTC.to_timestamp(date)?.as_second())
@@ -46,7 +46,19 @@ fn normalize(parts: [i32; 6], daylight: i32) -> Result<i64> {
 
 impl Vm {
     pub(crate) fn register_date(&mut self) -> Result<()> {
-        let class = self.register_native_class("Date")?;
+        let class = self.define_class(std::sync::Arc::new(crate::Class {
+            name: "Date".into(),
+            bases: vec![],
+            methods: vec![],
+            properties: vec![],
+            initializer: None,
+        }))?;
+        let class_id = self.object_id(&class)?;
+        if let crate::object::ObjectKind::Class { initializer, .. } = &mut self.objects[class_id].kind
+        {
+            *initializer = crate::object::ClassInitializer::BuiltinDate;
+        }
+        self.set_global("Date", class);
         for method in [
             "Date",
             "finalize",
@@ -68,7 +80,7 @@ impl Vm {
             "parse",
             "getTimezoneOffset",
         ] {
-            self.register_native_method(&class, method, &format!("Date.{method}"))?;
+            self.register_builtin(class_id, method, crate::object::BuiltinFn::Date(method), 0, false)?;
         }
         Ok(())
     }

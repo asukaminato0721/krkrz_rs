@@ -51,97 +51,71 @@ impl Default for Video {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("VideoOverlay")?;
-    for name in [
-        "VideoOverlay",
-        "finalize",
-        "open",
-        "play",
-        "stop",
-        "close",
-        "setPos",
-        "setSize",
-        "setBounds",
-        "pause",
-        "rewind",
-        "prepare",
-        "setSegmentLoop",
-        "cancelSegmentLoop",
-        "setPeriodEvent",
-        "cancelPeriodEvent",
-        "selectAudioStream",
-        "setMixingLayer",
-        "resetMixingLayer",
-        "onStatusChanged",
-        "onCallbackCommand",
-        "onPeriod",
-        "onFrameUpdate",
-    ] {
-        vm.register_native(&format!("VideoOverlay.{name}"))?;
-    }
-    for name in [
-        "position",
-        "left",
-        "top",
-        "width",
-        "height",
-        "originalWidth",
-        "originalHeight",
-        "visible",
-        "loop",
-        "frame",
-        "fps",
-        "numberOfFrame",
-        "totalTime",
-        "layer1",
-        "layer2",
-        "mode",
-        "playRate",
-        "segmentLoopStartFrame",
-        "segmentLoopEndFrame",
-        "periodEventFrame",
-        "audioBalance",
-        "audioVolume",
-        "numberOfAudioStream",
-        "enabledAudioStream",
-        "numberOfVideoStream",
-        "enabledVideoStream",
-        "mixingMovieAlpha",
-        "mixingMovieBGColor",
-    ] {
-        let readonly = matches!(
-            name,
-            "originalWidth"
-                | "originalHeight"
-                | "fps"
-                | "numberOfFrame"
-                | "totalTime"
-                | "segmentLoopStartFrame"
-                | "segmentLoopEndFrame"
-                | "numberOfAudioStream"
-                | "numberOfVideoStream"
-        );
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("VideoOverlay.get:{name}")),
-            (!readonly)
-                .then(|| format!("VideoOverlay.set:{name}"))
-                .as_deref(),
-        )?;
-    }
+    let mut binding =
+        vm.register_class("VideoOverlay", crate::NativeDomain::VideoOverlay.tag())?;
+    binding
+        .methods(&[
+            "VideoOverlay",
+            "finalize",
+            "open",
+            "play",
+            "stop",
+            "close",
+            "setPos",
+            "setSize",
+            "setBounds",
+            "pause",
+            "rewind",
+            "prepare",
+            "setSegmentLoop",
+            "cancelSegmentLoop",
+            "setPeriodEvent",
+            "cancelPeriodEvent",
+            "selectAudioStream",
+            "setMixingLayer",
+            "resetMixingLayer",
+            "onStatusChanged",
+            "onCallbackCommand",
+            "onPeriod",
+            "onFrameUpdate",
+        ])?
+        .rw_properties(&[
+            "position",
+            "left",
+            "top",
+            "width",
+            "height",
+            "visible",
+            "loop",
+            "frame",
+            "layer1",
+            "layer2",
+            "mode",
+            "playRate",
+            "periodEventFrame",
+            "audioBalance",
+            "audioVolume",
+            "enabledAudioStream",
+            "enabledVideoStream",
+            "mixingMovieAlpha",
+            "mixingMovieBGColor",
+        ])?
+        .ro_properties(&[
+            "originalWidth",
+            "originalHeight",
+            "fps",
+            "numberOfFrame",
+            "totalTime",
+            "segmentLoopStartFrame",
+            "segmentLoopEndFrame",
+            "numberOfAudioStream",
+            "numberOfVideoStream",
+        ])?;
     for kind in ["contrast", "brightness", "hue", "saturation"] {
-        for suffix in ["", "RangeMin", "RangeMax", "DefaultValue", "StepSize"] {
+        binding.property(kind, Some(&format!("get:{kind}")), Some(&format!("set:{kind}")))?;
+        for suffix in ["RangeMin", "RangeMax", "DefaultValue", "StepSize"] {
             let name = format!("{kind}{suffix}");
-            vm.register_native_property(
-                &class,
-                &name,
-                Some(&format!("VideoOverlay.get:{name}")),
-                suffix
-                    .is_empty()
-                    .then(|| format!("VideoOverlay.set:{name}"))
-                    .as_deref(),
-            )?;
+            binding.property(&name, Some(&format!("get:{name}")), None)?;
         }
     }
     Ok(())
@@ -159,7 +133,7 @@ impl Services {
             anyhow::bail!("VideoOverlay requires an object context")
         };
         let id = reference
-            .object
+            .object()
             .context("VideoOverlay requires a non-null context")?;
         if operation == "@initialize" {
             self.videos.entry(id).or_default();
@@ -185,7 +159,7 @@ impl Services {
             };
             ensure!(
                 window
-                    .object
+                    .object()
                     .is_some_and(|id| self.windows.contains_key(&id)),
                 "VideoOverlay requires a Window owner"
             );
@@ -207,7 +181,7 @@ impl Services {
             };
             ensure!(
                 window
-                    .object
+                    .object()
                     .is_some_and(|id| self.windows.contains_key(&id)),
                 "VideoOverlay owner window is missing"
             );
@@ -249,14 +223,7 @@ impl Services {
             );
             let event = vm.new_dictionary()?;
             vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-            vm.set_member(
-                &event,
-                &Value::string("target"),
-                Value::Object(krkrz_tjs::ObjectRef {
-                    object: Some(id),
-                    context: Some(id),
-                }),
-            )?;
+            vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
             for (name, value) in names.iter().zip(args) {
                 vm.set_member(&event, &Value::string(name), value.clone())?;
             }
@@ -289,7 +256,7 @@ impl Services {
             };
             ensure!(
                 reference
-                    .object
+                    .object()
                     .is_none_or(|id| self.layers.contains_key(&id)),
                 "video target must be a Layer or null"
             );
@@ -343,7 +310,7 @@ impl Services {
                     let layer = &video.layers[usize::from(name.ends_with('2'))];
                     if let Value::Object(reference) = layer
                         && reference
-                            .object
+                            .object()
                             .is_some_and(|id| !self.layers.contains_key(&id))
                     {
                         Value::NULL
@@ -508,7 +475,7 @@ impl Video {
     pub(crate) fn overlay(&self, window: usize) -> Option<(&krkrz_assets::media::Image, [i32; 4])> {
         if self.mode == 1
             || !self.visible
-            || !matches!(&self.owner, Value::Object(reference) if reference.object == Some(window))
+            || !matches!(&self.owner, Value::Object(reference) if reference.object() == Some(window))
         {
             return None;
         }
@@ -669,7 +636,7 @@ impl Services {
         };
         for value in &video.layers {
             if let Value::Object(reference) = value
-                && let Some(target) = reference.object.filter(|id| self.layers.contains_key(id))
+                && let Some(target) = reference.object().filter(|id| self.layers.contains_key(id))
             {
                 let available = crate::layer::image_available(&self.layers, target);
                 self.layers

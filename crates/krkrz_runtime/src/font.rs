@@ -26,39 +26,30 @@ impl Default for Font {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.register_native_class("Font")?;
-    for method in [
-        "Font",
-        "finalize",
-        "getTextWidth",
-        "getTextHeight",
-        "getEscWidthX",
-        "getEscWidthY",
-        "getEscHeightX",
-        "getEscHeightY",
-        "getList",
-        "getGlyphDrawRect",
-        "mapPrerenderedFont",
-        "unmapPrerenderedFont",
-    ] {
-        vm.register_native_method(&class, method, &format!("Font.{method}"))?;
-    }
-    for key in [
-        "face",
-        "height",
-        "angle",
-        "bold",
-        "italic",
-        "underline",
-        "strikeout",
-    ] {
-        vm.register_native_property(
-            &class,
-            key,
-            Some(&format!("Font.get:{key}")),
-            Some(&format!("Font.set:{key}")),
-        )?;
-    }
+    vm.register_class("Font", crate::NativeDomain::Font.tag())?
+        .methods(&[
+            "Font",
+            "finalize",
+            "getTextWidth",
+            "getTextHeight",
+            "getEscWidthX",
+            "getEscWidthY",
+            "getEscHeightX",
+            "getEscHeightY",
+            "getList",
+            "getGlyphDrawRect",
+            "mapPrerenderedFont",
+            "unmapPrerenderedFont",
+        ])?
+        .rw_properties(&[
+            "face",
+            "height",
+            "angle",
+            "bold",
+            "italic",
+            "underline",
+            "strikeout",
+        ])?;
     Ok(())
 }
 impl Services {

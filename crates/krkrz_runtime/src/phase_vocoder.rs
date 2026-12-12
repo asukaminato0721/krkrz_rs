@@ -27,22 +27,25 @@ impl Default for Config {
 pub(crate) type Settings = Rc<Cell<Config>>;
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let class = vm.new_native_class("PhaseVocoder", "PhaseVocoder.@initialize")?;
-    for name in ["PhaseVocoder", "finalize"] {
-        vm.register_native_method(&class, name, &format!("PhaseVocoder.{name}"))?;
-    }
-    for name in ["window", "overlap", "pitch", "time", "interface"] {
-        vm.register_native_property(
-            &class,
-            name,
-            Some(&format!("PhaseVocoder.get:{name}")),
-            (name != "interface")
-                .then(|| format!("PhaseVocoder.set:{name}"))
-                .as_deref(),
+    let class = {
+        let mut binding = vm.new_class(
+            "PhaseVocoder",
+            crate::NativeDomain::PhaseVocoder.tag(),
+            "@initialize",
+            "@invalidate",
         )?;
-    }
-    let sound = vm.globals["WaveSoundBuffer"].clone();
-    vm.register_native_static_value(&sound, "PhaseVocoder", class)
+        binding
+            .methods(&["PhaseVocoder", "finalize"])?
+            .rw_properties(&["window", "overlap", "pitch", "time"])?
+            .ro_properties(&["interface"])?;
+        binding.value()
+    };
+    let sound = vm
+        .global("WaveSoundBuffer")
+        .expect("WaveSoundBuffer class is missing");
+    vm.bind_native(&sound, crate::NativeDomain::WaveSoundBuffer.tag())?
+        .static_value("PhaseVocoder", class)?;
+    Ok(())
 }
 
 impl Services {
@@ -69,7 +72,7 @@ impl Services {
             anyhow::bail!("PhaseVocoder requires an object context")
         };
         let id = reference
-            .object
+            .object()
             .context("PhaseVocoder requires a non-null context")?;
         if op == "@initialize" {
             self.vocoders

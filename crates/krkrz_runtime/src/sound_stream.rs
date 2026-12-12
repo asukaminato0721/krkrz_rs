@@ -203,7 +203,7 @@ impl Session {
         let Value::Object(reference) = value else {
             anyhow::bail!("sound must be an object");
         };
-        let id = reference.object.context("sound must not be null")?;
+        let id = reference.object().context("sound must not be null")?;
         let sound = self
             .services
             .sounds

@@ -2,7 +2,7 @@
 use crate::Services;
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::media::Image;
-use krkrz_tjs::{ObjectRef, Value, Vm, unsupported};
+use krkrz_tjs::{Value, Vm, unsupported};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -156,34 +156,30 @@ impl Default for Layer {
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    crate::plugins::declare_class(vm, "Layer")?;
-    let class = vm.globals["Layer"].clone();
-    for key in [
-        "children",
-        "window",
-        "isPrimary",
-        "font",
-        "focused",
-        "nodeFocusable",
-        "nodeEnabled",
-        "nextFocusable",
-        "prevFocusable",
-    ] {
-        vm.register_native_property(&class, key, Some(&format!("Layer.get:{key}")), None)?;
-    }
+    crate::plugins::declare_class(vm, "Layer", Some(crate::NativeDomain::Layer))?;
+    let class = vm.global("Layer").expect("Layer class is missing");
+    vm.bind_native(&class, crate::NativeDomain::Layer.tag())?
+        .ro_properties(&[
+            "children",
+            "window",
+            "isPrimary",
+            "font",
+            "focused",
+            "nodeFocusable",
+            "nodeEnabled",
+            "nextFocusable",
+            "prevFocusable",
+        ])?;
     Ok(())
 }
 pub(crate) fn object(value: &Value) -> Result<Option<usize>> {
     let Value::Object(reference) = value else {
         anyhow::bail!("expected an Object");
     };
-    Ok(reference.object)
+    Ok(reference.object())
 }
 fn bound(id: usize) -> Value {
-    Value::Object(ObjectRef {
-        object: Some(id),
-        context: Some(id),
-    })
+    Value::bound_object(id)
 }
 fn int(value: &Value) -> Result<i32> {
     Ok(value.integer()? as i32)
@@ -1056,7 +1052,7 @@ impl Services {
                 if let Some(font) = &self.layers[&id].font {
                     return Ok(font.clone());
                 }
-                let class = vm.globals["Font"].clone();
+                let class = vm.global("Font").expect("Font class is missing");
                 let font = vm.construct(&class, &[], self, budget)?;
                 self.layers
                     .get_mut(&id)
