@@ -35,7 +35,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
 }
 fn id(value: &Value) -> Result<usize> {
     if let Value::Object(r) = value {
-        return r.object().context("AsyncTrigger requires a non-null context");
+        return r
+            .object()
+            .context("AsyncTrigger requires a non-null context");
     }
     anyhow::bail!("AsyncTrigger requires an object context")
 }

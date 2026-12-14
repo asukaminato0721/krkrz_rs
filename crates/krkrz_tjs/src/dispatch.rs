@@ -100,7 +100,9 @@ impl Vm {
                     bytes[idx as usize].into(),
                 )));
             }
-            return Ok(MemberLookup::Missing { default_void: false });
+            return Ok(MemberLookup::Missing {
+                default_void: false,
+            });
         }
 
         if let Value::String(s) = receiver {
@@ -124,7 +126,9 @@ impl Vm {
                 })?;
                 return Ok(MemberLookup::Found(bound));
             }
-            return Ok(MemberLookup::Missing { default_void: false });
+            return Ok(MemberLookup::Missing {
+                default_void: false,
+            });
         }
 
         let id = self.object_id(receiver)?;
@@ -188,7 +192,8 @@ impl Vm {
             ObjectKind::Array(items) => {
                 if let Some(i) = index(key) {
                     return Ok(
-                        if let Some(val) = array_index(i, items.len()).and_then(|pos| items.get(pos))
+                        if let Some(val) =
+                            array_index(i, items.len()).and_then(|pos| items.get(pos))
                         {
                             MemberLookup::Found(val.clone())
                         } else {
@@ -230,7 +235,9 @@ impl Vm {
             ObjectKind::Dictionary => return Ok(MemberLookup::Missing { default_void: true }),
             _ => {}
         }
-        Ok(MemberLookup::Missing { default_void: false })
+        Ok(MemberLookup::Missing {
+            default_void: false,
+        })
     }
 
     pub fn get_member(&mut self, receiver: &Value, key: &Value, optional: bool) -> Result<Value> {
@@ -254,8 +261,13 @@ impl Vm {
             return Ok(array_index(i, items.len()).is_some_and(|pos| pos < items.len()));
         }
         let hashed = HashedKey::from_tjs_string(key.to_tjs_string()?);
-        if object.members_ref().is_some_and(|t| t.contains_key(&hashed))
-            || object.template.as_ref().is_some_and(|t| t.contains_key(&hashed))
+        if object
+            .members_ref()
+            .is_some_and(|t| t.contains_key(&hashed))
+            || object
+                .template
+                .as_ref()
+                .is_some_and(|t| t.contains_key(&hashed))
         {
             return Ok(true);
         }
@@ -322,13 +334,13 @@ impl Vm {
         if let ObjectKind::Array(items) = &mut self.objects[id].kind
             && let Some(idx) = index(key)
         {
-            let removed = if let Some(pos) = array_index(idx, items.len()).filter(|i| *i < items.len())
-            {
-                items.remove(pos);
-                true
-            } else {
-                false
-            };
+            let removed =
+                if let Some(pos) = array_index(idx, items.len()).filter(|i| *i < items.len()) {
+                    items.remove(pos);
+                    true
+                } else {
+                    false
+                };
             return Ok(Value::Integer(i64::from(removed)));
         }
         let hashed = HashedKey::from_tjs_string(key.to_tjs_string()?);
@@ -765,9 +777,9 @@ impl Vm {
                     .ok_or_else(|| unsupported("String.repeat execution budget exceeded"))?;
                 Ok(Value::from_utf16(s.repeat(count as usize)))
             }
-            StringMethod::Reverse => {
-                Ok(Value::from_utf16(s.iter().copied().rev().collect::<Vec<_>>()))
-            }
+            StringMethod::Reverse => Ok(Value::from_utf16(
+                s.iter().copied().rev().collect::<Vec<_>>(),
+            )),
             StringMethod::ToLowerCase | StringMethod::ToUpperCase => Ok(Value::from_utf16(
                 s.iter()
                     .map(|c| {

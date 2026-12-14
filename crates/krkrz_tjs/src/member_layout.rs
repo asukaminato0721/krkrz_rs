@@ -55,7 +55,7 @@ impl MemberTable {
         }
         let mut entries = Vec::with_capacity(self.count);
         for bucket in &mut self.buckets {
-            entries.extend(bucket.chain.drain(..));
+            entries.append(&mut bucket.chain);
             if let Some(head) = bucket.head.take() {
                 entries.push(head);
             }
@@ -179,7 +179,9 @@ impl MemberTable {
     }
 
     pub fn keys(&self) -> Vec<TjsString> {
-        self.iter_entries().map(|entry| entry.key.text.clone()).collect()
+        self.iter_entries()
+            .map(|entry| entry.key.text.clone())
+            .collect()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {

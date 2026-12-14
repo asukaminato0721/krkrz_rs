@@ -291,7 +291,10 @@ pub trait Host {
 
 impl Host for () {
     fn call(&mut self, _: &mut Vm, call: HostCall<'_>, _: &mut u64) -> Result<Value> {
-        Err(unsupported(format!("unsupported native call: {}", call.name)))
+        Err(unsupported(format!(
+            "unsupported native call: {}",
+            call.name
+        )))
     }
 }
 
@@ -911,15 +914,8 @@ impl Vm {
             self.object_id(&ctx_val)?;
             // Dictionary PropGet succeeds with void for absent keys, so a
             // dictionary-bound function also shadows global names with void.
-            let (value, found) = self.get_property_hashed(
-                &ctx_val,
-                &key_val,
-                Some(name),
-                true,
-                raw,
-                host,
-                budget,
-            )?;
+            let (value, found) =
+                self.get_property_hashed(&ctx_val, &key_val, Some(name), true, raw, host, budget)?;
             if found || matches!(self.objects[frame.context].kind, ObjectKind::Dictionary) {
                 return Ok(value);
             }
@@ -1405,7 +1401,8 @@ impl Vm {
                 let value = self.allocate(ObjectKind::Dictionary)?;
                 let dict_id = self.object_id(&value)?;
                 for &(key, input) in items {
-                    let key_str = HashedKey::from_tjs_string(self.stack[base + key].to_tjs_string()?);
+                    let key_str =
+                        HashedKey::from_tjs_string(self.stack[base + key].to_tjs_string()?);
                     let val = self.stack[base + input].clone();
                     self.set_member_key(dict_id, key_str, val, 0)?;
                 }
@@ -1525,9 +1522,7 @@ impl Vm {
                 let message = self
                     .get_member(&value, &Value::string("message"), true)
                     .ok()
-                    .filter(|v| {
-                        matches!(v, Value::String(_) | Value::Integer(_) | Value::Real(_))
-                    })
+                    .filter(|v| matches!(v, Value::String(_) | Value::Integer(_) | Value::Real(_)))
                     .unwrap_or_else(|| value.clone())
                     .text();
                 return Err(anyhow::Error::new(Thrown {
@@ -1724,7 +1719,15 @@ impl Vm {
                     }
                     BuiltinFn::Serialization { array, method } => {
                         let ctx = bound_ctx();
-                        self.serialization_call(array, method, &ctx, args, host, budget, result_needed)
+                        self.serialization_call(
+                            array,
+                            method,
+                            &ctx,
+                            args,
+                            host,
+                            budget,
+                            result_needed,
+                        )
                     }
                 }
             }
@@ -1772,7 +1775,12 @@ impl Vm {
         self.objects[id].classes.push("Exception".into());
         self.register_builtin(id, "Exception", BuiltinFn::ExceptionConstruct, 0, false)?;
         self.register_builtin(id, "finalize", BuiltinFn::ExceptionFinalize, 0, false)?;
-        self.set_member_key(id, HashedKey::from_str("message"), Value::string(message), 0)?;
+        self.set_member_key(
+            id,
+            HashedKey::from_str("message"),
+            Value::string(message),
+            0,
+        )?;
         self.set_member_key(
             id,
             HashedKey::from_str("trace"),

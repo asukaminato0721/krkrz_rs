@@ -1960,7 +1960,10 @@ mod tests {
         )
         .unwrap();
         let mut vm = Vm::default();
-        assert_eq!(vm.execute(&p, &mut (), &mut 1000).unwrap(), Value::Integer(4));
+        assert_eq!(
+            vm.execute(&p, &mut (), &mut 1000).unwrap(),
+            Value::Integer(4)
+        );
     }
 
     #[test]
@@ -2033,7 +2036,10 @@ mod tests {
             "#,
         )
         .unwrap();
-        assert_eq!(vm.execute(&p, &mut (), &mut 10_000).unwrap(), Value::Integer(19));
+        assert_eq!(
+            vm.execute(&p, &mut (), &mut 10_000).unwrap(),
+            Value::Integer(19)
+        );
 
         let eval_prog = compile(
             "eval-cache",

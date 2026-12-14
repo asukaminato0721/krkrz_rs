@@ -136,9 +136,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<State> {
     let root_class = class(vm)?;
     let public_class = class(vm)?;
     vm.set_global("MenuItem", public_class);
-    let window = vm
-        .global("Window")
-        .context("Window class is missing")?;
+    let window = vm.global("Window").context("Window class is missing")?;
     vm.bind_native(&window, crate::NativeDomain::Window.tag())?
         .ro_properties(&["menu"])?;
     let text_to_key = vm.new_dictionary()?;

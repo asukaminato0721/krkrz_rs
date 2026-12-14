@@ -134,7 +134,10 @@ impl From<&str> for TjsString {
 }
 
 impl Serialize for TjsString {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         self.as_slice().serialize(serializer)
     }
 }
@@ -201,9 +204,7 @@ pub struct TjsOctet(Arc<[u8]>);
 impl TjsOctet {
     pub fn empty() -> Self {
         static EMPTY: OnceLock<TjsOctet> = OnceLock::new();
-        EMPTY
-            .get_or_init(|| Self(Arc::from([] as [u8; 0])))
-            .clone()
+        EMPTY.get_or_init(|| Self(Arc::from([] as [u8; 0]))).clone()
     }
 
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
@@ -268,7 +269,10 @@ impl From<&[u8]> for TjsOctet {
 }
 
 impl Serialize for TjsOctet {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
         self.as_slice().serialize(serializer)
     }
 }
@@ -689,8 +693,12 @@ impl Value {
                 BinaryOp::Add => return Ok(Self::Integer(lhs.wrapping_add(*rhs))),
                 BinaryOp::Sub => return Ok(Self::Integer(lhs.wrapping_sub(*rhs))),
                 BinaryOp::Mul => return Ok(Self::Integer(lhs.wrapping_mul(*rhs))),
-                BinaryOp::Eq | BinaryOp::StrictEq => return Ok(Self::Integer(i64::from(lhs == rhs))),
-                BinaryOp::Ne | BinaryOp::StrictNe => return Ok(Self::Integer(i64::from(lhs != rhs))),
+                BinaryOp::Eq | BinaryOp::StrictEq => {
+                    return Ok(Self::Integer(i64::from(lhs == rhs)));
+                }
+                BinaryOp::Ne | BinaryOp::StrictNe => {
+                    return Ok(Self::Integer(i64::from(lhs != rhs)));
+                }
                 BinaryOp::Lt => return Ok(Self::Integer(i64::from(lhs < rhs))),
                 BinaryOp::Gt => return Ok(Self::Integer(i64::from(lhs > rhs))),
                 BinaryOp::Le => return Ok(Self::Integer(i64::from(lhs <= rhs))),

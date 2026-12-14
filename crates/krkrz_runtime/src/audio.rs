@@ -1,11 +1,11 @@
 //! Deterministic PCM source with Kirikiri SLI links and 50 ms integer crossfades.
 //! Adapted from Kirikiri sound/WaveLoopManager.cpp; see THIRD_PARTY_NOTICES.md.
+pub use crate::audio_mixer::OutputResampler;
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::{
     media::Audio,
     sli::{Link, LoopInfo},
 };
-pub use crate::audio_mixer::OutputResampler;
 use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]

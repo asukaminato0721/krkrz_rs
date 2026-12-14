@@ -87,7 +87,8 @@ impl Vm {
             initializer: None,
         }))?;
         let class_id = self.object_id(&class)?;
-        if let crate::object::ObjectKind::Class { initializer, .. } = &mut self.objects[class_id].kind
+        if let crate::object::ObjectKind::Class { initializer, .. } =
+            &mut self.objects[class_id].kind
         {
             *initializer = crate::object::ClassInitializer::BuiltinRandomGenerator;
         }
@@ -189,9 +190,13 @@ impl Vm {
                     }
                 } else {
                     // Entropy is supplied by the session's replayable random stream.
-                    let low = (self.math_call(crate::object::MathOp::Random, &[], true)?.real()?
+                    let low = (self
+                        .math_call(crate::object::MathOp::Random, &[], true)?
+                        .real()?
                         * 4294967296.0) as u64;
-                    let high = (self.math_call(crate::object::MathOp::Random, &[], true)?.real()?
+                    let high = (self
+                        .math_call(crate::object::MathOp::Random, &[], true)?
+                        .real()?
                         * 4294967296.0) as u64;
                     Generator::seed(low | (high << 32))
                 };

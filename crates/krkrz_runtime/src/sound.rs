@@ -80,38 +80,41 @@ impl Default for Sound {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    vm.register_class("WaveSoundBuffer", crate::NativeDomain::WaveSoundBuffer.tag())?
-        .methods(&[
-            "WaveSoundBuffer",
-            "finalize",
-            "open",
-            "play",
-            "stop",
-            "fade",
-            "stopFade",
-            "setPos",
-            "onStatusChanged",
-            "onFadeCompleted",
-            "onLabel",
-            "getVisBuffer",
-        ])?
-        .rw_properties(&[
-            "volume",
-            "volume2",
-            "pan",
-            "paused",
-            "looping",
-            "position",
-            "samplePosition",
-            "totalTime",
-            "frequency",
-            "posX",
-            "posY",
-            "posZ",
-            "useVisBuffer",
-        ])?
-        .ro_properties(&["status", "bits", "channels", "flags", "labels", "filters"])?
-        .static_rw_properties(&["globalVolume", "globalFocusMode"])?;
+    vm.register_class(
+        "WaveSoundBuffer",
+        crate::NativeDomain::WaveSoundBuffer.tag(),
+    )?
+    .methods(&[
+        "WaveSoundBuffer",
+        "finalize",
+        "open",
+        "play",
+        "stop",
+        "fade",
+        "stopFade",
+        "setPos",
+        "onStatusChanged",
+        "onFadeCompleted",
+        "onLabel",
+        "getVisBuffer",
+    ])?
+    .rw_properties(&[
+        "volume",
+        "volume2",
+        "pan",
+        "paused",
+        "looping",
+        "position",
+        "samplePosition",
+        "totalTime",
+        "frequency",
+        "posX",
+        "posY",
+        "posZ",
+        "useVisBuffer",
+    ])?
+    .ro_properties(&["status", "bits", "channels", "flags", "labels", "filters"])?
+    .static_rw_properties(&["globalVolume", "globalFocusMode"])?;
     Ok(())
 }
 

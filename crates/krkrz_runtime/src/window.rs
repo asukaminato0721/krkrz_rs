@@ -615,9 +615,7 @@ impl crate::Services {
                 return Err(unsupported("parented windows are not implemented"));
             }
             ensure!(!window.constructed, "Window constructor has already run");
-            let system = vm
-                .global("System")
-                .context("System namespace is missing")?;
+            let system = vm.global("System").context("System namespace is missing")?;
             window.caption = vm
                 .get_member(&system, &Value::string("title"), false)?
                 .text();

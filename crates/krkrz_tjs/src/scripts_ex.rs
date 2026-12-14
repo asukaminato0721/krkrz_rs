@@ -52,7 +52,12 @@ impl Vm {
             ("pfHiddenMember", HIDDEN),
             ("pfStaticMember", STATIC),
         ] {
-            self.set_member_key(scripts_id, HashedKey::from_str(name), Value::Integer(value.into()), 0)?;
+            self.set_member_key(
+                scripts_id,
+                HashedKey::from_str(name),
+                Value::Integer(value.into()),
+                0,
+            )?;
         }
         Ok(())
     }

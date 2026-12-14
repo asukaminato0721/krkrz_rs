@@ -54,7 +54,8 @@ impl Vm {
             initializer: None,
         }))?;
         let class_id = self.object_id(&class)?;
-        if let crate::object::ObjectKind::Class { initializer, .. } = &mut self.objects[class_id].kind
+        if let crate::object::ObjectKind::Class { initializer, .. } =
+            &mut self.objects[class_id].kind
         {
             *initializer = crate::object::ClassInitializer::BuiltinDate;
         }
@@ -80,7 +81,13 @@ impl Vm {
             "parse",
             "getTimezoneOffset",
         ] {
-            self.register_builtin(class_id, method, crate::object::BuiltinFn::Date(method), 0, false)?;
+            self.register_builtin(
+                class_id,
+                method,
+                crate::object::BuiltinFn::Date(method),
+                0,
+                false,
+            )?;
         }
         Ok(())
     }
