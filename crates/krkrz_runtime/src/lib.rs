@@ -19,6 +19,7 @@ pub mod fonts;
 pub mod gamepad;
 mod get_sample;
 pub mod graphics;
+pub mod inform;
 mod kag_parser;
 mod layer;
 mod layer_draw;
@@ -34,6 +35,7 @@ mod sound;
 mod sound_flags;
 mod sound_options;
 mod sound_stream;
+mod storage_cd;
 mod text_render;
 mod timer;
 mod video_overlay;
@@ -160,6 +162,7 @@ pub struct Services {
     pub fonts: fonts::FontBook,
     app_locks: app_lock::AppLocks,
     file_dialogs: file_dialog::State,
+    inform: inform::State,
     shell_execute: shell_execute::State,
     async_triggers: async_trigger::State,
     continuous_handlers: Vec<Option<Value>>,
@@ -614,6 +617,7 @@ impl Services {
                     self.shell_execute(&target, &parameters).into(),
                 ))
             }
+            "inform" => self.system_inform(vm, args, budget),
             "get:graphicCacheLimit" => Ok(Value::Integer(self.image_cache.limit() as i64)),
             "set:graphicCacheLimit" => {
                 self.image_cache.set_limit(arg(0)?.integer()?);
@@ -783,6 +787,7 @@ impl Services {
             }
             "getFullPath" => Ok(Value::string(&self.storage.full_path(&arg(0)?.text())?)),
             "getLocalName" => Ok(Value::string(&self.storage.local_name(&arg(0)?.text())?)),
+            "searchCD" => Ok(Value::string(&storage_cd::search_cd(&arg(0)?.text()))),
             _ => Err(unsupported(format!(
                 "unsupported Kirikiri native operation: Storages.{name}"
             ))),
@@ -896,6 +901,7 @@ impl Session {
                     "readRegValue",
                     "createAppLock",
                     "shellExecute",
+                    "inform",
                     "getArgument",
                     "setArgument",
                     "doCompact",
@@ -935,6 +941,7 @@ impl Session {
                 "getPlacedPath",
                 "getFullPath",
                 "getLocalName",
+                "searchCD",
                 "extractStorageName",
                 "extractStoragePath",
                 "extractStorageExt",
@@ -963,6 +970,7 @@ impl Session {
                 image_cache: graphics::ImageCache::new(graphics::automatic_limit()),
                 app_locks: app_lock::AppLocks::default(),
                 file_dialogs: file_dialog::State::default(),
+                inform: inform::State::default(),
                 shell_execute: shell_execute::State::default(),
                 async_triggers: async_trigger::State::default(),
                 continuous_handlers: Vec::new(),

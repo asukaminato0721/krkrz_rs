@@ -2,6 +2,7 @@ mod audio_output;
 mod file_dialog;
 mod file_dialog_egui;
 mod gamepad;
+mod inform_dialog;
 mod input_dialog;
 mod modal_window;
 mod native_host;
@@ -19,6 +20,8 @@ struct Args {
     native_dialog: bool,
     #[arg(long, hide = true)]
     file_dialog: bool,
+    #[arg(long, hide = true)]
+    inform_dialog: bool,
     #[arg(long, hide = true)]
     modal_window: bool,
     #[arg(long, default_value = ".")]
@@ -51,6 +54,9 @@ fn main() -> Result<std::process::ExitCode> {
     }
     if args.file_dialog {
         return file_dialog::run_child().map(|_| std::process::ExitCode::SUCCESS);
+    }
+    if args.inform_dialog {
+        return inform_dialog::run_child().map(|_| std::process::ExitCode::SUCCESS);
     }
     if args.modal_window {
         return modal_window::run_child().map(|_| std::process::ExitCode::SUCCESS);

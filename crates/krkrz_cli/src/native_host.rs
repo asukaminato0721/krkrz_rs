@@ -150,6 +150,13 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
         wait.set(wait.get() + start.elapsed());
         answer
     });
+    let wait = dialog_wait.clone();
+    session.services.set_inform_handler(move |request| {
+        let start = Instant::now();
+        let answer = crate::inform_dialog::show(request);
+        wait.set(wait.get() + start.elapsed());
+        answer
+    });
     let project = session.services.storage.project.clone();
     let wait = dialog_wait.clone();
     session
