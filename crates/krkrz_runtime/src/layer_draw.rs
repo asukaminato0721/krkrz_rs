@@ -91,7 +91,9 @@ pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
                 binding.property(
                     &property,
                     Some(&format!("{name}.get:{property}")),
-                    writable.then(|| format!("{name}.set:{property}")).as_deref(),
+                    writable
+                        .then(|| format!("{name}.set:{property}"))
+                        .as_deref(),
                 )?;
             }
             binding.value()

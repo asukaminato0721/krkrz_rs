@@ -130,7 +130,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     binding.methods(METHODS)?;
     for &(suffix, _, _, _) in FIELDS {
         let name = format!("default{suffix}");
-        binding.property(&name, Some(&format!("get:{name}")), Some(&format!("set:{name}")))?;
+        binding.property(
+            &name,
+            Some(&format!("get:{name}")),
+            Some(&format!("set:{name}")),
+        )?;
     }
     binding
         .rw_properties(&["fontScale", "timeScale", "vertical"])?

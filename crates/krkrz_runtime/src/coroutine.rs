@@ -269,7 +269,14 @@ impl<T: 'static> CoroutineScheduler<T> {
             alive: alive.clone(),
             ready: self.ready.clone(),
         }));
-        self.tasks.insert(id, Task { future, alive, waker });
+        self.tasks.insert(
+            id,
+            Task {
+                future,
+                alive,
+                waker,
+            },
+        );
         self.ready.lock().unwrap().insert(id);
         Ok(id)
     }

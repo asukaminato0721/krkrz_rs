@@ -381,7 +381,8 @@ impl Object {
     #[inline]
     pub fn members_mut(&mut self) -> &mut MemberTable {
         self.class_template_cache = None;
-        self.members.get_or_insert_with(|| Box::new(MemberTable::default()))
+        self.members
+            .get_or_insert_with(|| Box::new(MemberTable::default()))
     }
 
     #[inline]

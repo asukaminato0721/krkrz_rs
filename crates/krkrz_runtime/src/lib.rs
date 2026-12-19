@@ -371,9 +371,7 @@ impl Host for Services {
             Some(NativeDomain::Motion) => self.motion_call(vm, name, context, args, budget),
             Some(NativeDomain::CsvParser) => self.csv_call(vm, name, context, args, budget),
             Some(NativeDomain::System) => self.system_call(vm, name, args, budget),
-            Some(NativeDomain::Scripts) => {
-                self.scripts_call(vm, name, args, result_needed, budget)
-            }
+            Some(NativeDomain::Scripts) => self.scripts_call(vm, name, args, result_needed, budget),
             Some(NativeDomain::Storages) => self.storages_call(vm, name, args, budget),
             Some(NativeDomain::Plugins) => match name {
                 "link" => {
@@ -384,9 +382,8 @@ impl Host for Services {
                         .text();
                     self.plugins_link(vm, spelling, budget)
                 }
-                "getList" => vm.new_native_array(
-                    self.plugin_names.iter().map(|s| Value::string(s)).collect(),
-                ),
+                "getList" => vm
+                    .new_native_array(self.plugin_names.iter().map(|s| Value::string(s)).collect()),
                 _ => Err(unsupported(format!(
                     "unsupported Kirikiri native operation: Plugins.{name}"
                 ))),
@@ -715,7 +712,8 @@ impl Services {
                             "<exec>".into()
                         }
                     });
-                let program = vm.compile_cached(&storage, &source, name == "eval" && result_needed)?;
+                let program =
+                    vm.compile_cached(&storage, &source, name == "eval" && result_needed)?;
                 if self.depth >= 128 {
                     return Err(unsupported("dynamic script call depth exceeded"));
                 }
@@ -755,9 +753,7 @@ impl Services {
                         .is_ok_and(|p| p.is_file())
                     || self.storage.resolve(&arg(0)?.text()).is_ok(),
             ))),
-            "extractStorageName"
-            | "extractStoragePath"
-            | "extractStorageExt"
+            "extractStorageName" | "extractStoragePath" | "extractStorageExt"
             | "chopStorageExt" => {
                 let path = arg(0)?.text().replace('\\', "/");
                 let begin = path.rfind(['/', '>']).map_or(0, |i| i + 1);

@@ -51,8 +51,7 @@ impl Default for Video {
 }
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    let mut binding =
-        vm.register_class("VideoOverlay", crate::NativeDomain::VideoOverlay.tag())?;
+    let mut binding = vm.register_class("VideoOverlay", crate::NativeDomain::VideoOverlay.tag())?;
     binding
         .methods(&[
             "VideoOverlay",
@@ -112,7 +111,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
             "numberOfVideoStream",
         ])?;
     for kind in ["contrast", "brightness", "hue", "saturation"] {
-        binding.property(kind, Some(&format!("get:{kind}")), Some(&format!("set:{kind}")))?;
+        binding.property(
+            kind,
+            Some(&format!("get:{kind}")),
+            Some(&format!("set:{kind}")),
+        )?;
         for suffix in ["RangeMin", "RangeMax", "DefaultValue", "StepSize"] {
             let name = format!("{kind}{suffix}");
             binding.property(&name, Some(&format!("get:{name}")), None)?;

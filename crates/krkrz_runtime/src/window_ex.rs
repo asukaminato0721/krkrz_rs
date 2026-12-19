@@ -408,9 +408,7 @@ impl Services {
         Ok(())
     }
     fn notification_dictionary(&mut self, vm: &mut Vm) -> Result<Value> {
-        let class = vm
-            .global("Window")
-            .context("cache setup failed.")?;
+        let class = vm.global("Window").context("cache setup failed.")?;
         let key = Value::string("_Notifications");
         if vm.has_member(&class, &key)? {
             return vm.get_member(&class, &key, false);

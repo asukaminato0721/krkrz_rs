@@ -109,10 +109,9 @@ impl Services {
             };
             image.encode_png(color)?
         } else {
-            let quality = mode
-                .strip_prefix("jpg")
-                .filter(|s| !s.is_empty())
-                .map_or(JpegQuality::DEFAULT, |suffix| {
+            let quality = mode.strip_prefix("jpg").filter(|s| !s.is_empty()).map_or(
+                JpegQuality::DEFAULT,
+                |suffix| {
                     let n = suffix
                         .bytes()
                         .filter(u8::is_ascii_digit)
@@ -120,7 +119,8 @@ impl Services {
                             n.saturating_mul(10).saturating_add((c - b'0') as u32)
                         });
                     JpegQuality::clamped(if n == 0 { 10 } else { n })
-                });
+                },
+            );
             image.encode_jpeg(quality)?
         };
         crate::save_storage::write(&path, &output, None)?;

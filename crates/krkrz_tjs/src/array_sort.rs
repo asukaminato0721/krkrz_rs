@@ -70,9 +70,10 @@ impl Vm {
                                 {
                                     (a.number()?, b.number()?)
                                 }
-                                b'a' | b'z' => {
-                                    (Value::String(a.to_tjs_string()?), Value::String(b.to_tjs_string()?))
-                                }
+                                b'a' | b'z' => (
+                                    Value::String(a.to_tjs_string()?),
+                                    Value::String(b.to_tjs_string()?),
+                                ),
                                 _ => (a.clone(), b.clone()),
                             };
                             a.binary_op(

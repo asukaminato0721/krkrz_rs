@@ -1,6 +1,8 @@
 //! Plugin registration is separate from operation execution. Unimplemented
 //! declared methods/accessors reach the host's explicit unsupported-call error.
-use crate::{NativeDomain, Services, alpha_movie, csv, get_sample, layer_draw, motion, psb_file, text_render};
+use crate::{
+    NativeDomain, Services, alpha_movie, csv, get_sample, layer_draw, motion, psb_file, text_render,
+};
 use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{HostTag, Value, Vm, unsupported};
 use serde::Deserialize;
@@ -115,29 +117,31 @@ pub(crate) fn layer_effect(vm: &mut Vm, plugin: &str) -> Result<()> {
 
 pub(crate) fn layer_save(vm: &mut Vm) -> Result<()> {
     let layer = vm.global("Layer").context("Layer class is missing")?;
-    vm.bind_native(&layer, NativeDomain::Layer.tag())?.methods(&[
-        "saveLayerImagePng",
-        "saveLayerImagePngOctet",
-        "saveLayerImageTlg5",
-        "saveProvinceImage",
-        "getCropRect",
-        "getCropRectZero",
-        "getDiffRect",
-        "getDiffPixel",
-        "oozeColor",
-        "copyBlueToAlpha",
-        "isBlank",
-        "clearAlpha",
-        "getAverageColor",
-        "getFingerPrintValue",
-        "getShrinkVectorOctet",
-    ])?;
+    vm.bind_native(&layer, NativeDomain::Layer.tag())?
+        .methods(&[
+            "saveLayerImagePng",
+            "saveLayerImagePngOctet",
+            "saveLayerImageTlg5",
+            "saveProvinceImage",
+            "getCropRect",
+            "getCropRectZero",
+            "getDiffRect",
+            "getDiffPixel",
+            "oozeColor",
+            "copyBlueToAlpha",
+            "isBlank",
+            "clearAlpha",
+            "getAverageColor",
+            "getFingerPrintValue",
+            "getShrinkVectorOctet",
+        ])?;
     let window = vm.global("Window").context("Window class is missing")?;
-    vm.bind_native(&window, NativeDomain::Window.tag())?.methods(&[
-        "startSaveLayerImage",
-        "cancelSaveLayerImage",
-        "stopSaveLayerImage",
-    ])?;
+    vm.bind_native(&window, NativeDomain::Window.tag())?
+        .methods(&[
+            "startSaveLayerImage",
+            "cancelSaveLayerImage",
+            "stopSaveLayerImage",
+        ])?;
     let math = vm.global("Math").context("Math class is missing")?;
     vm.bind_native(&math, HostTag::NONE)?
         .method("octetVectorSum", "Math.octetVectorSum")?;
@@ -247,7 +251,8 @@ impl Services {
             }
             // Built-in Rust decoders / transitions / already-declared Layer exports.
             name @ ("wuvorbis.dll" | "krmovie.dll" | "krflash.dll" | "extrans.dll"
-            | "extnagano.dll" | "layereximage.dll" | "kagparser.dll" | "kagparserex.dll") => {
+            | "extnagano.dll" | "layereximage.dll" | "kagparser.dll"
+            | "kagparserex.dll") => {
                 self.loaded_plugins.insert(name.into());
                 Ok(Value::Void)
             }

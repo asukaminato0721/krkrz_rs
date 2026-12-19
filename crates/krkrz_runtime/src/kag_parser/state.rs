@@ -126,7 +126,10 @@ impl Parser {
                 ("storage", Value::string(&call.storage)),
                 ("label", Value::string(&call.label)),
                 ("offset", Value::Integer(call.position.line as i64)),
-                ("orgLineStr", Value::from_utf16(call.original_line.as_slice())),
+                (
+                    "orgLineStr",
+                    Value::from_utf16(call.original_line.as_slice()),
+                ),
                 ("pos", Value::Integer(call.position.pos as i64)),
                 ("macroArgStackBase", Value::Integer(call.macro_base as i64)),
                 (

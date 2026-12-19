@@ -364,10 +364,7 @@ impl Audio {
         let frames = data.len() / usize::from(block_align);
         ensure!(frames <= max_frames, "decoded audio exceeds frame limit");
         let samples = match depth {
-            WaveBitDepth::Bits8 => data
-                .iter()
-                .map(|&b| (i16::from(b) - 128) << 8)
-                .collect(),
+            WaveBitDepth::Bits8 => data.iter().map(|&b| (i16::from(b) - 128) << 8).collect(),
             WaveBitDepth::Bits16 => data
                 .as_chunks::<2>()
                 .0
