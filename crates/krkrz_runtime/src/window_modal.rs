@@ -4,12 +4,20 @@ use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
 use serde::{Deserialize, Serialize};
 
+fn default_decorated() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ModalFrame {
     pub caption: String,
     pub position: [i32; 2],
     pub client: [i32; 2],
     pub rect: [i32; 4],
+    #[serde(default = "default_decorated")]
+    pub decorated: bool,
+    #[serde(default)]
+    pub masked: bool,
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
@@ -97,6 +105,11 @@ impl Services {
                 position: [window.left, window.top],
                 client: [window.inner_width, window.inner_height],
                 rect: window.draw_rect(image.width as i32, image.height as i32),
+                decorated: window.border_style != 0,
+                masked: window
+                    .mask_region
+                    .as_ref()
+                    .is_some_and(crate::window::MaskRegion::has_transparent_pixels),
                 width: image.width,
                 height: image.height,
                 rgba: image.rgba,

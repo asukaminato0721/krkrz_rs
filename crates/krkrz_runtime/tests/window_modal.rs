@@ -217,3 +217,61 @@ fn original_yuri_dialog_parses_settings_and_returns_both_answers() {
         std::fs::write(path, serde_json::to_vec(&frames[0]).unwrap()).unwrap();
     }
 }
+
+#[test]
+fn window_mask_region_clips_pixels_and_updates_modal_frame_flags() {
+    let project = tempfile::tempdir().unwrap();
+    let saves = tempfile::tempdir().unwrap();
+    let (mut session, frames) = session(
+        project.path(),
+        saves.path(),
+        vec![ModalEvent::Key { code: 27 }],
+    );
+    let source = r#"
+global.w = new Window();
+var missing = false;
+try { w.setMaskRegion(); } catch (e) { missing = true; }
+w.borderStyle = bsNone;
+var p = new Layer(w, null);
+p.setSize(3, 1);
+p.fillRect(0, 0, 3, 1, 0x00112233);
+p.setMainPixel(0, 0, 0x102030); p.setMaskPixel(0, 0, 1);
+p.setMainPixel(1, 0, 0x405060); p.setMaskPixel(1, 0, 2);
+p.setMainPixel(2, 0, 0x708090); p.setMaskPixel(2, 0, 200);
+w.setInnerSize(3, 1);
+w.setMaskRegion();
+w.onKeyDown = function(key, shift) { close(); };
+w.showModal();
+return missing;
+"#;
+    std::fs::write(project.path().join("mask.tjs"), source).unwrap();
+    assert_eq!(session.execute_storage("mask.tjs").unwrap(), Value::Integer(1));
+    {
+        let frames = frames.borrow();
+        assert_eq!(frames.len(), 1);
+        let frame = &frames[0];
+        assert!(!frame.decorated);
+        assert!(frame.masked);
+        assert_eq!(
+            frame.rgba,
+            vec![
+                0, 0, 0, 0, // alpha 1 <= default threshold 1 -> masked out
+                0x40, 0x50, 0x60, 255, // alpha 2 > 1 -> visible
+                0x70, 0x80, 0x90, 255, // alpha 200 > 1 -> visible
+            ]
+        );
+    }
+    session.evaluate("w.setMaskRegion(100);").unwrap();
+    let window = session.evaluate("w").unwrap();
+    let masked = session.capture_window(&window).unwrap();
+    assert_eq!(
+        masked.rgba,
+        vec![0, 0, 0, 0, 0, 0, 0, 0, 0x70, 0x80, 0x90, 255]
+    );
+    session.evaluate("w.removeMaskRegion();").unwrap();
+    let restored = session.capture_window(&window).unwrap();
+    assert_eq!(
+        restored.rgba,
+        vec![0x10, 0x20, 0x30, 1, 0x40, 0x50, 0x60, 2, 0x70, 0x80, 0x90, 200]
+    );
+}

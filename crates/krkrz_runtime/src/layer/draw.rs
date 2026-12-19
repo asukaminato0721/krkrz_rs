@@ -13,6 +13,7 @@ pub struct WindowFrameState {
 struct FrameSnapshot {
     root: usize,
     rect: [i32; 4],
+    mask_generation: u64,
     layers: Vec<LayerSnapshot>,
 }
 
@@ -459,6 +460,7 @@ impl crate::Session {
         let snapshot = (!dynamic).then(|| FrameSnapshot {
             root,
             rect: window_state.draw_rect(root_layer.width, root_layer.height),
+            mask_generation: window_state.mask_generation,
             layers: self
                 .services
                 .layers
@@ -503,6 +505,29 @@ impl crate::Session {
 }
 
 impl Services {
+    pub(crate) fn layer_mask_region(
+        &self,
+        root: usize,
+        threshold: i32,
+        budget: &mut u64,
+    ) -> Result<crate::window::MaskRegion> {
+        let layer = self
+            .layers
+            .get(&root)
+            .context("Window.setMaskRegion requires a live primary Layer")?;
+        let image = layer.bitmap()?;
+        let pixels = (layer.width.max(0) as u64).saturating_mul(layer.height.max(0) as u64);
+        charge(budget, pixels)?;
+        Ok(crate::window::MaskRegion::from_layer(
+            layer.width,
+            layer.height,
+            layer.image_left,
+            layer.image_top,
+            image,
+            threshold,
+        ))
+    }
+
     pub(crate) fn capture_window_prepared(
         &mut self,
         vm: &mut Vm,
@@ -566,6 +591,14 @@ impl Services {
                     }
                 }
             }
+        }
+        if let Some(mask) = self
+            .windows
+            .get(&window_id)
+            .and_then(|window| window.mask_region.as_ref())
+        {
+            charge(budget, (image.rgba.len() / 4) as u64)?;
+            mask.apply(&mut image);
         }
         Ok(image)
     }

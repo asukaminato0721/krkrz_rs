@@ -99,8 +99,8 @@ fn validate(frame: &ModalFrame) -> Result<()> {
 }
 
 fn color_image(frame: &ModalFrame) -> egui::ColorImage {
-    // Window surfaces retain RGB where the primary Layer does not use alpha.
-    // Present those colors as opaque pixels, as presenter.wgsl does.
+    // Unmasked window surfaces retain RGB where the primary Layer does not use
+    // alpha; masked windows preserve per-pixel transparency from setMaskRegion.
     egui::ColorImage::new(
         [frame.width as usize, frame.height as usize],
         frame
@@ -108,9 +108,29 @@ fn color_image(frame: &ModalFrame) -> egui::ColorImage {
             .as_chunks::<4>()
             .0
             .iter()
-            .map(|[r, g, b, _]| egui::Color32::from_rgb(*r, *g, *b))
+            .map(|[r, g, b, a]| {
+                if frame.masked {
+                    egui::Color32::from_rgba_unmultiplied(*r, *g, *b, *a)
+                } else {
+                    egui::Color32::from_rgb(*r, *g, *b)
+                }
+            })
             .collect(),
     )
+}
+
+fn hit_visible(frame: &ModalFrame, x: i32, y: i32) -> bool {
+    if !frame.masked {
+        return true;
+    }
+    let [rx, ry, rw, rh] = frame.rect;
+    if rw <= 0 || rh <= 0 || x < rx || y < ry || x >= rx + rw || y >= ry + rh {
+        return false;
+    }
+    let px = ((i64::from(x - rx) * i64::from(frame.width)) / i64::from(rw)) as usize;
+    let py = ((i64::from(y - ry) * i64::from(frame.height)) / i64::from(rh)) as usize;
+    let offset = (py * frame.width as usize + px) * 4 + 3;
+    frame.rgba.get(offset).is_some_and(|&alpha| alpha != 0)
 }
 
 /// Script dialog dimensions are logical points. The desktop scale applies to
@@ -142,6 +162,8 @@ pub fn run_child() -> Result<()> {
         .with_title(&frame.caption)
         .with_position([frame.position[0] as f32, frame.position[1] as f32])
         .with_inner_size([frame.client[0] as f32, frame.client[1] as f32])
+        .with_decorations(frame.decorated)
+        .with_transparent(frame.masked)
         .with_resizable(false);
     let options = eframe::NativeOptions {
         viewport,
@@ -188,6 +210,14 @@ impl App {
     }
 }
 impl eframe::App for App {
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        if self.frame.masked {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            visuals.window_fill().to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         if self.finished {
@@ -218,8 +248,13 @@ impl eframe::App for App {
             )
         });
         let mut event = None;
+        let fill = if self.frame.masked {
+            egui::Color32::TRANSPARENT
+        } else {
+            egui::Color32::BLACK
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .frame(egui::Frame::NONE.fill(fill))
             .show(ui, |ui| {
                 let area = ui.max_rect();
                 let [x, y, w, h] = self.frame.rect;
@@ -238,10 +273,11 @@ impl eframe::App for App {
                 if response.clicked()
                     && let Some(pos) = response.interact_pointer_pos()
                 {
-                    event = Some(ModalEvent::Click {
-                        x: (pos.x - area.min.x).floor() as i32,
-                        y: (pos.y - area.min.y).floor() as i32,
-                    });
+                    let cx = (pos.x - area.min.x).floor() as i32;
+                    let cy = (pos.y - area.min.y).floor() as i32;
+                    if hit_visible(&self.frame, cx, cy) {
+                        event = Some(ModalEvent::Click { x: cx, y: cy });
+                    }
                 }
             });
         for (key, code) in [
@@ -286,6 +322,8 @@ mod tests {
                 position: [0, 0],
                 client: [200, 84],
                 rect: [0, 0, 200, 84],
+                decorated: true,
+                masked: false,
                 width: 200,
                 height: 84,
                 rgba: vec![255; 200 * 84 * 4],
@@ -330,6 +368,8 @@ mod tests {
             position: [0, 0],
             client: [3, 1],
             rect: [0, 0, 3, 1],
+            decorated: true,
+            masked: false,
             width: 3,
             height: 1,
             rgba: vec![240, 240, 240, 0, 120, 100, 80, 128, 40, 50, 60, 255],

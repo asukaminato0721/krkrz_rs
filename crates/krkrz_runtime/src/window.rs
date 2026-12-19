@@ -10,6 +10,69 @@ pub(crate) enum ShowCommand {
     Restore,
 }
 
+/// Binary window clip captured by `Window.setMaskRegion(threshold = 1)`.
+/// Invariant: `alpha.len() == width as usize * height as usize`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaskRegion {
+    width: u32,
+    height: u32,
+    alpha: Vec<u8>,
+}
+
+impl MaskRegion {
+    pub(crate) fn from_layer(
+        width: i32,
+        height: i32,
+        image_left: i32,
+        image_top: i32,
+        image: &krkrz_assets::media::Image,
+        threshold: i32,
+    ) -> Self {
+        let w = width.max(0) as u32;
+        let h = height.max(0) as u32;
+        let img_w = image.width as i64;
+        let img_h = image.height as i64;
+        let mut alpha = Vec::with_capacity(w as usize * h as usize);
+        for y in 0..i64::from(h) {
+            let sy = y - i64::from(image_top);
+            for x in 0..i64::from(w) {
+                let sx = x - i64::from(image_left);
+                let sample = if (0..img_w).contains(&sx) && (0..img_h).contains(&sy) {
+                    image.rgba[(sy * img_w + sx) as usize * 4 + 3]
+                } else {
+                    0
+                };
+                alpha.push(if i32::from(sample) > threshold { 255 } else { 0 });
+            }
+        }
+        Self {
+            width: w,
+            height: h,
+            alpha,
+        }
+    }
+
+    pub(crate) fn has_transparent_pixels(&self) -> bool {
+        self.alpha.iter().any(|&a| a == 0)
+    }
+
+    pub(crate) fn apply(&self, image: &mut krkrz_assets::media::Image) {
+        let img_w = image.width as usize;
+        let mask_w = self.width as usize;
+        let mask_h = self.height as usize;
+        for (index, pixel) in image.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let x = index % img_w;
+            let y = index / img_w;
+            let visible = x < mask_w && y < mask_h && self.alpha[y * mask_w + x] != 0;
+            if visible {
+                pixel[3] = 255;
+            } else {
+                *pixel = [0, 0, 0, 0];
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct WindowState {
     pub constructed: bool,
@@ -51,6 +114,8 @@ pub struct WindowState {
     pub(crate) invalidating: bool,
     pub(crate) resize_pending: bool,
     pub(crate) layered_image: Option<std::sync::Arc<krkrz_assets::media::Image>>,
+    pub(crate) mask_region: Option<MaskRegion>,
+    pub(crate) mask_generation: u64,
 }
 #[derive(Clone, Debug)]
 struct WindowedBounds {
@@ -98,6 +163,8 @@ impl Default for WindowState {
             invalidating: false,
             resize_pending: false,
             layered_image: None,
+            mask_region: None,
+            mask_generation: 0,
         }
     }
 }
@@ -114,6 +181,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
             "setZoom",
             "setPos",
             "setLayerPos",
+            "setMaskRegion",
+            "removeMaskRegion",
             "update",
             "showModal",
             "onResize",
@@ -598,6 +667,36 @@ impl crate::Services {
         }
         if operation == "showModal" {
             return self.show_window_modal(vm, context, budget);
+        }
+        if operation == "setMaskRegion" {
+            let threshold = match args.first() {
+                Some(value) if *value != Value::Void => coordinate(value)?,
+                _ => 1,
+            };
+            let root = {
+                let window = self
+                    .windows
+                    .get(&id)
+                    .filter(|w| w.constructed)
+                    .context("Window.setMaskRegion requires a constructed Window")?;
+                crate::layer::object(&window.primary_layer)?
+                    .context("Window.setMaskRegion requires a primary Layer")?
+            };
+            let region = self.layer_mask_region(root, threshold, budget)?;
+            let window = self.windows.get_mut(&id).unwrap();
+            window.mask_region = Some(region);
+            window.mask_generation = window.mask_generation.wrapping_add(1);
+            return Ok(Value::Void);
+        }
+        if operation == "removeMaskRegion" {
+            let window = self
+                .windows
+                .get_mut(&id)
+                .filter(|w| w.constructed)
+                .context("Window.removeMaskRegion requires a constructed Window")?;
+            window.mask_region = None;
+            window.mask_generation = window.mask_generation.wrapping_add(1);
+            return Ok(Value::Void);
         }
         let first_window = !self
             .windows
