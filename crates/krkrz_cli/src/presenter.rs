@@ -75,7 +75,7 @@ impl Presenter {
             .get_capabilities(&adapter)
             .formats
             .into_iter()
-            .find(|f| !f.is_srgb())
+            .find(|f| !f.has_srgb_suffix())
         {
             config.format = format;
         }
@@ -123,13 +123,14 @@ impl Presenter {
                 mip_level_count: 1,
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
-                format: if self.config.format.is_srgb() {
+                format: if self.config.format.has_srgb_suffix() {
                     wgpu::TextureFormat::Rgba8UnormSrgb
                 } else {
                     wgpu::TextureFormat::Rgba8Unorm
                 },
                 usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
+                texture_binding_view_dimension: None,
             });
             let view = texture.create_view(&Default::default());
             let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {

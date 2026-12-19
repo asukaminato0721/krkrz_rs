@@ -23,6 +23,7 @@ fn presentation_clips_without_rescaling() {
         format,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
+        texture_binding_view_dimension: None,
     });
     let pixels: Vec<u8> = (0..16)
         .flat_map(|i| [i % 4 * 60, i / 4 * 60, 128, 255])
@@ -83,6 +84,7 @@ fn presentation_clips_without_rescaling() {
             format,
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
+            texture_binding_view_dimension: None,
         });
         let view = target.create_view(&Default::default());
         queue.submit(Some(render_frame(&device, &pipeline, &group, &view, rect)));

@@ -15,7 +15,7 @@ bitstream-io = "4.10"
 clap = { version = "4", features = ["derive"] }
 cpal = "0.18.2"
 dirs = "7.0"
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "wgpu_no_default_features", "x11", "wayland"] }
 encoding_rs = "0.8"
 env_logger = "0.11"
 fancy-regex = "0.21.0"
@@ -36,7 +36,7 @@ log = "0.4"
 lru = "0.19.0"
 na_mpeg2_decoder = { path = "crates/na_mpeg2_decoder" }
 oxideav-ac3 = "0.0.12"
-oxideav-core = "=0.1.43"
+oxideav-core = "=0.1.44"
 pelite = { version = "0.10.0", default-features = false, features = ["std"] }
 png = "0.18"
 pollster = "1.0.1"
@@ -54,8 +54,8 @@ thiserror = "2"
 tiny-skia = { version = "0.12.0", default-features = false, features = ["std", "simd"] }
 tlg-rs = { version = "1.1.0", default-features = false }
 uuid = { version = "1", features = ["v4"] }
-wgpu = "30.0.1"
-winit = "0.31.0-beta.4"
+wgpu = "31.0.1"
+winit = "0.31.0-beta.5"
 zeno = "0.3.3"
 
 [profile.dev]

@@ -14,7 +14,7 @@ use winit::{
     cursor::{CustomCursor, CustomCursorSource},
     dpi::{PhysicalPosition, PhysicalSize},
     event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent},
-    event_loop::{ActiveEventLoop, ControlFlow, EventLoop, run_on_demand::EventLoopExtRunOnDemand},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     icon::{Icon, RgbaIcon},
     keyboard::{KeyCode, ModifiersState, PhysicalKey},
     monitor::Fullscreen,
@@ -185,7 +185,10 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
         error: None,
         messages: 0,
     };
-    event_loop.run_app_on_demand(&mut host)?;
+    event_loop
+        .run_on_demand_ext()
+        .context("event loop does not support run_on_demand")?
+        .run_app_on_demand(&mut host)?;
     host.flush_messages();
     host.error.map_or(Ok(()), Err)
 }
