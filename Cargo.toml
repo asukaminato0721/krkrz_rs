@@ -36,7 +36,7 @@ log = "0.4"
 lru = "0.19.0"
 na_mpeg2_decoder = { path = "crates/na_mpeg2_decoder" }
 oxideav-ac3 = "0.0.12"
-oxideav-core = "=0.1.43"
+oxideav-core = "=0.1.44"
 pelite = { version = "0.10.0", default-features = false, features = ["std"] }
 png = "0.18"
 pollster = "1.0.1"
