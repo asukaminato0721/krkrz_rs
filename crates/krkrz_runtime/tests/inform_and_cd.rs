@@ -29,7 +29,9 @@ fn system_inform_dispatches_to_host_and_falls_back_headlessly() {
 
     assert!(session.evaluate("System.inform()").is_err());
     assert_eq!(
-        session.evaluate("System.inform('headless message')").unwrap(),
+        session
+            .evaluate("System.inform('headless message')")
+            .unwrap(),
         Value::Void
     );
     assert!(

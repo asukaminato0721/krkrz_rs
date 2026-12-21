@@ -78,7 +78,14 @@ impl Services {
 fn default_caption(vm: &mut Vm, services: &mut Services, budget: &mut u64) -> Result<String> {
     match vm.global("System") {
         Some(system) => Ok(vm
-            .get_property(&system, &Value::string("title"), true, false, services, budget)?
+            .get_property(
+                &system,
+                &Value::string("title"),
+                true,
+                false,
+                services,
+                budget,
+            )?
             .text()),
         None => Ok(String::new()),
     }
@@ -91,7 +98,14 @@ fn read_buttons(
     budget: &mut u64,
 ) -> Result<Vec<String>> {
     let count = vm
-        .get_property(array, &Value::string("count"), false, false, services, budget)?
+        .get_property(
+            array,
+            &Value::string("count"),
+            false,
+            false,
+            services,
+            budget,
+        )?
         .integer()?;
     ensure!(
         (1..=16).contains(&count),
