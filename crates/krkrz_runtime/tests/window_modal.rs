@@ -245,7 +245,10 @@ w.showModal();
 return missing;
 "#;
     std::fs::write(project.path().join("mask.tjs"), source).unwrap();
-    assert_eq!(session.execute_storage("mask.tjs").unwrap(), Value::Integer(1));
+    assert_eq!(
+        session.execute_storage("mask.tjs").unwrap(),
+        Value::Integer(1)
+    );
     {
         let frames = frames.borrow();
         assert_eq!(frames.len(), 1);
@@ -272,6 +275,8 @@ return missing;
     let restored = session.capture_window(&window).unwrap();
     assert_eq!(
         restored.rgba,
-        vec![0x10, 0x20, 0x30, 1, 0x40, 0x50, 0x60, 2, 0x70, 0x80, 0x90, 200]
+        vec![
+            0x10, 0x20, 0x30, 1, 0x40, 0x50, 0x60, 2, 0x70, 0x80, 0x90, 200
+        ]
     );
 }

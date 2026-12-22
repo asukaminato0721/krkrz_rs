@@ -42,7 +42,11 @@ impl MaskRegion {
                 } else {
                     0
                 };
-                alpha.push(if i32::from(sample) > threshold { 255 } else { 0 });
+                alpha.push(if i32::from(sample) > threshold {
+                    255
+                } else {
+                    0
+                });
             }
         }
         Self {
@@ -53,7 +57,7 @@ impl MaskRegion {
     }
 
     pub(crate) fn has_transparent_pixels(&self) -> bool {
-        self.alpha.iter().any(|&a| a == 0)
+        self.alpha.contains(&0)
     }
 
     pub(crate) fn apply(&self, image: &mut krkrz_assets::media::Image) {

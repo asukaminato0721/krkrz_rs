@@ -37,8 +37,7 @@ fn search_cd_platform(volume: VolumeLabel<'_>) -> Option<String> {
     parse_optical_mounts(&mounts)
         .into_iter()
         .find(|mount| {
-            mount_volume_label(Path::new(&mount.source))
-                .is_some_and(|label| volume.matches(&label))
+            mount_volume_label(Path::new(&mount.source)).is_some_and(|label| volume.matches(&label))
         })
         .map(|mount| mount.target)
 }
@@ -177,8 +176,7 @@ fn by_label_symlink_match(source: &Path) -> Option<String> {
     let entries = std::fs::read_dir("/dev/disk/by-label").ok()?;
     entries.flatten().find_map(|entry| {
         let target = std::fs::canonicalize(entry.path()).ok()?;
-        (target == canonical_source)
-            .then(|| decode_udev_hex(&entry.file_name().to_string_lossy()))
+        (target == canonical_source).then(|| decode_udev_hex(&entry.file_name().to_string_lossy()))
     })
 }
 
