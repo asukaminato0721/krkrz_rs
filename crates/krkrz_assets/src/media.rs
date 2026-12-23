@@ -44,12 +44,31 @@ impl Image {
         Ok(())
     }
     fn rgb_bytes(&self) -> Vec<u8> {
-        self.rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| p[..3].iter().copied())
-            .collect()
+        let mut out = Vec::with_capacity(self.rgba.len() / 4 * 3);
+        for p in self.rgba.as_chunks::<4>().0 {
+            out.extend_from_slice(&p[..3]);
+        }
+        out
+    }
+    fn write_png_to<W: std::io::Write>(&self, writer: W, color: PngColor) -> Result<()> {
+        self.validate_rgba()?;
+        use image::ImageEncoder;
+        let encoder = image::codecs::png::PngEncoder::new(writer);
+        match color {
+            PngColor::Rgba => encoder.write_image(
+                &self.rgba,
+                self.width,
+                self.height,
+                image::ExtendedColorType::Rgba8,
+            )?,
+            PngColor::Rgb => encoder.write_image(
+                &self.rgb_bytes(),
+                self.width,
+                self.height,
+                image::ExtendedColorType::Rgb8,
+            )?,
+        }
+        Ok(())
     }
     pub fn metadata(bytes: &[u8]) -> Result<std::collections::BTreeMap<String, String>> {
         metadata::metadata(bytes)
@@ -77,28 +96,8 @@ impl Image {
         })
     }
     pub fn encode_png(&self, color: PngColor) -> Result<Vec<u8>> {
-        self.validate_rgba()?;
-        use image::ImageEncoder;
         let mut output = Vec::new();
-        match color {
-            PngColor::Rgba => {
-                image::codecs::png::PngEncoder::new(&mut output).write_image(
-                    &self.rgba,
-                    self.width,
-                    self.height,
-                    image::ExtendedColorType::Rgba8,
-                )?;
-            }
-            PngColor::Rgb => {
-                let rgb = self.rgb_bytes();
-                image::codecs::png::PngEncoder::new(&mut output).write_image(
-                    &rgb,
-                    self.width,
-                    self.height,
-                    image::ExtendedColorType::Rgb8,
-                )?;
-            }
-        }
+        self.write_png_to(&mut output, color)?;
         Ok(output)
     }
     pub fn encode_jpeg(&self, quality: JpegQuality) -> Result<Vec<u8>> {
@@ -114,21 +113,24 @@ impl Image {
         Ok(output)
     }
     pub fn write_png(&self, path: &std::path::Path) -> Result<()> {
-        self.validate_rgba()?;
         // Caller chooses an output; refuse to overwrite any existing file.
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(path)?;
-        use image::ImageEncoder;
-        image::codecs::png::PngEncoder::new(file).write_image(
-            &self.rgba,
-            self.width,
-            self.height,
-            image::ExtendedColorType::Rgba8,
-        )?;
-        Ok(())
+        self.write_png_to(file, PngColor::Rgba)
     }
+}
+pub(super) fn check_dimensions(width: u32, height: u32, label: &str) -> Result<()> {
+    ensure!(
+        width > 0
+            && height > 0
+            && width <= 16384
+            && height <= 16384
+            && width as usize * height as usize <= MAX_PIXELS,
+        "invalid {label} dimensions"
+    );
+    Ok(())
 }
 fn tlg(bytes: &[u8]) -> Result<Image> {
     let bytes = if bytes.starts_with(b"TLG0.0\0sds\x1a") {
@@ -151,14 +153,7 @@ fn tlg(bytes: &[u8]) -> Result<Image> {
     let width = r.u32()?;
     let height = r.u32()?;
     let block_height = r.u32()? as usize;
-    ensure!(
-        width > 0
-            && height > 0
-            && width <= 16384
-            && height <= 16384
-            && width as usize * height as usize <= MAX_PIXELS,
-        "invalid TLG5 dimensions"
-    );
+    check_dimensions(width, height, "TLG5")?;
     ensure!(
         block_height > 0 && block_height <= 16384,
         "invalid TLG5 block height"
@@ -203,14 +198,7 @@ fn tlg6(bytes: &[u8]) -> Result<Image> {
     ensure!(r.take(3)? == [0, 0, 0], "unsupported TLG6 flags");
     let width = r.u32()?;
     let height = r.u32()?;
-    ensure!(
-        width > 0
-            && height > 0
-            && width <= 16384
-            && height <= 16384
-            && width as usize * height as usize <= MAX_PIXELS,
-        "invalid TLG6 dimensions"
-    );
+    check_dimensions(width, height, "TLG6")?;
     let max_bits = r.u32()?;
     ensure!(
         max_bits as usize / 8 <= bytes.len() && max_bits <= 64 * 1024 * 1024,
@@ -233,20 +221,34 @@ fn tlg6(bytes: &[u8]) -> Result<Image> {
 }
 
 fn decode_tlg(bytes: &[u8], width: u32, height: u32, colors: usize) -> Result<Image> {
-    let decoded = std::panic::catch_unwind(|| libtlg_rs::load_tlg(Cursor::new(bytes)))
+    let mut decoded = std::panic::catch_unwind(|| libtlg_rs::load_tlg(Cursor::new(bytes)))
         .map_err(|_| anyhow::anyhow!("malformed TLG compressed data"))??;
-    let mut rgba = Vec::with_capacity(width as usize * height as usize * 4);
-    for p in decoded.data.chunks_exact(colors) {
-        if colors == 1 {
-            rgba.extend_from_slice(&[p[0], p[0], p[0], 255]);
-        } else {
-            rgba.extend_from_slice(&[p[2], p[1], p[0], if colors == 4 { p[3] } else { 255 }]);
+    let expected = width as usize * height as usize * 4;
+    let rgba = match colors {
+        4 => {
+            ensure!(decoded.data.len() == expected, "invalid TLG output size");
+            for p in decoded.data.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+            decoded.data
         }
-    }
-    ensure!(
-        rgba.len() == width as usize * height as usize * 4,
-        "invalid TLG output size"
-    );
+        3 => {
+            let mut rgba = Vec::with_capacity(expected);
+            for p in decoded.data.as_chunks::<3>().0 {
+                rgba.extend_from_slice(&[p[2], p[1], p[0], 255]);
+            }
+            ensure!(rgba.len() == expected, "invalid TLG output size");
+            rgba
+        }
+        _ => {
+            let mut rgba = Vec::with_capacity(expected);
+            for &g in &decoded.data {
+                rgba.extend_from_slice(&[g, g, g, 255]);
+            }
+            ensure!(rgba.len() == expected, "invalid TLG output size");
+            rgba
+        }
+    };
     Ok(Image {
         width,
         height,
@@ -326,25 +328,16 @@ impl Audio {
         }
         let format = format.ok_or_else(|| anyhow::anyhow!("wave format chunk missing"))?;
         let data = data.ok_or_else(|| anyhow::anyhow!("wave data chunk missing"))?;
-        let channels = u16::from_le_bytes([format[2], format[3]]);
-        let sample_rate = u32::from_le_bytes([format[4], format[5], format[6], format[7]]);
-        let avg_byte_rate = u32::from_le_bytes([format[8], format[9], format[10], format[11]]);
-        let block_align = u16::from_le_bytes([format[12], format[13]]);
-        let bits_per_sample = u16::from_le_bytes([format[14], format[15]]);
-        #[derive(Clone, Copy)]
-        enum WaveBitDepth {
-            Bits8,
-            Bits16,
-            Bits24,
-            Bits32,
-        }
-        let depth = match bits_per_sample {
-            8 => WaveBitDepth::Bits8,
-            16 => WaveBitDepth::Bits16,
-            24 => WaveBitDepth::Bits24,
-            32 => WaveBitDepth::Bits32,
-            _ => anyhow::bail!("unsupported wave PCM format"),
-        };
+        let mut fmt = Reader::new(&format[2..]);
+        let channels = fmt.u16()?;
+        let sample_rate = fmt.u32()?;
+        let avg_byte_rate = fmt.u32()?;
+        let block_align = fmt.u16()?;
+        let bits_per_sample = fmt.u16()?;
+        ensure!(
+            matches!(bits_per_sample, 8 | 16 | 24 | 32),
+            "unsupported wave PCM format"
+        );
         ensure!(
             (1..=8).contains(&channels) && (1..=768_000).contains(&sample_rate),
             "invalid wave channel count or rate"
@@ -363,21 +356,21 @@ impl Audio {
         );
         let frames = data.len() / usize::from(block_align);
         ensure!(frames <= max_frames, "decoded audio exceeds frame limit");
-        let samples = match depth {
-            WaveBitDepth::Bits8 => data.iter().map(|&b| (i16::from(b) - 128) << 8).collect(),
-            WaveBitDepth::Bits16 => data
+        let samples = match bits_per_sample {
+            8 => data.iter().map(|&b| (i16::from(b) - 128) << 8).collect(),
+            16 => data
                 .as_chunks::<2>()
                 .0
                 .iter()
                 .map(|&b| i16::from_le_bytes(b))
                 .collect(),
-            WaveBitDepth::Bits24 => data
+            24 => data
                 .as_chunks::<3>()
                 .0
                 .iter()
                 .map(|&[_, b1, b2]| i16::from_le_bytes([b1, b2]))
                 .collect(),
-            WaveBitDepth::Bits32 => data
+            _ => data
                 .as_chunks::<4>()
                 .0
                 .iter()
@@ -402,7 +395,7 @@ impl Audio {
         let limit = max_frames
             .checked_mul(channels as usize)
             .ok_or_else(|| anyhow::anyhow!("audio limit overflow"))?;
-        let mut samples = Vec::new();
+        let mut samples = Vec::with_capacity(bytes.len().saturating_mul(8).min(limit).min(4 << 20));
         while let Some(packet) = stream.read_dec_packet_itl()? {
             ensure!(
                 samples.len() + packet.len() <= limit,

@@ -1,6 +1,6 @@
 //! UTF-16 scenario storage and incremental KAGParserEx lexical state.
 use anyhow::{Context, Result, ensure};
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 #[derive(Clone, Debug)]
 pub struct Source {
     pub lines: Vec<Vec<u16>>,
@@ -134,13 +134,15 @@ fn at(s: &[u16], p: usize) -> u16 {
 fn lower(s: &[u16]) -> String {
     // tTJSString::ToLowerCase folds ASCII only. Fullwidth Latin letters and
     // other non-ASCII characters remain part of the exact tag/attribute name.
-    String::from_utf16_lossy(s).to_ascii_lowercase()
+    let mut out = String::from_utf16_lossy(s);
+    out.make_ascii_lowercase();
+    out
 }
 /// Scan one tag. Evaluation remains incremental in the native host; `end` gives
 /// the cursor position at which each attribute's expression is evaluated.
 pub fn scan_tag(source: &Source, position: &mut Position, multiline: bool) -> Result<Tag> {
     let start = position.pos;
-    let mut line = position.line(source).to_vec();
+    let mut line = Cow::Borrowed(position.line(source));
     let line_command = position.buffer.is_none() && start == 0 && line.first() == Some(&64);
     let delim = if line_command { 0 } else { 93 };
     let mut p = start + 1;
@@ -155,137 +157,154 @@ pub fn scan_tag(source: &Source, position: &mut Position, multiline: bool) -> Re
     let name = lower(&line[name_start..p]);
     let mut attributes = Vec::new();
     let mut multi = position.line;
-    loop {
+    let mut done = false;
+    while !done {
         while ws(at(&line, p)) {
             p += 1;
         }
         if at(&line, p) == delim {
-            break;
-        }
-        if multiline && at(&line, p) == 92 && at(&line, p + 1) == 0 {
-            multi += 1;
-            let next = source
-                .lines
-                .get(multi)
-                .context("missing KAG continuation line")?;
-            ensure!(
-                next.first() == Some(&59),
-                "KAG continuation must start with ';'"
-            );
-            line.pop();
-            line.extend_from_slice(&next[1..]);
-            position.buffer = Some(line.clone());
-        }
-        ensure!(at(&line, p) != 0, "unterminated KAG tag");
-        if at(&line, p) == 42 {
-            p += 1;
-            attributes.push(Attribute {
-                name: String::new(),
-                value: Vec::new(),
-                entity: false,
-                macro_arg: false,
-                all: true,
-                end: p,
-            });
-            continue;
-        }
-        let begin = p;
-        while at(&line, p) != 0 && !ws(at(&line, p)) && at(&line, p) != 61 && at(&line, p) != delim
-        {
-            p += 1;
-        }
-        let key = lower(&line[begin..p]);
-        while ws(at(&line, p)) {
-            p += 1;
-        }
-        let mut entity = false;
-        let mut macro_arg = false;
-        let mut value = Vec::new();
-        if at(&line, p) != 61 {
-            value.extend("true".encode_utf16());
+            done = true;
         } else {
-            p += 1;
-            while ws(at(&line, p)) {
-                p += 1;
+            if multiline && at(&line, p) == 92 && at(&line, p + 1) == 0 {
+                multi += 1;
+                let next = source
+                    .lines
+                    .get(multi)
+                    .context("missing KAG continuation line")?;
+                ensure!(
+                    next.first() == Some(&59),
+                    "KAG continuation must start with ';'"
+                );
+                let owned = line.to_mut();
+                owned.pop();
+                owned.extend_from_slice(&next[1..]);
             }
-            ensure!(at(&line, p) != 0, "missing KAG attribute value");
-            match at(&line, p) {
-                38 => {
-                    entity = true;
-                    p += 1;
-                }
-                37 => {
-                    macro_arg = true;
-                    p += 1;
-                }
-                _ => {}
-            }
-            let quote = if matches!(at(&line, p), 34 | 39) {
-                let c = line[p];
+            ensure!(at(&line, p) != 0, "unterminated KAG tag");
+            if at(&line, p) == 42 {
                 p += 1;
-                c
+                attributes.push(Attribute {
+                    name: String::new(),
+                    value: Vec::new(),
+                    entity: false,
+                    macro_arg: false,
+                    all: true,
+                    end: p,
+                });
             } else {
-                0
-            };
-            let begin = p;
-            while at(&line, p) != 0
-                && if quote != 0 {
-                    at(&line, p) != quote
-                } else {
-                    at(&line, p) != delim && !ws(at(&line, p))
-                }
-            {
-                if at(&line, p) == 96 {
+                let begin = p;
+                while at(&line, p) != 0
+                    && !ws(at(&line, p))
+                    && at(&line, p) != 61
+                    && at(&line, p) != delim
+                {
                     p += 1;
-                    ensure!(at(&line, p) != 0, "truncated KAG escape");
                 }
-                p += 1;
-            }
-            ensure!(
-                quote == 0 || at(&line, p) == quote,
-                "unterminated KAG attribute quote"
-            );
-            ensure!(line_command || at(&line, p) != 0, "unterminated KAG tag");
-            let mut q = begin;
-            if !entity && q < p && line[q] == 38 {
-                entity = true;
-                q += 1;
-            }
-            if !macro_arg && q < p && line[q] == 37 {
-                macro_arg = true;
-                q += 1;
-            }
-            while q < p {
-                if line[q] == 96 {
-                    q += 1;
+                let key = lower(&line[begin..p]);
+                while ws(at(&line, p)) {
+                    p += 1;
                 }
-                if q < p {
-                    value.push(line[q]);
-                    q += 1;
-                }
-            }
-            if quote != 0 {
-                p += 1;
+                let mut entity = false;
+                let mut macro_arg = false;
+                let value = if at(&line, p) != 61 {
+                    vec![b't' as u16, b'r' as u16, b'u' as u16, b'e' as u16]
+                } else {
+                    p += 1;
+                    while ws(at(&line, p)) {
+                        p += 1;
+                    }
+                    ensure!(at(&line, p) != 0, "missing KAG attribute value");
+                    match at(&line, p) {
+                        38 => {
+                            entity = true;
+                            p += 1;
+                        }
+                        37 => {
+                            macro_arg = true;
+                            p += 1;
+                        }
+                        _ => {}
+                    }
+                    let quote = if matches!(at(&line, p), 34 | 39) {
+                        let c = line[p];
+                        p += 1;
+                        c
+                    } else {
+                        0
+                    };
+                    let begin = p;
+                    let mut has_escape = false;
+                    while at(&line, p) != 0
+                        && if quote != 0 {
+                            at(&line, p) != quote
+                        } else {
+                            at(&line, p) != delim && !ws(at(&line, p))
+                        }
+                    {
+                        if at(&line, p) == 96 {
+                            has_escape = true;
+                            p += 1;
+                            ensure!(at(&line, p) != 0, "truncated KAG escape");
+                        }
+                        p += 1;
+                    }
+                    ensure!(
+                        quote == 0 || at(&line, p) == quote,
+                        "unterminated KAG attribute quote"
+                    );
+                    ensure!(line_command || at(&line, p) != 0, "unterminated KAG tag");
+                    let mut q = begin;
+                    if !entity && q < p && line[q] == 38 {
+                        entity = true;
+                        q += 1;
+                    }
+                    if !macro_arg && q < p && line[q] == 37 {
+                        macro_arg = true;
+                        q += 1;
+                    }
+                    let val = if !has_escape {
+                        line[q..p].to_vec()
+                    } else {
+                        let mut val = Vec::with_capacity(p - q);
+                        while q < p {
+                            if line[q] == 96 {
+                                q += 1;
+                            }
+                            if q < p {
+                                val.push(line[q]);
+                                q += 1;
+                            }
+                        }
+                        val
+                    };
+                    if quote != 0 {
+                        p += 1;
+                    }
+                    val
+                };
+                attributes.push(Attribute {
+                    name: key,
+                    value,
+                    entity,
+                    macro_arg,
+                    all: false,
+                    end: p,
+                });
+                ensure!(
+                    attributes.len() <= 65536,
+                    "KAG tag attribute limit exceeded"
+                );
             }
         }
-        attributes.push(Attribute {
-            name: key,
-            value,
-            entity,
-            macro_arg,
-            all: false,
-            end: p,
-        });
-        ensure!(
-            attributes.len() <= 65536,
-            "KAG tag attribute limit exceeded"
-        );
     }
-    position.pos = p;
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(p - start + 1);
     raw.push(91);
     raw.extend_from_slice(&line[start + 1..p]);
     raw.push(93);
+    let multiline_end = (multi > position.line).then_some(multi);
+    if let Cow::Owned(buf) = line {
+        position.buffer = Some(buf);
+    }
+    position.pos = p;
     Ok(Tag {
         name,
         attributes,
@@ -293,6 +312,6 @@ pub fn scan_tag(source: &Source, position: &mut Position, multiline: bool) -> Re
         start,
         delimiter: p,
         line_command,
-        multiline_end: (multi > position.line).then_some(multi),
+        multiline_end,
     })
 }

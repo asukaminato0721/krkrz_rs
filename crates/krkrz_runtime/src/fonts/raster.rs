@@ -22,12 +22,17 @@ pub(crate) struct TextGlyph {
 
 pub(crate) struct TextRasterizer {
     face: Face,
-    smooth: HintingInstance,
-    mono: HintingInstance,
+    smooth: Option<HintingInstance>,
+    mono: Option<HintingInstance>,
     style: FontStyle,
-    ascent: i32,
+    sin: f64,
+    cos: f64,
+    origin_offset: [i32; 2],
+    transform: Transform,
+    bold_strength: Option<f32>,
     lines: Vec<(i32, i32)>,
     prerendered: Option<Arc<prerendered::PrerenderedFont>>,
+    pen: Pen,
 }
 
 impl FontBook {
@@ -75,19 +80,38 @@ impl FontBook {
                 }
             }
         }
-        let outlines = font.outline_glyphs();
-        let size = Size::new(height as f32);
-        let smooth =
-            HintingInstance::new(&outlines, size, LocationRef::default(), Target::default())?;
-        let mono = HintingInstance::new(&outlines, size, LocationRef::default(), Target::Mono)?;
+        let angle = style.angle as f64 * std::f64::consts::PI / 1800.0;
+        let (sin, cos) = angle.sin_cos();
+        let angle90 = angle + std::f64::consts::FRAC_PI_2;
+        let origin_offset = [
+            (-angle90.cos() * ascent as f64) as i32,
+            (angle90.sin() * ascent as f64) as i32,
+        ];
+        let shear = if style.italic { 0.25 } else { 0.0 };
+        let transform = Transform::new(
+            cos as f32,
+            -sin as f32,
+            (cos * shear - sin) as f32,
+            -(sin * shear + cos) as f32,
+            0.0,
+            0.0,
+        );
+        let bold_strength = style
+            .bold
+            .then_some(((height * 64 + 12) / 24) as f32 / 64.0);
         Ok(TextRasterizer {
             face: source.clone(),
-            smooth,
-            mono,
+            smooth: None,
+            mono: None,
             style: style.clone(),
-            ascent,
+            sin,
+            cos,
+            origin_offset,
+            transform,
+            bold_strength,
             lines,
             prerendered: self.prerendered.get(style).cloned(),
+            pen: Pen::default(),
         })
     }
 }
@@ -98,21 +122,37 @@ impl TextRasterizer {
             && let Some(item) = font.find(unit)
         {
             let mut glyph = font.glyph(item)?;
-            let angle90 = self.style.angle as f64 * std::f64::consts::PI / 1800.0
-                + std::f64::consts::FRAC_PI_2;
-            glyph.left += (-angle90.cos() * self.ascent as f64) as i32;
-            glyph.top += (angle90.sin() * self.ascent as f64) as i32;
+            glyph.left += self.origin_offset[0];
+            glyph.top += self.origin_offset[1];
             return Ok(glyph);
         }
         let font = skrifa::FontRef::from_index(&self.face.data, self.face.index)?;
         let id = font.charmap().map(unit as u32).unwrap_or_default();
-        let linear_advance =
-            advance_width(&font, id, self.style.height.unsigned_abs() as f32).round() as i32;
+        let height = self.style.height.unsigned_abs() as f32;
+        let linear_advance = advance_width(&font, id, height).round() as i32;
         let mut advance = linear_advance;
-        let mut pen = Pen::default();
-        if let Some(glyph) = font.outline_glyphs().get(id) {
-            let hinting = if antialias { &self.smooth } else { &self.mono };
-            let adjusted = glyph.draw(DrawSettings::hinted(hinting, false), &mut pen)?;
+        self.pen.0.clear();
+        let outlines = font.outline_glyphs();
+        if let Some(glyph) = outlines.get(id) {
+            let slot = if antialias {
+                &mut self.smooth
+            } else {
+                &mut self.mono
+            };
+            let hinting = match slot {
+                Some(h) => h,
+                None => slot.insert(HintingInstance::new(
+                    &outlines,
+                    Size::new(height),
+                    LocationRef::default(),
+                    if antialias {
+                        Target::default()
+                    } else {
+                        Target::Mono
+                    },
+                )?),
+            };
+            let adjusted = glyph.draw(DrawSettings::hinted(hinting, false), &mut self.pen)?;
             if self.style.bold {
                 advance += adjusted
                     .advance_width
@@ -124,44 +164,26 @@ impl TextRasterizer {
         } else if self.style.bold {
             advance += linear_advance / 50 + 1;
         }
-        let angle = self.style.angle as f64 * std::f64::consts::PI / 1800.0;
-        let (sin, cos) = angle.sin_cos();
-        let shear = if self.style.italic { 0.25 } else { 0.0 };
-        // Outlines use a Y-up baseline; the bitmap and layer use Y-down.
-        let transform = Transform::new(
-            cos as f32,
-            -sin as f32,
-            (cos * shear - sin) as f32,
-            -(sin * shear + cos) as f32,
-            0.0,
-            0.0,
-        );
-        let (mut coverage, left, top, width, height) = render_outline(
-            &pen.0,
-            transform,
-            self.style
-                .bold
-                .then_some(((self.style.height.unsigned_abs() * 64 + 12) / 24) as f32 / 64.0),
-        )?;
-        for value in &mut coverage {
-            *value = if antialias {
-                ((*value as u16 * 65) >> 8) as u8
-            } else if *value >= 128 {
-                64
-            } else {
-                0
-            };
+        let (mut coverage, left, top, width, height) =
+            render_outline(&self.pen.0, self.transform, self.bold_strength)?;
+        if antialias {
+            for value in &mut coverage {
+                *value = ((*value as u16 * 65) >> 8) as u8;
+            }
+        } else {
+            for value in &mut coverage {
+                *value = if *value >= 128 { 64 } else { 0 };
+            }
         }
-        let angle90 = angle + std::f64::consts::FRAC_PI_2;
         let mut result = TextGlyph {
-            left: left + (-angle90.cos() * self.ascent as f64) as i32,
-            top: top + (angle90.sin() * self.ascent as f64) as i32,
+            left: left + self.origin_offset[0],
+            top: top + self.origin_offset[1],
             width,
             height,
             coverage,
             advance: [
-                (cos * advance as f64) as i32,
-                (-sin * advance as f64) as i32,
+                (self.cos * advance as f64) as i32,
+                (-self.sin * advance as f64) as i32,
             ],
         };
         for &(y, thickness) in &self.lines {

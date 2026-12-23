@@ -17,23 +17,32 @@ pub fn local_storage_path(name: &str) -> &str {
 /// Archive names use ASCII case folding, not Unicode case folding.
 pub fn storage_name(name: &str) -> Result<String> {
     ensure!(!name.contains('\0'), "NUL in storage name");
-    let name = name.replace('\\', "/").to_ascii_lowercase();
     ensure!(
-        !name.starts_with('/') && !name.contains(':'),
+        !name.starts_with(['/', '\\']) && !name.contains(':'),
         "absolute storage name: {name}"
     );
-    let mut parts = Vec::new();
-    for part in name.split('/') {
+    let mut out = String::with_capacity(name.len());
+    for part in name.split(['/', '\\']) {
         match part {
             "" | "." => (),
             ".." => {
-                ensure!(parts.pop().is_some(), "storage escapes root: {name}");
+                ensure!(!out.is_empty(), "storage escapes root: {name}");
+                match out.rfind('/') {
+                    Some(pos) => out.truncate(pos),
+                    None => out.clear(),
+                }
             }
-            _ => parts.push(part),
+            _ => {
+                if !out.is_empty() {
+                    out.push('/');
+                }
+                out.push_str(part);
+            }
         }
     }
-    ensure!(!parts.is_empty(), "empty storage name");
-    Ok(parts.join("/"))
+    ensure!(!out.is_empty(), "empty storage name");
+    out.make_ascii_lowercase();
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug)]

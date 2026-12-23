@@ -1,33 +1,31 @@
-use crate::{Preprocessor, Value};
+use crate::{Preprocessor, Value, vm::LineCol};
 use anyhow::{Result, bail, ensure};
-use krkrz_core::SourceLocation;
 use std::collections::VecDeque;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Name(String),
     Regex { pattern: String, flags: String },
     Literal(Value),
-    Symbol(String),
+    Symbol(&'static str),
     Eof,
 }
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: Kind,
-    pub location: SourceLocation,
+    pub location: LineCol,
 }
 struct Lexer<'a> {
     source: &'a str,
-    storage: &'a str,
     pos: usize,
-    line: usize,
-    column: usize,
+    line: u32,
+    column: u32,
     pending: VecDeque<Token>,
     interpolation_depth: usize,
     preprocessor: Option<&'a mut Preprocessor>,
     conditionals: Vec<bool>,
     reserved: bool,
     expect_operand: bool,
-    last_name: Option<String>,
+    last_was_control: bool,
     control_parentheses: Vec<bool>,
 }
 impl Lexer<'_> {
@@ -79,13 +77,13 @@ impl Lexer<'_> {
             self.bump();
         }
         let quote = self.bump().unwrap();
-        let symbol = |s: &str| Token {
-            kind: Kind::Symbol(s.into()),
-            location: at.clone(),
+        let symbol = |s: &'static str| Token {
+            kind: Kind::Symbol(s),
+            location: at,
         };
         let literal = |s: Vec<u16>| Token {
             kind: Kind::Literal(Value::from_utf16(s)),
-            location: at.clone(),
+            location: at,
         };
         let mut tokens = vec![symbol("("), literal(vec![])];
         let mut units = vec![];
@@ -116,30 +114,34 @@ impl Lexer<'_> {
                 tokens.push(symbol("+"));
                 tokens.push(Token {
                     kind: Kind::Name("string".into()),
-                    location: at.clone(),
+                    location: at,
                 });
                 tokens.push(symbol("("));
                 self.expect_operand = true;
                 let mut nesting = 0usize;
-                loop {
+                let mut closed = false;
+                while !closed {
                     let token = self.next()?;
                     ensure!(
                         token.kind != Kind::Eof,
                         "unterminated interpolation expression"
                     );
-                    if let Kind::Symbol(s) = &token.kind {
+                    if let Kind::Symbol(s) = token.kind {
                         if s == terminator && nesting == 0 {
-                            break;
+                            closed = true;
+                        } else {
+                            if matches!(s, "(" | "[" | "%[" | "{") {
+                                nesting += 1;
+                            }
+                            if matches!(s, ")" | "]" | "}") {
+                                ensure!(nesting > 0, "unbalanced interpolation expression");
+                                nesting -= 1;
+                            }
+                            tokens.push(token);
                         }
-                        if ["(", "[", "%[", "{"].contains(&s.as_str()) {
-                            nesting += 1;
-                        }
-                        if [")", "]", "}"].contains(&s.as_str()) {
-                            ensure!(nesting > 0, "unbalanced interpolation expression");
-                            nesting -= 1;
-                        }
+                    } else {
+                        tokens.push(token);
                     }
-                    tokens.push(token);
                     ensure!(
                         tokens.len() < 1_000_000,
                         "interpolation token limit exceeded"
@@ -158,9 +160,9 @@ impl Lexer<'_> {
         self.interpolation_depth -= 1;
         Ok(tokens)
     }
-    fn location(&self) -> SourceLocation {
-        SourceLocation {
-            storage: self.storage.into(),
+    #[inline]
+    fn location(&self) -> LineCol {
+        LineCol {
             line: self.line,
             column: self.column,
         }
@@ -175,9 +177,40 @@ impl Lexer<'_> {
             self.line += 1;
             self.column = 1;
         } else {
-            self.column += c.len_utf16();
+            self.column += c.len_utf16() as u32;
         }
         Some(c)
+    }
+    fn skip_comment(&mut self, stop_at_cr: bool) -> Result<bool> {
+        if self.source[self.pos..].starts_with("//") {
+            while self
+                .peek()
+                .is_some_and(|c| c != '\n' && (!stop_at_cr || c != '\r'))
+            {
+                self.bump();
+            }
+            Ok(true)
+        } else if self.source[self.pos..].starts_with("/*") {
+            self.bump();
+            self.bump();
+            let mut depth = 1;
+            while depth > 0 {
+                if self.source[self.pos..].starts_with("/*") {
+                    self.bump();
+                    self.bump();
+                    depth += 1;
+                } else if self.source[self.pos..].starts_with("*/") {
+                    self.bump();
+                    self.bump();
+                    depth -= 1;
+                } else {
+                    ensure!(self.bump().is_some(), "unterminated TJS comment");
+                }
+            }
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
     fn directive(&mut self) -> Result<bool> {
         if self.preprocessor.is_none() {
@@ -234,77 +267,53 @@ impl Lexer<'_> {
         Ok(true)
     }
     fn skip(&mut self) -> Result<()> {
-        loop {
+        let mut scanning = true;
+        while scanning {
             while self.peek().is_some_and(char::is_whitespace) {
                 self.bump();
             }
-            if self.source[self.pos..].starts_with("//") {
-                while self.peek().is_some_and(|c| c != '\n') {
-                    self.bump();
-                }
-            } else if self.source[self.pos..].starts_with("/*") {
-                self.bump();
-                self.bump();
-                let mut depth = 1;
-                while depth > 0 {
-                    if self.source[self.pos..].starts_with("/*") {
-                        self.bump();
-                        self.bump();
-                        depth += 1;
-                    } else if self.source[self.pos..].starts_with("*/") {
-                        self.bump();
-                        self.bump();
-                        depth -= 1;
-                    } else {
-                        ensure!(self.bump().is_some(), "unterminated TJS comment");
-                    }
-                }
-            } else if self.directive()? {
-                continue;
+            if self.skip_comment(false)? || self.directive()? {
+                // Keep skipping after comment or preprocessor directive.
             } else if self.conditionals.last() == Some(&false) {
                 ensure!(self.bump().is_some(), "unterminated @if");
             } else {
-                return Ok(());
+                scanning = false;
             }
         }
+        Ok(())
     }
     fn next(&mut self) -> Result<Token> {
         let token = self.next_inner()?;
         self.expect_operand = match &token.kind {
-            Kind::Name(n) => [
-                "return",
-                "throw",
-                "typeof",
-                "delete",
-                "invalidate",
-                "isvalid",
-                "instanceof",
-                "incontextof",
-                "new",
-                "case",
-                "else",
-                "int",
-                "real",
-                "string",
-            ]
-            .contains(&n.as_str()),
-            Kind::Literal(_) | Kind::Regex { .. } => false,
-            Kind::Symbol(s) if s == "(" => {
-                self.control_parentheses
-                    .push(self.last_name.as_deref().is_some_and(|n| {
-                        ["if", "while", "for", "with", "switch", "catch"].contains(&n)
-                    }));
+            Kind::Name(n) => matches!(
+                n.as_str(),
+                "return"
+                    | "throw"
+                    | "typeof"
+                    | "delete"
+                    | "invalidate"
+                    | "isvalid"
+                    | "instanceof"
+                    | "incontextof"
+                    | "new"
+                    | "case"
+                    | "else"
+                    | "int"
+                    | "real"
+                    | "string"
+            ),
+            Kind::Literal(_) | Kind::Regex { .. } | Kind::Eof => false,
+            Kind::Symbol("(") => {
+                self.control_parentheses.push(self.last_was_control);
                 true
             }
-            Kind::Symbol(s) if s == ")" => self.control_parentheses.pop().unwrap_or(false),
-            Kind::Symbol(s) => !["]", "++", "--"].contains(&s.as_str()),
-            Kind::Eof => false,
+            Kind::Symbol(")") => self.control_parentheses.pop().unwrap_or(false),
+            Kind::Symbol(s) => !matches!(*s, "]" | "++" | "--"),
         };
-        self.last_name = if let Kind::Name(n) = &token.kind {
-            Some(n.clone())
-        } else {
-            None
-        };
+        self.last_was_control = matches!(
+            &token.kind,
+            Kind::Name(n) if matches!(n.as_str(), "if" | "while" | "for" | "with" | "switch" | "catch")
+        );
         Ok(token)
     }
     fn next_inner(&mut self) -> Result<Token> {
@@ -520,27 +529,90 @@ impl Lexer<'_> {
                 }
                 Kind::Literal(Value::from_utf16(units))
             } else {
-                let mut symbol = None;
-                for op in [
-                    ">>>=", "&&=", "||=", "===", "!==", ">>>", "<<=", ">>=", "<->", "...", "==",
-                    "!=", "<=", ">=", "&&", "||", "<<", ">>", "+=", "-=", "*=", "/=", "%=", "\\=",
-                    "&=", "|=", "^=", "++", "--", "=>", "%[", "<%", "%>",
-                ] {
-                    if self.source[self.pos..].starts_with(op) {
-                        for _ in op.chars() {
-                            self.bump();
-                        }
-                        // Upstream lexes the fat arrow as the comma token,
-                        // including in arrays, arguments and declarations.
-                        symbol = Some(if op == "=>" { "," } else { op }.to_string());
-                        break;
+                let rest = &self.source[self.pos..];
+                let sym: Option<&'static str> = match c {
+                    '{' => Some("{"),
+                    '}' => Some("}"),
+                    '[' => Some("["),
+                    ']' => Some("]"),
+                    '(' => Some("("),
+                    ')' => Some(")"),
+                    ';' => Some(";"),
+                    ',' => Some(","),
+                    '?' => Some("?"),
+                    ':' => Some(":"),
+                    '~' => Some("~"),
+                    '@' => Some("@"),
+                    '#' => Some("#"),
+                    '$' => Some("$"),
+                    '>' => Some(
+                        [">>>=", ">>>", ">>=", ">>", ">="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or(">"),
+                    ),
+                    '<' => Some(
+                        ["<->", "<<=", "<<", "<=", "<%"]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("<"),
+                    ),
+                    '=' => Some(
+                        ["===", "==", "=>"]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("="),
+                    ),
+                    '!' => Some(
+                        ["!==", "!="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("!"),
+                    ),
+                    '&' => Some(
+                        ["&&=", "&&", "&="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("&"),
+                    ),
+                    '|' => Some(
+                        ["||=", "||", "|="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("|"),
+                    ),
+                    '+' => Some(
+                        ["++", "+="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("+"),
+                    ),
+                    '-' => Some(
+                        ["--", "-="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("-"),
+                    ),
+                    '%' => Some(
+                        ["%[", "%>", "%="]
+                            .into_iter()
+                            .find(|op| rest.starts_with(op))
+                            .unwrap_or("%"),
+                    ),
+                    '.' => Some(if rest.starts_with("...") { "..." } else { "." }),
+                    '*' => Some(if rest.starts_with("*=") { "*=" } else { "*" }),
+                    '/' => Some(if rest.starts_with("/=") { "/=" } else { "/" }),
+                    '\\' => Some(if rest.starts_with("\\=") { "\\=" } else { "\\" }),
+                    '^' => Some(if rest.starts_with("^=") { "^=" } else { "^" }),
+                    _ => None,
+                };
+                if let Some(op) = sym {
+                    for _ in 0..op.len() {
+                        self.bump();
                     }
-                }
-                if let Some(s) = symbol {
-                    Kind::Symbol(s)
-                } else if "{}[]();,.?:+-*/%\\!~&|^=<>@#$".contains(c) {
-                    self.bump();
-                    Kind::Symbol(c.to_string())
+                    // Upstream lexes the fat arrow as the comma token,
+                    // including in arrays, arguments and declarations.
+                    Kind::Symbol(if op == "=>" { "," } else { op })
                 } else {
                     bail!("unsupported TJS character {c:?}")
                 }
@@ -569,7 +641,6 @@ fn lex_inner(
 ) -> Result<Vec<Token>> {
     let mut lexer = Lexer {
         source,
-        storage,
         pos: 0,
         line: 1,
         column: 1,
@@ -579,21 +650,20 @@ fn lex_inner(
         conditionals: vec![],
         reserved,
         expect_operand: true,
-        last_name: None,
+        last_was_control: false,
         control_parentheses: vec![],
     };
     let mut result = Vec::new();
-    loop {
+    let mut done = false;
+    while !done {
         let token = lexer
             .next()
             .map_err(|e| anyhow::anyhow!("{storage}:{}:{}: {e}", lexer.line, lexer.column))?;
-        let done = token.kind == Kind::Eof;
+        done = token.kind == Kind::Eof;
         result.push(token);
         ensure!(result.len() <= 1_000_000, "TJS token budget exceeded");
-        if done {
-            return Ok(result);
-        }
     }
+    Ok(result)
 }
 #[cfg(test)]
 mod tests {

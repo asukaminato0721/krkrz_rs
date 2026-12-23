@@ -3,10 +3,7 @@ use crate::fonts::TextGlyph;
 use std::{collections::BTreeMap, sync::Arc};
 
 fn charge(budget: &mut u64, amount: u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(amount)
-        .ok_or_else(|| unsupported("Layer text execution budget exceeded"))?;
-    Ok(())
+    crate::charge_budget(budget, amount, "Layer text")
 }
 
 impl Services {
@@ -17,25 +14,18 @@ impl Services {
         budget: &mut u64,
     ) -> Result<Value> {
         ensure!(args.len() >= 4, "Layer.drawText: missing arguments");
-        let option = |i: usize, default| -> Result<i32> {
-            Ok(args
-                .get(i)
-                .filter(|v| !matches!(v, Value::Void))
-                .map(int)
-                .transpose()?
-                .unwrap_or(default))
-        };
-        let (x, y) = (int(&args[0])? as i64, int(&args[1])? as i64);
+        let call = crate::CallArgs::new(args, "Layer.drawText");
+        let (x, y) = (call.int(0)? as i64, call.int(1)? as i64);
         let Value::String(text) = args[2].unary("string")? else {
             unreachable!()
         };
         let color = rgb(args[3].integer()? as u32);
-        let mut opacity = option(4, 255)?;
-        let aa = option(5, 1)? != 0;
-        let shadow_level = option(6, 0)?;
-        let shadow_color = rgb(option(7, 0)? as u32);
-        let shadow_width = option(8, 0)?;
-        let shadow_offset = [option(9, 0)? as i64, option(10, 0)? as i64];
+        let mut opacity = call.opt_int(4, 255)?;
+        let aa = call.opt_int(5, 1)? != 0;
+        let shadow_level = call.opt_int(6, 0)?;
+        let shadow_color = rgb(call.opt_int(7, 0)? as u32);
+        let shadow_width = call.opt_int(8, 0)?;
+        let shadow_offset = [call.opt_int(9, 0)? as i64, call.opt_int(10, 0)? as i64];
         let layer = &self.layers[&id];
         let face = layer.draw_face();
         ensure!(matches!(face, 0 | 1 | 4), "invalid drawText draw face");
@@ -155,13 +145,17 @@ impl TextGlyph {
         let scale = (1 << 18) / total;
         for (dx, dy, weight) in kernel {
             let weight = (weight * scale * level as i64) >> 8;
+            let dst_y_off = (dy + radius as i32) as usize;
+            let dst_x_off = (dx + radius as i32) as usize;
             for y in 0..self.height {
-                for x in 0..self.width {
-                    let dest = ((y as i32 + dy + radius as i32) as usize) * result.width
-                        + (x as i32 + dx + radius as i32) as usize;
-                    result.coverage[dest] = (result.coverage[dest] as i64
-                        + ((self.coverage[y * self.width + x] as i64 * weight) >> 18))
-                        .min(64) as u8;
+                let src_row = &self.coverage[y * self.width..(y + 1) * self.width];
+                let dst_row =
+                    &mut result.coverage[(y + dst_y_off) * result.width + dst_x_off..];
+                for (x, &src) in src_row.iter().enumerate() {
+                    if src != 0 {
+                        let d = &mut dst_row[x];
+                        *d = (*d as i64 + ((src as i64 * weight) >> 18)).min(64) as u8;
+                    }
                 }
             }
         }
@@ -194,36 +188,44 @@ impl Layer {
         }
         charge(budget, ((right - left) * (bottom - top)) as u64)?;
         let face = self.draw_face();
+        let hold = self.hold_alpha;
         self.prepare_image_write(available)?;
         let image = Arc::make_mut(self.image.as_mut().unwrap());
+        let alpha_table = (opacity >= 0 && face == 0).then(text_alpha_weight_table);
+        let pair_limit = (right - left) as usize / 2 * 2;
+        let skip_zero_pairs = opacity == 255 && face == 0;
+        let img_w = image.width as usize;
         for dy in top..bottom {
+            let src_row_base = (dy - y) as usize * glyph.width;
+            let dst_row_base = dy as usize * img_w;
             for dx in left..right {
-                let sample = (dy - y) as usize * glyph.width + (dx - x) as usize;
+                let sample = src_row_base + (dx - x) as usize;
                 let coverage = glyph.coverage[sample] as i32;
                 // The historical MMX alpha routine skips fully empty pixel pairs.
                 // Its scalar tail still performs table lookup for zero coverage.
-                if opacity == 255 && face == 0 && coverage == 0 {
+                let skip = skip_zero_pairs && coverage == 0 && {
                     let column = (dx - left) as usize;
-                    if column < (right - left) as usize / 2 * 2 {
+                    column < pair_limit && {
                         let partner = if column & 1 == 0 {
                             sample + 1
                         } else {
                             sample - 1
                         };
-                        if glyph.coverage[partner] == 0 {
-                            continue;
-                        }
+                        glyph.coverage[partner] == 0
                     }
+                };
+                if !skip {
+                    let i = (dst_row_base + dx as usize) * 4;
+                    text_pixel(
+                        &mut image.rgba[i..i + 4],
+                        coverage,
+                        color,
+                        face,
+                        hold,
+                        opacity,
+                        alpha_table,
+                    );
                 }
-                let i = (dy as usize * image.width as usize + dx as usize) * 4;
-                text_pixel(
-                    &mut image.rgba[i..i + 4],
-                    coverage,
-                    color,
-                    face,
-                    self.hold_alpha,
-                    opacity,
-                );
             }
         }
         self.image_modified = true;
@@ -231,7 +233,15 @@ impl Layer {
     }
 }
 
-fn text_pixel(p: &mut [u8], coverage: i32, color: [u8; 3], face: i32, hold: bool, opacity: i32) {
+fn text_pixel(
+    p: &mut [u8],
+    coverage: i32,
+    color: [u8; 3],
+    face: i32,
+    hold: bool,
+    opacity: i32,
+    alpha_table: Option<&[u8]>,
+) {
     if opacity < 0 {
         let strength = -opacity;
         p[3] = if strength == 255 {
@@ -247,7 +257,7 @@ fn text_pixel(p: &mut [u8], coverage: i32, color: [u8; 3], face: i32, hold: bool
         (coverage * opacity) >> 8
     };
     if face == 0 {
-        let weight = text_alpha_weight(p[3], a as u8);
+        let weight = alpha_table.unwrap()[a as usize * 256 + p[3] as usize] as i32;
         for i in 0..3 {
             p[i] = (p[i] as i32 + (((color[i] as i32 - p[i] as i32) * weight) >> 8)) as u8;
         }
@@ -282,10 +292,10 @@ fn text_pixel(p: &mut [u8], coverage: i32, color: [u8; 3], face: i32, hold: bool
     }
 }
 
-fn text_alpha_weight(destination: u8, source: u8) -> i32 {
+fn text_alpha_weight_table() -> &'static [u8] {
     use std::sync::OnceLock;
     static TABLE: OnceLock<Box<[u8]>> = OnceLock::new();
-    let table = TABLE.get_or_init(|| {
+    TABLE.get_or_init(|| {
         let mut table = vec![0; 65 * 256];
         for b in 0..65 {
             for a in 0..256 {
@@ -301,6 +311,5 @@ fn text_alpha_weight(destination: u8, source: u8) -> i32 {
             }
         }
         table.into_boxed_slice()
-    });
-    table[source as usize * 256 + destination as usize] as i32
+    })
 }

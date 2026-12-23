@@ -24,7 +24,6 @@ pub(crate) struct Video {
     layers: [Value; 2],
     segment: [i32; 2],
     period: i32,
-    task: Option<crate::coroutine::TaskId>,
 }
 impl Default for Video {
     fn default() -> Self {
@@ -45,7 +44,6 @@ impl Default for Video {
             layers: [Value::NULL, Value::NULL],
             segment: [-1, -1],
             period: -1,
-            task: None,
         }
     }
 }
@@ -132,28 +130,11 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("VideoOverlay requires an object context")
-        };
-        let id = reference
-            .object()
-            .context("VideoOverlay requires a non-null context")?;
-        if operation == "@initialize" {
-            self.videos.entry(id).or_default();
-            return Ok(Value::Void);
+        let id = crate::NativeStore::<Video>::id(context)?;
+        if let Some(value) = self.videos.lifecycle(id, operation) {
+            return Ok(value);
         }
-        if operation == "@invalidate" {
-            if let Some(video) = self.videos.remove(&id)
-                && let Some(task) = video.task
-            {
-                self.video_tasks.cancel(task);
-            }
-            return Ok(Value::Void);
-        }
-        ensure!(
-            self.videos.contains_key(&id),
-            "context has no VideoOverlay native instance"
-        );
+        self.videos.require(id)?;
         let arg = |i| args.get(i).context("VideoOverlay: missing argument");
         if operation == "VideoOverlay" {
             let owner = arg(0)?.clone();
@@ -203,7 +184,6 @@ impl Services {
             video
                 .events
                 .push((video.generation, "onStatusChanged", Value::string("stop")));
-            self.video_sync_task(id)?;
             self.video_present(id)?;
             self.video_dispatch_native_events(vm, id, budget)?;
             return Ok(Value::Void);
@@ -224,17 +204,12 @@ impl Services {
                 args.len() >= names.len(),
                 "video event has missing arguments"
             );
-            let event = vm.new_dictionary()?;
-            vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-            vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
-            for (name, value) in names.iter().zip(args) {
-                vm.set_member(&event, &Value::string(name), value.clone())?;
-            }
-            let action =
-                vm.get_property(&owner, &Value::string("action"), true, false, self, budget)?;
-            if !matches!(action, Value::Void) {
-                vm.call_function(&action, &owner, &[event], self, budget)?;
-            }
+            let extra: Vec<_> = names
+                .iter()
+                .copied()
+                .zip(args.iter().cloned())
+                .collect();
+            self.dispatch_action_event(vm, &owner, None, operation, id, &extra, true, budget)?;
             return Ok(Value::Void);
         }
         if operation == "setMixingLayer" && self.videos[&id].movie.is_some() {
@@ -248,7 +223,7 @@ impl Services {
         {
             for layer in self.videos[&id].layers.clone() {
                 if layer != Value::NULL {
-                    self.layer_call(vm, operation, &layer, args, budget)?;
+                    self.layer_call(vm, 0, operation, &layer, args, budget)?;
                 }
             }
         }
@@ -279,9 +254,6 @@ impl Services {
                 self.videos.get_mut(&id).unwrap().events.clear();
             }
             if let Some(value) = self.video_loaded_call(id, operation, args)? {
-                if transport {
-                    self.video_sync_task(id)?;
-                }
                 if matches!(
                     operation,
                     "set:position" | "set:frame" | "rewind" | "prepare"
@@ -353,15 +325,15 @@ impl Services {
                 arg(1)?.integer()?;
             }
             let layers = video.layers.clone();
-            let layer_operation = if operation == "setPos" {
-                "setPos"
-            } else {
-                operation
+            let (layer_op_id, layer_operation) = match operation {
+                "set:left" => (crate::layer::layer_props::set_id::left, "set:left"),
+                "set:top" => (crate::layer::layer_props::set_id::top, "set:top"),
+                _ => (0, "setPos"),
             };
             // Native methods operate on Layer instances, bypassing script overrides.
             for layer in layers {
                 if layer != Value::NULL {
-                    self.layer_call(vm, layer_operation, &layer, args, budget)?;
+                    self.layer_call(vm, layer_op_id, layer_operation, &layer, args, budget)?;
                 }
             }
             return Ok(Value::Void);
@@ -445,6 +417,9 @@ impl Video {
         movie.frame((self.position * movie.fps / 1000.0).floor() as u64)?;
         Ok(())
     }
+    pub(crate) fn is_playing(&self) -> bool {
+        self.status == "play" && self.movie.is_some()
+    }
     pub(crate) fn has_audio(&self) -> bool {
         self.status == "play" && self.movie.as_ref().is_some_and(|m| !m.audio.is_empty())
     }
@@ -485,7 +460,7 @@ impl Video {
         self.movie
             .as_ref()?
             .image
-            .as_ref()
+            .as_deref()
             .map(|image| (image, self.bounds))
     }
 }
@@ -634,7 +609,7 @@ impl Services {
         if video.mode != 1 {
             return Ok(());
         }
-        let Some(image) = video.movie.as_ref().and_then(|m| m.image.as_ref()) else {
+        let Some(image) = video.movie.as_ref().and_then(|m| m.image.as_ref()).cloned() else {
             return Ok(());
         };
         for value in &video.layers {
@@ -645,73 +620,51 @@ impl Services {
                 self.layers
                     .get_mut(&target)
                     .unwrap()
-                    .set_movie_image(image, available)?;
+                    .set_movie_image(image.clone(), available)?;
             }
-        }
-        Ok(())
-    }
-    fn video_sync_task(&mut self, id: usize) -> Result<()> {
-        let Some(video) = self.videos.get_mut(&id) else {
-            return Ok(());
-        };
-        if video.status == "play" && video.movie.is_some() {
-            if video.task.is_none() {
-                video.task = Some(self.video_tasks.spawn_routine(
-                    move |cx, frames| async move {
-                        loop {
-                            frames.emit(id);
-                            cx.next_step().await;
-                        }
-                    },
-                )?);
-            }
-        } else if let Some(task) = video.task.take() {
-            self.video_tasks.cancel(task);
         }
         Ok(())
     }
     pub(crate) fn video_advance(&mut self, time_ms: u64) -> Result<()> {
         let delta = time_ms.saturating_sub(self.time_ms) as f64;
-        let mut frames = self.video_tasks.advance(time_ms)?;
-        frames.sort_by_key(|(_, id)| *id);
-        for (task, id) in frames {
-            let Some(video) = self.videos.get_mut(&id) else {
-                continue;
-            };
-            if video.task != Some(task) || video.status != "play" {
-                continue;
+        let ids: Vec<usize> = self
+            .videos
+            .iter()
+            .filter_map(|(&id, v)| v.is_playing().then_some(id))
+            .collect();
+        for id in ids {
+            if let Some(video) = self.videos.get_mut(&id)
+                && let Some(movie) = &video.movie
+            {
+                let duration = movie.duration_ms;
+                let fps = movie.fps;
+                let old_frame = movie.image_frame;
+                let mut position = video.position + delta * video.rate;
+                let segment_end = video.segment[1] as f64 * 1000.0 / fps;
+                let segment_start = video.segment[0].max(0) as f64 * 1000.0 / fps;
+                if video.segment[1] > 0 && segment_end > segment_start && position >= segment_end {
+                    position =
+                        segment_start + (position - segment_end) % (segment_end - segment_start);
+                    video.event("onPeriod", Value::Integer(3));
+                } else if position >= duration && video.looping {
+                    position %= duration;
+                    video.event("onPeriod", Value::Integer(0));
+                }
+                let ended = position >= duration;
+                video.seek(position)?;
+                let frame = video.movie.as_ref().unwrap().image_frame.unwrap();
+                if old_frame != Some(frame) {
+                    video.event("onFrameUpdate", Value::Integer(frame as i64));
+                }
+                if video.period >= 0 && frame >= video.period as u64 {
+                    video.period = -1;
+                    video.event("onPeriod", Value::Integer(1));
+                }
+                if ended {
+                    video.status("stop");
+                }
+                self.video_present(id)?;
             }
-            let Some(movie) = &video.movie else {
-                continue;
-            };
-            let duration = movie.duration_ms;
-            let fps = movie.fps;
-            let old_frame = movie.image_frame;
-            let mut position = video.position + delta * video.rate;
-            let segment_end = video.segment[1] as f64 * 1000.0 / fps;
-            let segment_start = video.segment[0].max(0) as f64 * 1000.0 / fps;
-            if video.segment[1] > 0 && segment_end > segment_start && position >= segment_end {
-                position = segment_start + (position - segment_end) % (segment_end - segment_start);
-                video.event("onPeriod", Value::Integer(3));
-            } else if position >= duration && video.looping {
-                position %= duration;
-                video.event("onPeriod", Value::Integer(0));
-            }
-            let ended = position >= duration;
-            video.seek(position)?;
-            let frame = video.movie.as_ref().unwrap().image_frame.unwrap();
-            if old_frame != Some(frame) {
-                video.event("onFrameUpdate", Value::Integer(frame as i64));
-            }
-            if video.period >= 0 && frame >= video.period as u64 {
-                video.period = -1;
-                video.event("onPeriod", Value::Integer(1));
-            }
-            if ended {
-                video.status("stop");
-                self.video_sync_task(id)?;
-            }
-            self.video_present(id)?;
         }
         Ok(())
     }
@@ -749,8 +702,9 @@ impl Session {
     }
 }
 
-impl Video {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
+impl crate::NativeClass for Video {
+    const CLASS: &'static str = "VideoOverlay";
+    fn gc_trace(&self, out: &mut Vec<Value>) {
         out.push(self.owner.clone());
         out.extend(self.layers.iter().cloned());
         out.extend(self.events.iter().map(|(_, _, value)| value.clone()));
@@ -772,25 +726,26 @@ mod task_tests {
         )
         .unwrap();
         let mut session = Session::open(project.path(), Some(saves.path()), None, 100_000).unwrap();
+        let active = |s: &Session| s.services.videos.values().filter(|v| v.is_playing()).count();
         session.evaluate(r#"Scripts.exec('global.w=new Window();global.v=new VideoOverlay(w);v.open("movie.mpg");v.play();')"#).unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 1);
+        assert_eq!(active(&session), 1);
         session.advance_clock(40).unwrap();
         session.evaluate("v.pause()").unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         session.advance_clock(80).unwrap();
         assert_eq!(session.evaluate("v.frame").unwrap(), Value::Integer(1));
         session.evaluate("v.play()").unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 1);
+        assert_eq!(active(&session), 1);
         session.advance_clock(1000).unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         session
             .evaluate(r#"Scripts.exec('v.rewind();v.play();v.close();')"#)
             .unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         session
             .evaluate(r#"Scripts.exec('v.open("movie.mpg");v.play();invalidate v;')"#)
             .unwrap();
-        assert_eq!(session.services.video_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         session.advance_clock(1100).unwrap();
     }
 }

@@ -152,17 +152,45 @@ impl Services {
             }
         }
         // Fractional destination edges cover only part of the boundary pixel.
-        // Preserve coverage in alpha instead of stretching an opaque edge across
-        // the entire enclosing integer rectangle.
+        // Interior pixels always have coverage 1.0, so scale only the boundary
+        // rows and columns in O(W + H) instead of O(W * H).
         let coverage = |axis: &Axis, i: usize| {
             let pos = (axis.offset + i) as f64;
             ((pos + 1.0).min(axis.dest + axis.size) - pos.max(axis.dest)).clamp(0.0, 1.0)
         };
-        for (i, pixel) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            pixel[3] = (pixel[3] as f64
-                * coverage(&x, i % x.count as usize)
-                * coverage(&y, i / x.count as usize))
-            .round() as u8;
+        let w = x.count as usize;
+        let h = y.count as usize;
+        let x_cov_first = coverage(&x, 0);
+        let x_cov_last = coverage(&x, w.saturating_sub(1));
+        let y_cov_first = coverage(&y, 0);
+        let y_cov_last = coverage(&y, h.saturating_sub(1));
+        if w > 0 && h > 0 {
+            let px = output.as_chunks_mut::<4>().0;
+            for (row_idx, yc) in [(0, y_cov_first), (h - 1, y_cov_last)] {
+                if yc < 1.0 && (row_idx == 0 || h > 1) {
+                    for col in 0..w {
+                        let xc = if col == 0 {
+                            x_cov_first
+                        } else if col + 1 == w {
+                            x_cov_last
+                        } else {
+                            1.0
+                        };
+                        let p = &mut px[row_idx * w + col];
+                        p[3] = (p[3] as f64 * xc * yc).round() as u8;
+                    }
+                }
+            }
+            let y_start = usize::from(y_cov_first < 1.0);
+            let y_end = h.saturating_sub(usize::from(h > 1 && y_cov_last < 1.0));
+            for (col_idx, xc) in [(0, x_cov_first), (w - 1, x_cov_last)] {
+                if xc < 1.0 && (col_idx == 0 || w > 1) {
+                    for row_idx in y_start..y_end {
+                        let p = &mut px[row_idx * w + col_idx];
+                        p[3] = (p[3] as f64 * xc).round() as u8;
+                    }
+                }
+            }
         }
         let available = image_available(&self.layers, id);
         let dst = self.layers.get_mut(&id).unwrap();

@@ -67,6 +67,29 @@ impl Vm {
         }
     }
 
+    #[inline]
+    pub(crate) fn sync_hash_generation(&mut self, id: usize) {
+        if self.objects[id].hash_generation != self.hash_generation {
+            let count = self.objects[id].member_count();
+            if let Some(table) = self.objects[id].members.as_deref_mut() {
+                table.rehash(count);
+            }
+            self.objects[id].hash_generation = self.hash_generation;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bind_super_property(&self, value: &mut Value, context: usize) {
+        if let Value::Object(reference) = value
+            && reference.context().is_none()
+            && reference
+                .object()
+                .is_some_and(|oid| self.objects[oid].is_property())
+        {
+            reference.set_context(Some(context));
+        }
+    }
+
     /// Look up a member on `receiver` without invoking host expressions (used by
     /// public `get_member` and as the fast path of `lookup_member`).
     pub(crate) fn lookup_member_local(
@@ -76,20 +99,32 @@ impl Vm {
         hashed_hint: Option<&HashedKey>,
     ) -> Result<MemberLookup> {
         if let Value::Octet(bytes) = receiver {
-            let key_str = key.to_tjs_string()?;
-            let name = key_str.to_utf8_lossy();
-            if name == "length" {
-                return Ok(MemberLookup::Found(Value::Integer(bytes.len() as i64)));
-            }
             let idx = match key {
-                Value::Integer(_) | Value::Real(_) => Some(key.integer()? as i32),
-                Value::String(_) if name.starts_with(|c: char| c.is_ascii_digit()) => Some(
-                    name.chars()
-                        .take_while(char::is_ascii_digit)
-                        .collect::<String>()
-                        .parse::<i64>()? as i32,
-                ),
-                _ => None,
+                Value::Integer(i) => Some(*i as i32),
+                Value::Real(r) => Some(*r as i32),
+                _ => {
+                    let units = match hashed_hint {
+                        Some(h) => h.text.as_slice(),
+                        None => &[],
+                    };
+                    let owned_str;
+                    let units = if !units.is_empty() || hashed_hint.is_some() {
+                        units
+                    } else {
+                        owned_str = key.to_tjs_string()?;
+                        owned_str.as_slice()
+                    };
+                    if crate::vm::match_ascii_utf16(units, |s| (s == "length").then_some(())).is_some() {
+                        return Ok(MemberLookup::Found(Value::Integer(bytes.len() as i64)));
+                    }
+                    if matches!(key, Value::String(_)) && units.first().is_some_and(|&c| (b'0' as u16..=b'9' as u16).contains(&c)) {
+                        let name = String::from_utf16_lossy(units);
+                        let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+                        Some(name[..digits].parse::<i64>()? as i32)
+                    } else {
+                        None
+                    }
+                }
             };
             if let Some(idx) = idx {
                 ensure!(
@@ -115,11 +150,18 @@ impl Vm {
                 };
                 return Ok(MemberLookup::Found(ch));
             }
-            let name = key.to_tjs_string()?.to_utf8_lossy();
-            if name == "length" {
+            let owned_str;
+            let units = match hashed_hint {
+                Some(h) => h.text.as_slice(),
+                None => {
+                    owned_str = key.to_tjs_string()?;
+                    owned_str.as_slice()
+                }
+            };
+            if crate::vm::match_ascii_utf16(units, |name| (name == "length").then_some(())).is_some() {
                 return Ok(MemberLookup::Found(Value::Integer(s.len() as i64)));
             }
-            if let Some(method) = StringMethod::parse(&name) {
+            if let Some(method) = crate::vm::match_ascii_utf16(units, StringMethod::parse) {
                 let bound = self.allocate(ObjectKind::Method {
                     receiver: receiver.clone(),
                     method: BoundMethod::String(method),
@@ -159,20 +201,15 @@ impl Vm {
         }
 
         let owned_key;
-        let hashed = if let Some(h) = hashed_hint {
-            h
-        } else {
-            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
-            &owned_key
+        let hashed = match hashed_hint {
+            Some(h) => h,
+            None => {
+                owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                &owned_key
+            }
         };
 
-        if self.objects[id].hash_generation != self.hash_generation {
-            let count = self.objects[id].member_count();
-            if let Some(table) = self.objects[id].members.as_deref_mut() {
-                table.rehash(count);
-            }
-            self.objects[id].hash_generation = self.hash_generation;
-        }
+        self.sync_hash_generation(id);
         if let Some(table) = self.objects[id].members.as_deref_mut()
             && let Some(entry) = table.get_touch(hashed)
         {
@@ -203,8 +240,9 @@ impl Vm {
                 }
             }
             ObjectKind::RegExp { .. } => {
-                let name = hashed.text.to_utf8_lossy();
-                if let Some(method) = RegExpMethod::parse(&name) {
+                if let Some(method) =
+                    crate::vm::match_ascii_utf16(&hashed.text, RegExpMethod::parse)
+                {
                     let bound = self.allocate(ObjectKind::Method {
                         receiver: receiver.clone(),
                         method: BoundMethod::RegExp(method),
@@ -216,18 +254,8 @@ impl Vm {
                 let context = *context;
                 let bases = bases.clone();
                 for base in bases.iter().rev() {
-                    if let Some(mut value) = self.class_member(*base, hashed, 0)? {
-                        if let Value::Object(reference) = &mut value
-                            && reference.context().is_none()
-                            && reference.object().is_some_and(|oid| {
-                                matches!(
-                                    self.objects[oid].kind,
-                                    ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                                )
-                            })
-                        {
-                            reference.set_context(Some(context));
-                        }
+                    if let Some(mut value) = self.class_member(*base, hashed)? {
+                        self.bind_super_property(&mut value, context);
                         return Ok(MemberLookup::Found(value));
                     }
                 }
@@ -273,10 +301,10 @@ impl Vm {
         }
         match &object.kind {
             ObjectKind::ReadOnly(view) => view.has(key),
-            ObjectKind::Class { .. } => Ok(self.class_member(id, &hashed, 0)?.is_some()),
+            ObjectKind::Class { .. } => Ok(self.class_member(id, &hashed)?.is_some()),
             ObjectKind::Super { bases, .. } => {
                 for base in bases {
-                    if self.class_member(*base, &hashed, 0)?.is_some() {
+                    if self.class_member(*base, &hashed)?.is_some() {
                         return Ok(true);
                     }
                 }
@@ -353,6 +381,21 @@ impl Vm {
         Ok(Value::Integer(i64::from(removed)))
     }
 
+    fn assign_source_id(&self, args: &[Value], op: &str) -> Result<usize> {
+        let Value::Object(reference) = args
+            .first()
+            .with_context(|| format!("{op}: missing argument 0"))?
+        else {
+            bail!("{op} requires an Object source");
+        };
+        self.object_id(&Value::object(
+            reference
+                .context()
+                .or(reference.object())
+                .with_context(|| format!("null {op} source"))?,
+        ))
+    }
+
     pub(crate) fn assign_structure(
         &mut self,
         receiver: &Value,
@@ -372,26 +415,34 @@ impl Vm {
             compatible(&self.objects[target].kind),
             "assignStruct requires a matching native instance"
         );
-        let source_arg = args.first().context("assignStruct: missing argument 0")?;
         // Array's native wrapper clears before converting or validating the source.
         if let ObjectKind::Array(items) = &mut self.objects[target].kind {
             items.clear();
         }
-        let Value::Object(reference) = source_arg else {
-            bail!("assignStruct requires an Object source");
-        };
-        let source = self.object_id(&Value::object(
-            reference
-                .context()
-                .or(reference.object())
-                .context("null assignStruct source")?,
-        ))?;
+        let source = self.assign_source_id(args, "assignStruct")?;
         ensure!(
             compatible(&self.objects[source].kind),
             "assignStruct requires a source of the same collection type"
         );
         self.copy_structure_into(target, source, &mut Vec::new(), budget)?;
         Ok(Value::Void)
+    }
+
+    /// Materialize COW template, bring bucket table up to `hash_generation`,
+    /// and collect all non-hidden `(key, value, flags)` entries in insertion order.
+    fn visible_member_entries(&mut self, id: usize) -> Vec<(HashedKey, Value, u32)> {
+        self.materialize_template(id);
+        self.sync_hash_generation(id);
+        self.objects[id]
+            .members_ref()
+            .map(|table| {
+                table
+                    .iter_entries()
+                    .filter(|entry| entry.flags & crate::scripts_ex::HIDDEN == 0)
+                    .map(|entry| (entry.key.clone(), entry.value.clone(), entry.flags))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn copy_structure_into(
@@ -422,31 +473,13 @@ impl Vm {
                 items.push(value);
             }
         } else {
-            self.objects[target].members = None;
-            self.objects[target].template = None;
-            self.objects[target].class_template_cache = None;
-            self.materialize_template(source);
+            self.objects[target].clear_members();
+            let entries = self.visible_member_entries(source);
             let count = self.objects[source].member_count();
-            if self.objects[source].hash_generation != self.hash_generation {
-                if let Some(table) = self.objects[source].members.as_deref_mut() {
-                    table.rehash(count);
-                }
-                self.objects[source].hash_generation = self.hash_generation;
-            }
             if count > 0 {
                 self.objects[target].members_mut().rehash(count);
             }
-            let entries: Vec<(HashedKey, Value)> = self.objects[source]
-                .members_ref()
-                .map(|table| {
-                    table
-                        .iter_entries()
-                        .filter(|entry| entry.flags & crate::scripts_ex::HIDDEN == 0)
-                        .map(|entry| (entry.key.clone(), entry.value.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (key, value) in entries {
+            for (key, value, _) in entries {
                 let value = self.copy_structure_value(value, stack, budget)?;
                 self.set_member_key(target, key, value, 0)?;
             }
@@ -562,25 +595,10 @@ impl Vm {
         let source = if clearing {
             None
         } else {
-            let Value::Object(reference) = args
-                .first()
-                .context("Dictionary.assign: missing argument 0")?
-            else {
-                bail!("Dictionary.assign requires an Object source");
-            };
-            Some(
-                self.object_id(&Value::object(
-                    reference
-                        .context()
-                        .or(reference.object())
-                        .context("null Dictionary.assign source")?,
-                ))?,
-            )
+            Some(self.assign_source_id(args, "Dictionary.assign")?)
         };
         if clear {
-            self.objects[target].members = None;
-            self.objects[target].template = None;
-            self.objects[target].class_template_cache = None;
+            self.objects[target].clear_members();
         }
         let Some(source) = source else {
             return Ok(Value::Void);
@@ -599,21 +617,7 @@ impl Vm {
                 count
             }
             ObjectKind::Dictionary | ObjectKind::Instance | ObjectKind::Namespace => {
-                self.materialize_template(source);
-                if self.objects[source].hash_generation != self.hash_generation {
-                    let count = self.objects[source].member_count();
-                    if let Some(table) = self.objects[source].members.as_deref_mut() {
-                        table.rehash(count);
-                    }
-                    self.objects[source].hash_generation = self.hash_generation;
-                }
-                if let Some(table) = self.objects[source].members_ref() {
-                    for entry in table.iter_entries() {
-                        if entry.flags & crate::scripts_ex::HIDDEN == 0 {
-                            entries.push((entry.key.clone(), entry.value.clone(), entry.flags));
-                        }
-                    }
-                }
+                entries = self.visible_member_entries(source);
                 entries.len()
             }
             _ => {
@@ -662,22 +666,11 @@ impl Vm {
         let values = match &self.objects[source_id].kind {
             ObjectKind::Array(items) => items.clone(),
             ObjectKind::Dictionary | ObjectKind::Instance | ObjectKind::Namespace => {
-                self.materialize_template(source_id);
-                if self.objects[source_id].hash_generation != self.hash_generation {
-                    let count = self.objects[source_id].member_count();
-                    if let Some(table) = self.objects[source_id].members.as_deref_mut() {
-                        table.rehash(count);
-                    }
-                    self.objects[source_id].hash_generation = self.hash_generation;
-                }
-                let mut values = Vec::new();
-                if let Some(table) = self.objects[source_id].members_ref() {
-                    for entry in table.iter_entries() {
-                        if entry.flags & crate::scripts_ex::HIDDEN == 0 {
-                            values.push(Value::String(entry.key.text.clone()));
-                            values.push(entry.value.clone());
-                        }
-                    }
+                let entries = self.visible_member_entries(source_id);
+                let mut values = Vec::with_capacity(entries.len() * 2);
+                for (key, value, _) in entries {
+                    values.push(Value::String(key.text));
+                    values.push(value);
                 }
                 values
             }

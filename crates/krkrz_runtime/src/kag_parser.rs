@@ -124,11 +124,39 @@ impl Parser {
         Ok(())
     }
 }
+define_native_props!(kag_props for Parser {
+    fields {
+        ignoreCR => ignore_cr,
+        processSpecialTags => special,
+        multiLineTagEnabled => multiline,
+        debugLevel => debug,
+    }
+    custom {
+        curLine: get(p) Value::Integer(p.position.line as i64);
+        curPos: get(p) Value::Integer(p.position.pos as i64);
+        curLineStr: get(p) Value::from_utf16(p.current_line.as_slice());
+        curLabel: get(p) Value::string(&p.label);
+        macros: get(p) p.macros.clone();
+        paramMacros: get(p) p.param_macros.clone();
+        macroParams: get(p) p.macro_args.last().map_or(Value::NULL, |a| a.dict().clone());
+        mp: get(p) p.macro_args.last().map_or(Value::NULL, |a| a.dict().clone());
+        callStackDepth: get(p) Value::Integer(p.calls.len() as i64);
+    }
+});
+
 fn charge(budget: &mut u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(1)
-        .ok_or_else(|| unsupported("KAGParser execution budget exhausted"))?;
-    Ok(())
+    crate::charge_budget(budget, 1, "KAGParser")
+}
+fn eq_ascii(units: &[u16], ascii: &[u8]) -> bool {
+    units.len() == ascii.len() && units.iter().zip(ascii).all(|(&u, &b)| u == u16::from(b))
+}
+fn is_iscript_line(line: &[u16]) -> bool {
+    eq_ascii(line, b"[iscript]") || eq_ascii(line, b"[iscript]\\") || eq_ascii(line, b"@iscript")
+}
+fn is_endscript_line(line: &[u16]) -> bool {
+    eq_ascii(line, b"[endscript]")
+        || eq_ascii(line, b"[endscript]\\")
+        || eq_ascii(line, b"@endscript")
 }
 fn utf16(value: &Value) -> Vec<u16> {
     match value {
@@ -142,18 +170,8 @@ fn bound(id: usize) -> Value {
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     crate::plugins::declare_class(vm, "KAGParser", Some(crate::NativeDomain::KagParser))?;
     let class = vm.global("KAGParser").expect("KAGParser class is missing");
-    vm.bind_native(&class, crate::NativeDomain::KagParser.tag())?
-        .ro_properties(&[
-            "curLine",
-            "curPos",
-            "curLineStr",
-            "curLabel",
-            "macros",
-            "paramMacros",
-            "macroParams",
-            "mp",
-            "callStackDepth",
-        ])?;
+    let mut binding = vm.bind_native(&class, crate::NativeDomain::KagParser.tag())?;
+    kag_props::register(&mut binding)?;
     Ok(())
 }
 impl Services {
@@ -307,12 +325,19 @@ impl Services {
     pub(crate) fn kag_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         op: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let id = object(context)?.context("KAGParser requires non-null context")?;
+        let id = crate::NativeStore::<Rc<RefCell<Parser>>>::id(context)?;
+        if op_id != 0 {
+            let mut parser = self.kag_parsers.require(id)?.borrow_mut();
+            if let Some(value) = kag_props::dispatch(&mut parser, op_id, args)? {
+                return Ok(value);
+            }
+        }
         if op == "@initialize" {
             let extended = self.loaded_plugins.contains("kagparserex.dll");
             self.kag_parsers
@@ -325,47 +350,14 @@ impl Services {
             }
             return Ok(Value::Void);
         }
-        let handle = self
-            .kag_parsers
-            .get(&id)
-            .context("context has no KAGParser native instance")?
-            .clone();
+        let handle = self.kag_parsers.require(id)?.clone();
         let arg = |i: usize| {
             args.get(i)
                 .with_context(|| format!("KAGParser.{op}: missing argument {i}"))
         };
-        if let Some(key) = op.strip_prefix("get:") {
-            let p = handle.borrow();
-            return Ok(match key {
-                "curLine" => Value::Integer(p.position.line as i64),
-                "curPos" => Value::Integer(p.position.pos as i64),
-                "curLineStr" => Value::from_utf16(p.current_line.as_slice()),
-                "curStorage" => Value::string(&p.storage),
-                "curLabel" => Value::string(&p.label),
-                "ignoreCR" => Value::Integer(p.ignore_cr.into()),
-                "processSpecialTags" => Value::Integer(p.special.into()),
-                "multiLineTagEnabled" => Value::Integer(p.multiline.into()),
-                "debugLevel" => Value::Integer(p.debug.into()),
-                "macros" => p.macros.clone(),
-                "paramMacros" => p.param_macros.clone(),
-                "mp" | "macroParams" => p
-                    .macro_args
-                    .last()
-                    .map_or(Value::NULL, |a| a.dict().clone()),
-                "callStackDepth" => Value::Integer(p.calls.len() as i64),
-                _ => {
-                    return Err(unsupported(format!(
-                        "unsupported KAGParser property: {key}"
-                    )));
-                }
-            });
-        }
         match op {
             "KAGParser" | "finalize" => {}
-            "set:ignoreCR" => handle.borrow_mut().ignore_cr = arg(0)?.truth()?,
-            "set:processSpecialTags" => handle.borrow_mut().special = arg(0)?.truth()?,
-            "set:multiLineTagEnabled" => handle.borrow_mut().multiline = arg(0)?.truth()?,
-            "set:debugLevel" => handle.borrow_mut().debug = arg(0)?.integer()? as i32,
+            "get:curStorage" => return Ok(Value::string(&handle.borrow().storage)),
             "interrupt" => handle.borrow_mut().interrupted = true,
             "resetInterrupt" => handle.borrow_mut().interrupted = false,
             "clear" => {
@@ -577,31 +569,33 @@ impl Services {
                 p.position.pos == 0 && p.position.buffer.is_none()
             };
             if special_line {
-                let line = {
+                let first_unit = {
                     let p = handle.borrow();
-                    p.source.as_ref().unwrap().lines[p.position.line].clone()
+                    p.source.as_ref().unwrap().lines[p.position.line]
+                        .first()
+                        .copied()
                 };
-                if line.first() == Some(&59) {
+                if first_unit == Some(59) {
                     handle.borrow_mut().position.next_line();
-                    continue;
-                }
-                if line.first() == Some(&42) {
+                } else if first_unit == Some(42) {
                     let (label, caption) = {
                         let mut p = handle.borrow_mut();
                         ensure!(p.recording.is_none(), "label inside KAG macro");
-                        p.label = p.source.as_ref().unwrap().aliases[p.position.line].clone();
+                        let source = p.source.as_ref().unwrap();
+                        let line = &source.lines[p.position.line];
                         let caption = line
                             .iter()
                             .position(|c| *c == 124)
                             .map_or(Value::Void, |i| Value::from_utf16(&line[i + 1..]));
+                        p.label = source.aliases[p.position.line].clone();
                         (Value::string(&p.label), caption)
                     };
                     self.kag_event(vm, id, "onLabel", &[label, caption], budget)?;
                     handle.borrow_mut().position.next_line();
-                    continue;
-                }
-                let line_text = String::from_utf16_lossy(&line);
-                if matches!(line_text.as_str(), "[iscript]" | "[iscript]\\" | "@iscript") {
+                } else if matches!(first_unit, Some(91 | 64)) && {
+                    let p = handle.borrow();
+                    is_iscript_line(&p.source.as_ref().unwrap().lines[p.position.line])
+                } {
                     let (script, start, storage, active) = {
                         let mut p = handle.borrow_mut();
                         ensure!(p.recording.is_none(), "inline script inside KAG macro");
@@ -610,14 +604,10 @@ impl Services {
                         let mut script = Vec::new();
                         let source = p.source.clone().unwrap();
                         let active = p.exclude == -1;
-                        while p.position.line < source.lines.len() {
+                        while p.position.line < source.lines.len()
+                            && !is_endscript_line(&source.lines[p.position.line])
+                        {
                             let line = &source.lines[p.position.line];
-                            if matches!(
-                                String::from_utf16_lossy(line).as_ref(),
-                                "[endscript]" | "[endscript]\\" | "@endscript"
-                            ) {
-                                break;
-                            }
                             if active {
                                 script.extend_from_slice(line);
                                 script.extend([13, 10]);
@@ -654,95 +644,126 @@ impl Services {
                         )?;
                     }
                     handle.borrow_mut().position.next_line();
-                    continue;
+                } else {
+                    if let Some(value) = self.kag_step_line(vm, id, &handle, budget)? {
+                        return Ok(value);
+                    }
                 }
-            }
-            let tag = {
-                let mut p = handle.borrow_mut();
-                let source = p.source.clone().unwrap();
-                let line = p.position.line(&source).to_vec();
-                p.current_line = line.clone();
-                let pos = p.position.pos;
-                let ch = line.get(pos).copied().unwrap_or(0);
-                if !p.ignore_cr
-                    && ((ch == 92 && pos + 1 == line.len())
-                        || (ch == 0 && pos >= 3 && line.get(pos - 3..pos) == Some(&[91, 112, 93])))
-                {
-                    p.position.next_line();
-                    continue;
-                }
-                if ch == 0 {
-                    p.position.next_line();
-                    if p.ignore_cr {
-                        continue;
-                    }
-                    if let Some((_, record)) = &mut p.recording {
-                        record.extend("[r eol=true]".encode_utf16());
-                        continue;
-                    }
-                    if p.exclude != -1 {
-                        continue;
-                    }
-                    p.args.add(vm, "tagname", Value::string("r"))?;
-                    p.args.add(vm, "eol", Value::string("true"))?;
-                    return p.args.result(vm);
-                }
-                let command = p.position.buffer.is_none() && pos == 0 && ch == 64;
-                if !command && (ch != 91 || line.get(pos + 1) == Some(&91)) {
-                    p.position.pos += if ch == 91 { 2 } else { 1 };
-                    if ch == 9 {
-                        continue;
-                    }
-                    if let Some((_, record)) = &mut p.recording {
-                        if ch == 91 {
-                            record.push(91);
-                        }
-                        if ch == 10 {
-                            record.extend("[r]".encode_utf16());
-                        } else {
-                            record.push(ch);
-                        }
-                        continue;
-                    }
-                    if p.exclude != -1 {
-                        continue;
-                    }
-                    p.args.add(
-                        vm,
-                        "tagname",
-                        Value::string(if ch == 10 { "r" } else { "ch" }),
-                    )?;
-                    if ch != 10 {
-                        p.args.add(vm, "text", Value::from_utf16(&[ch][..]))?;
-                    }
-                    return p.args.result(vm);
-                }
-                let multiline = p.multiline;
-                let tag = scan_tag(&source, &mut p.position, multiline)?;
-                p.current_line = p.position.line(&source).to_vec();
-                tag
-            };
-            let mut condition = true;
-            handle
-                .borrow_mut()
-                .args
-                .add(vm, "tagname", Value::string(&tag.name))?;
-            for attribute in &tag.attributes {
-                handle.borrow_mut().position.pos = attribute.end;
-                let evaluate = {
-                    let p = handle.borrow();
-                    p.recording.is_none() && (p.exclude == -1 || tag.name == "elsif")
-                };
-                if evaluate {
-                    self.kag_attribute(vm, id, attribute, &mut condition, budget, 0)?;
-                }
-            }
-            handle.borrow_mut().position.pos = tag.delimiter;
-            if self.kag_control(vm, id, &tag, condition, budget)? {
-                let p = handle.borrow();
-                return p.args.result(vm);
+            } else if let Some(value) = self.kag_step_line(vm, id, &handle, budget)? {
+                return Ok(value);
             }
         }
+    }
+    fn kag_step_line(
+        &mut self,
+        vm: &mut Vm,
+        id: usize,
+        handle: &Rc<RefCell<Parser>>,
+        budget: &mut u64,
+    ) -> Result<Option<Value>> {
+        let tag = {
+            let mut p = handle.borrow_mut();
+            let source = p.source.clone().unwrap();
+            {
+                let Parser {
+                    position,
+                    current_line,
+                    ..
+                } = &mut *p;
+                let line = position.line(&source);
+                current_line.clear();
+                current_line.extend_from_slice(line);
+            }
+            let pos = p.position.pos;
+            let ch = p.current_line.get(pos).copied().unwrap_or(0);
+            if !p.ignore_cr
+                && ((ch == 92 && pos + 1 == p.current_line.len())
+                    || (ch == 0
+                        && pos >= 3
+                        && p.current_line.get(pos - 3..pos) == Some(&[91, 112, 93])))
+            {
+                p.position.next_line();
+                return Ok(None);
+            }
+            if ch == 0 {
+                p.position.next_line();
+                if p.ignore_cr {
+                    return Ok(None);
+                }
+                if let Some((_, record)) = &mut p.recording {
+                    record.extend("[r eol=true]".encode_utf16());
+                    return Ok(None);
+                }
+                if p.exclude != -1 {
+                    return Ok(None);
+                }
+                p.args.add(vm, "tagname", Value::string("r"))?;
+                p.args.add(vm, "eol", Value::string("true"))?;
+                return p.args.result(vm).map(Some);
+            }
+            let command = p.position.buffer.is_none() && pos == 0 && ch == 64;
+            if !command && (ch != 91 || p.current_line.get(pos + 1) == Some(&91)) {
+                p.position.pos += if ch == 91 { 2 } else { 1 };
+                if ch == 9 {
+                    return Ok(None);
+                }
+                if let Some((_, record)) = &mut p.recording {
+                    if ch == 91 {
+                        record.push(91);
+                    }
+                    if ch == 10 {
+                        record.extend("[r]".encode_utf16());
+                    } else {
+                        record.push(ch);
+                    }
+                    return Ok(None);
+                }
+                if p.exclude != -1 {
+                    return Ok(None);
+                }
+                p.args.add(
+                    vm,
+                    "tagname",
+                    Value::string(if ch == 10 { "r" } else { "ch" }),
+                )?;
+                if ch != 10 {
+                    p.args.add(vm, "text", Value::from_utf16(&[ch][..]))?;
+                }
+                return p.args.result(vm).map(Some);
+            }
+            let multiline = p.multiline;
+            let tag = scan_tag(&source, &mut p.position, multiline)?;
+            let Parser {
+                position,
+                current_line,
+                ..
+            } = &mut *p;
+            let line = position.line(&source);
+            current_line.clear();
+            current_line.extend_from_slice(line);
+            tag
+        };
+        let mut condition = true;
+        handle
+            .borrow_mut()
+            .args
+            .add(vm, "tagname", Value::string(&tag.name))?;
+        for attribute in &tag.attributes {
+            handle.borrow_mut().position.pos = attribute.end;
+            let evaluate = {
+                let p = handle.borrow();
+                p.recording.is_none() && (p.exclude == -1 || tag.name == "elsif")
+            };
+            if evaluate {
+                self.kag_attribute(vm, id, attribute, &mut condition, budget, 0)?;
+            }
+        }
+        handle.borrow_mut().position.pos = tag.delimiter;
+        if self.kag_control(vm, id, &tag, condition, budget)? {
+            let p = handle.borrow();
+            return p.args.result(vm).map(Some);
+        }
+        Ok(None)
     }
     fn kag_control(
         &mut self,
@@ -984,11 +1005,13 @@ impl Services {
 
 mod state;
 
-impl Parser {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
-        out.extend([self.macros.clone(), self.param_macros.clone()]);
-        self.args.trace(out);
-        for args in &self.macro_args {
+impl crate::NativeClass for Rc<RefCell<Parser>> {
+    const CLASS: &'static str = "KAGParser";
+    fn gc_trace(&self, out: &mut Vec<Value>) {
+        let p = self.borrow();
+        out.extend([p.macros.clone(), p.param_macros.clone()]);
+        p.args.trace(out);
+        for args in &p.macro_args {
             args.trace(out);
         }
     }

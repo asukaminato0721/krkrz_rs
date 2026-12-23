@@ -75,8 +75,7 @@ impl Vm {
     ) -> Result<Value> {
         let mut make = |function: &Option<crate::Function>| -> Result<Option<Value>> {
             if let Some(function) = function {
-                let value = self.allocate(ObjectKind::Function(Arc::new(function.clone())))?;
-                let id = self.object_id(&value)?;
+                let (id, value) = self.allocate_id(ObjectKind::Function(Arc::new(function.clone())))?;
                 self.objects[id].owner = owner;
                 Ok(Some(value))
             } else {
@@ -89,14 +88,13 @@ impl Vm {
     }
 
     pub(crate) fn define_class(&mut self, definition: Arc<Class>) -> Result<Value> {
-        let value = self.allocate(ObjectKind::Class {
+        let (id, value) = self.allocate_id(ObjectKind::Class {
             definition: Arc::clone(&definition),
             initializer: ClassInitializer::None,
         })?;
-        let id = self.object_id(&value)?;
         for function in &definition.methods {
-            let method = self.allocate(ObjectKind::Function(Arc::new(function.clone())))?;
-            let mid = self.object_id(&method)?;
+            let (mid, method) =
+                self.allocate_id(ObjectKind::Function(Arc::new(function.clone())))?;
             self.objects[mid].owner = Some(id);
             self.set_member_key(id, HashedKey::from_str(&function.name), method, 0)?;
         }
@@ -107,13 +105,7 @@ impl Vm {
         Ok(value)
     }
 
-    pub(crate) fn class_member(
-        &self,
-        class: usize,
-        key: &HashedKey,
-        depth: usize,
-    ) -> Result<Option<Value>> {
-        ensure!(depth < 128, "class inheritance depth exceeded");
+    pub(crate) fn class_member(&self, class: usize, key: &HashedKey) -> Result<Option<Value>> {
         self.object_id(&Value::object(class))?;
         Ok(self.objects[class]
             .members_ref()
@@ -130,7 +122,7 @@ impl Vm {
         depth: usize,
     ) -> Result<Option<Value>> {
         ensure!(depth < 128, "class inheritance depth exceeded");
-        if let Some(value) = self.class_member(class, key, depth)? {
+        if let Some(value) = self.class_member(class, key)? {
             return Ok(Some(value));
         }
         let definition = if let ObjectKind::Class { definition, .. } = &self.objects[class].kind {
@@ -140,7 +132,7 @@ impl Vm {
         };
         if let Some(definition) = definition {
             for expression in definition.bases.iter().rev() {
-                let value = self.run(expression, host, budget, Frame::global())?;
+                let value = self.run(expression, host, budget, Frame::global(), &[])?;
                 let base = self.object_id(&value)?;
                 if let Some(value) =
                     self.resolve_class_member(base, key, host, budget, depth + 1)?
@@ -167,11 +159,12 @@ impl Vm {
             match &self.objects[id].kind {
                 ObjectKind::Class { .. } => {
                     let owned_key;
-                    let hashed = if let Some(h) = hashed_hint {
-                        h
-                    } else {
-                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
-                        &owned_key
+                    let hashed = match hashed_hint {
+                        Some(h) => h,
+                        None => {
+                            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                            &owned_key
+                        }
                     };
                     return Ok(
                         match self.resolve_class_member(id, hashed, host, budget, 0)? {
@@ -184,11 +177,12 @@ impl Vm {
                 }
                 ObjectKind::Super { bases, context } => {
                     let owned_key;
-                    let hashed = if let Some(h) = hashed_hint {
-                        h
-                    } else {
-                        owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
-                        &owned_key
+                    let hashed = match hashed_hint {
+                        Some(h) => h,
+                        None => {
+                            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                            &owned_key
+                        }
                     };
                     let bases = bases.clone();
                     let context = *context;
@@ -198,18 +192,7 @@ impl Vm {
                             && let Some(mut value) =
                                 self.resolve_class_member(*base, hashed, host, budget, 0)?
                         {
-                            if let Value::Object(reference) = &mut value
-                                && reference.context().is_none()
-                                && reference.object().is_some_and(|oid| {
-                                    matches!(
-                                        self.objects[oid].kind,
-                                        ObjectKind::Property { .. }
-                                            | ObjectKind::VariantProperty(_)
-                                    )
-                                })
-                            {
-                                reference.set_context(Some(context));
-                            }
+                            self.bind_super_property(&mut value, context);
                             found = Some(value);
                         }
                     }
@@ -248,7 +231,7 @@ impl Vm {
         for expression in &definition.bases {
             let mut frame = Frame::global();
             frame.context = self.object_id(instance)?;
-            let base = self.run(expression, host, budget, frame)?;
+            let base = self.run(expression, host, budget, frame, &[])?;
             let base = self.object_id(&base)?;
             self.initialize_instance(base, instance, host, budget, depth + 1)?;
         }
@@ -300,7 +283,7 @@ impl Vm {
         if let Some(initializer) = &definition.initializer {
             let mut frame = Frame::global();
             frame.context = context;
-            self.run(initializer, host, budget, frame)?;
+            self.run(initializer, host, budget, frame, &[])?;
         }
         Ok(())
     }
@@ -472,37 +455,111 @@ impl Vm {
             return self.set_member(receiver, key, value);
         }
         let owned_key;
-        let hashed = if let Some(h) = hashed_hint {
-            h
-        } else {
-            owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
-            &owned_key
+        let hashed = match hashed_hint {
+            Some(h) => h,
+            None => {
+                owned_key = HashedKey::from_tjs_string(key.to_tjs_string()?);
+                &owned_key
+            }
         };
+        // Fast single-pass path for ordinary Dictionary/Instance/Global/Namespace writes:
+        // avoids lookup+clone+second-hash on plain member overwrites.
+        if matches!(
+            self.objects[id].kind,
+            ObjectKind::Dictionary
+                | ObjectKind::Instance
+                | ObjectKind::Global
+                | ObjectKind::Namespace
+        ) {
+            self.sync_hash_generation(id);
+            let existing_prop: Option<Value> =
+                if let Some(table) = self.objects[id].members.as_deref_mut()
+                    && let Some(entry) = table.get_touch_mut(hashed)
+                {
+                    let prop = (!raw)
+                        .then_some(&entry.value)
+                        .and_then(|v| match v {
+                            Value::Object(r) => r.object(),
+                            _ => None,
+                        });
+                    if let Some(prop_id) = prop {
+                        // Release mutable borrow to check `self.objects[prop_id]`.
+                        let prop_val = entry.value.clone();
+                        if self.objects.get(prop_id).is_some_and(crate::object::Object::is_property) {
+                            if let Some(t) = self.objects[id].members.as_deref_mut()
+                                && t.set_flags(hashed, flags)
+                            {
+                                self.objects[id].class_template_cache = None;
+                            }
+                            return self.write_property(&prop_val, receiver, value, host, budget);
+                        }
+                        if let Some(t) = self.objects[id].members.as_deref_mut()
+                            && let Some(e) = t.get_mut(hashed)
+                        {
+                            e.value = value;
+                            e.flags = flags;
+                        }
+                        self.objects[id].class_template_cache = None;
+                        return Ok(());
+                    }
+                    entry.value = value;
+                    entry.flags = flags;
+                    self.objects[id].class_template_cache = None;
+                    return Ok(());
+                } else if !raw
+                    && let Some(template) = &self.objects[id].template
+                    && let Some(entry) = template.get(hashed)
+                    && let Value::Object(mut reference) = entry.value
+                    && reference
+                        .object()
+                        .and_then(|oid| self.objects.get(oid))
+                        .is_some_and(crate::object::Object::is_property)
+                {
+                    reference.set_context(Some(id));
+                    Some(Value::Object(reference))
+                } else {
+                    None
+                };
+            if let Some(prop) = existing_prop {
+                if self.objects[id]
+                    .template
+                    .as_ref()
+                    .is_some_and(|t| t.flags(hashed) != flags)
+                {
+                    self.materialize_template(id);
+                    if let Some(table) = self.objects[id].members.as_deref_mut() {
+                        table.set_flags(hashed, flags);
+                    }
+                }
+                return self.write_property(&prop, receiver, value, host, budget);
+            }
+            if self.objects[id].call_missing
+                && !self.objects[id]
+                    .template
+                    .as_ref()
+                    .is_some_and(|t| t.contains_key(hashed))
+                && self
+                    .call_missing(receiver, key, Some(value.clone()), host, budget)?
+                    .is_some()
+            {
+                return Ok(());
+            }
+            return self.set_member_key(id, hashed.clone(), value, flags);
+        }
         match self.lookup_member(receiver, key, Some(hashed), host, budget)? {
             MemberLookup::Found(existing) => {
                 if !raw
                     && let Value::Object(object) = &existing
                     && let Some(prop_id) = object.object()
-                    && self.objects.get(prop_id).is_some_and(|o| {
-                        matches!(
-                            o.kind,
-                            ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
-                        )
-                    })
+                    && self
+                        .objects
+                        .get(prop_id)
+                        .is_some_and(crate::object::Object::is_property)
                 {
                     if let Some(table) = self.objects[id].members.as_deref_mut()
                         && table.set_flags(hashed, flags)
                     {
                         self.objects[id].class_template_cache = None;
-                    } else if self.objects[id]
-                        .template
-                        .as_ref()
-                        .is_some_and(|t| t.flags(hashed) != flags)
-                    {
-                        self.materialize_template(id);
-                        if let Some(table) = self.objects[id].members.as_deref_mut() {
-                            table.set_flags(hashed, flags);
-                        }
                     }
                     return self.write_property(&existing, receiver, value, host, budget);
                 }
@@ -521,6 +578,20 @@ impl Vm {
         }
     }
 
+    #[inline]
+    fn property_context(property: &Value, receiver: &Value) -> Value {
+        let Value::Object(reference) = property else {
+            unreachable!()
+        };
+        reference
+            .context()
+            .map(Value::object)
+            .unwrap_or_else(|| match receiver {
+                Value::Object(r) if r.context().is_some() => Value::object(r.context().unwrap()),
+                _ => receiver.clone(),
+            })
+    }
+
     pub(crate) fn read_property(
         &mut self,
         value: &Value,
@@ -535,18 +606,7 @@ impl Vm {
             _ => bail!("TJS object is not a property"),
         };
         let getter = getter.context("property has no getter")?;
-        let Value::Object(reference) = value else {
-            unreachable!()
-        };
-        let context = reference
-            .context()
-            .map(Value::object)
-            .unwrap_or_else(|| match receiver {
-                Value::Object(reference) if reference.context().is_some() => {
-                    Value::object(reference.context().unwrap())
-                }
-                _ => receiver.clone(),
-            });
+        let context = Self::property_context(value, receiver);
         self.invoke(&getter, &context, &[], host, budget)
     }
 
@@ -568,18 +628,7 @@ impl Vm {
             _ => bail!("TJS object is not a property"),
         };
         let setter = setter.context("property has no setter")?;
-        let Value::Object(reference) = property else {
-            unreachable!()
-        };
-        let context = reference
-            .context()
-            .map(Value::object)
-            .unwrap_or_else(|| match receiver {
-                Value::Object(reference) if reference.context().is_some() => {
-                    Value::object(reference.context().unwrap())
-                }
-                _ => receiver.clone(),
-            });
+        let context = Self::property_context(property, receiver);
         self.invoke(&setter, &context, &[value], host, budget)?;
         Ok(())
     }

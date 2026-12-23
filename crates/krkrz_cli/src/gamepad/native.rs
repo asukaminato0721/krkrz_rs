@@ -1,7 +1,62 @@
 use super::Delivery;
 use gilrs::{Axis, Button, EventType, Gilrs, GilrsBuilder};
 use krkrz_runtime::{InputEvent, gamepad::PadKey};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+
+const ALL_KEYS: [PadKey; 14] = [
+    PadKey::Left,
+    PadKey::Up,
+    PadKey::Right,
+    PadKey::Down,
+    PadKey::Button1,
+    PadKey::Button2,
+    PadKey::Button3,
+    PadKey::Button4,
+    PadKey::Button5,
+    PadKey::Button6,
+    PadKey::Button7,
+    PadKey::Button8,
+    PadKey::Button9,
+    PadKey::Button10,
+];
+
+#[inline]
+const fn key_index(key: PadKey) -> usize {
+    match key {
+        PadKey::Left => 0,
+        PadKey::Up => 1,
+        PadKey::Right => 2,
+        PadKey::Down => 3,
+        PadKey::Button1 => 4,
+        PadKey::Button2 => 5,
+        PadKey::Button3 => 6,
+        PadKey::Button4 => 7,
+        PadKey::Button5 => 8,
+        PadKey::Button6 => 9,
+        PadKey::Button7 => 10,
+        PadKey::Button8 => 11,
+        PadKey::Button9 => 12,
+        PadKey::Button10 => 13,
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct PadMask(u16);
+impl PadMask {
+    #[inline]
+    fn set(&mut self, key: PadKey, pressed: bool) {
+        let bit = 1u16 << key_index(key);
+        if pressed {
+            self.0 |= bit;
+        } else {
+            self.0 &= !bit;
+        }
+    }
+    #[inline]
+    fn contains(self, idx: usize) -> bool {
+        (self.0 & (1u16 << idx)) != 0
+    }
+}
 
 pub struct Gamepads {
     backend: Option<Gilrs>,
@@ -24,11 +79,12 @@ impl Gamepads {
     }
 
     pub fn poll(&mut self, target: Option<usize>, now: u64) -> Vec<Delivery> {
-        let mut events = self.state.set_target(target, now);
+        let mut events = Vec::new();
+        self.state.set_target_into(target, now, &mut events);
         if let Some(backend) = &mut self.backend {
             while let Some(event) = backend.next_event() {
                 let id = usize::from(event.id);
-                match event.event {
+                let changed = match event.event {
                     EventType::ButtonPressed(button, _) | EventType::ButtonReleased(button, _) => {
                         if let Some(key) = button_key(button) {
                             self.state
@@ -36,6 +92,9 @@ impl Gamepads {
                                 .entry(id)
                                 .or_default()
                                 .button(key, matches!(event.event, EventType::ButtonPressed(..)));
+                            true
+                        } else {
+                            false
                         }
                     }
                     EventType::AxisChanged(Axis::LeftStickX, value, _) => {
@@ -44,6 +103,7 @@ impl Gamepads {
                             .entry(id)
                             .or_default()
                             .axis(StickAxis::X, value);
+                        true
                     }
                     EventType::AxisChanged(Axis::LeftStickY, value, _) => {
                         self.state
@@ -51,27 +111,28 @@ impl Gamepads {
                             .entry(id)
                             .or_default()
                             .axis(StickAxis::Y, value);
+                        true
                     }
-                    EventType::Disconnected => {
-                        self.state.pads.remove(&id);
-                    }
-                    _ => {}
+                    EventType::Disconnected => self.state.pads.remove(&id).is_some(),
+                    _ => false,
+                };
+                if changed {
+                    // Preserve a press and release that both arrive in this frame.
+                    self.state.sync_into(now, &mut events);
                 }
-                // Preserve a press and release that both arrive in this frame.
-                events.extend(self.state.sync(now));
             }
             backend.inc();
         }
-        events.extend(self.state.repeat(now));
+        self.state.repeat_into(now, &mut events);
         events
     }
 
     pub fn release_window(&mut self, window: usize) -> Vec<Delivery> {
+        let mut events = Vec::new();
         if self.state.target == Some(window) {
-            self.state.set_target(None, 0)
-        } else {
-            Vec::new()
+            self.state.set_target_into(None, 0, &mut events);
         }
+        events
     }
 }
 
@@ -104,17 +165,13 @@ enum StickAxis {
 
 #[derive(Default)]
 struct PadState {
-    buttons: BTreeSet<PadKey>,
+    buttons: PadMask,
     stick: [Option<PadKey>; 2],
 }
 
 impl PadState {
     fn button(&mut self, key: PadKey, pressed: bool) {
-        if pressed {
-            self.buttons.insert(key);
-        } else {
-            self.buttons.remove(&key);
-        }
+        self.buttons.set(key, pressed);
     }
 
     fn axis(&mut self, axis: StickAxis, value: f32) {
@@ -136,11 +193,12 @@ impl PadState {
         };
     }
 
-    fn keys(&self) -> impl Iterator<Item = PadKey> + '_ {
-        self.buttons
-            .iter()
-            .copied()
-            .chain(self.stick.iter().flatten().copied())
+    fn mask(&self) -> PadMask {
+        let mut mask = self.buttons;
+        for key in self.stick.into_iter().flatten() {
+            mask.set(key, true);
+        }
+        mask
     }
 }
 
@@ -149,83 +207,101 @@ struct State {
     pads: BTreeMap<usize, PadState>,
     target: Option<usize>,
     // Each key has one owner, even when several controls hold it.
-    delivered: BTreeMap<PadKey, u64>,
+    delivered: [Option<u64>; 14],
 }
 
 impl State {
-    fn set_target(&mut self, target: Option<usize>, now: u64) -> Vec<Delivery> {
-        let mut events = Vec::new();
+    fn set_target_into(&mut self, target: Option<usize>, now: u64, events: &mut Vec<Delivery>) {
         if self.target != target {
             if let Some(window) = self.target {
-                for key in self.delivered.keys() {
+                for (idx, slot) in self.delivered.iter_mut().enumerate() {
+                    if slot.take().is_some() {
+                        events.push(Delivery {
+                            window,
+                            event: InputEvent::KeyUp {
+                                key: ALL_KEYS[idx].key_code(),
+                                shift: 0,
+                            },
+                        });
+                    }
+                }
+            } else {
+                self.delivered = [None; 14];
+            }
+            self.target = target;
+            self.sync_into(now, events);
+        }
+    }
+
+    fn sync_into(&mut self, now: u64, events: &mut Vec<Delivery>) {
+        if let Some(window) = self.target {
+            let mut held = PadMask::default();
+            for pad in self.pads.values() {
+                held.0 |= pad.mask().0;
+            }
+            for (idx, slot) in self.delivered.iter_mut().enumerate() {
+                if slot.is_some() && !held.contains(idx) {
+                    *slot = None;
                     events.push(Delivery {
                         window,
                         event: InputEvent::KeyUp {
-                            key: key.key_code(),
+                            key: ALL_KEYS[idx].key_code(),
                             shift: 0,
                         },
                     });
                 }
             }
-            self.delivered.clear();
-            self.target = target;
-            events.extend(self.sync(now));
-        }
-        events
-    }
-
-    fn sync(&mut self, now: u64) -> Vec<Delivery> {
-        let mut events = Vec::new();
-        if let Some(window) = self.target {
-            let held: BTreeSet<_> = self.pads.values().flat_map(PadState::keys).collect();
-            self.delivered.retain(|key, _| {
-                if held.contains(key) {
-                    true
-                } else {
-                    events.push(Delivery {
-                        window,
-                        event: InputEvent::KeyUp {
-                            key: key.key_code(),
-                            shift: 0,
-                        },
-                    });
-                    false
-                }
-            });
-            for key in held {
-                if let std::collections::btree_map::Entry::Vacant(entry) = self.delivered.entry(key)
-                {
-                    entry.insert(now.saturating_add(500));
+            for (idx, slot) in self.delivered.iter_mut().enumerate() {
+                if held.contains(idx) && slot.is_none() {
+                    *slot = Some(now.saturating_add(500));
                     events.push(Delivery {
                         window,
                         event: InputEvent::KeyDown {
-                            key: key.key_code(),
+                            key: ALL_KEYS[idx].key_code(),
                             shift: 0,
                         },
                     });
                 }
             }
         }
-        events
     }
 
-    fn repeat(&mut self, now: u64) -> Vec<Delivery> {
-        let mut events = Vec::new();
+    fn repeat_into(&mut self, now: u64, events: &mut Vec<Delivery>) {
         if let Some(window) = self.target {
-            for (&key, next) in &mut self.delivered {
-                if now >= *next {
+            for (idx, slot) in self.delivered.iter_mut().enumerate() {
+                if let Some(next) = slot
+                    && now >= *next
+                {
                     // Emit at most once per host frame after a stalled dialog.
                     *next = now.saturating_add(30);
                     events.push(Delivery {
                         window,
                         event: InputEvent::KeyDown {
-                            key: key.key_code(),
+                            key: ALL_KEYS[idx].key_code(),
                             shift: 128,
                         },
                     });
                 }
             }
         }
+    }
+
+    #[cfg(test)]
+    fn set_target(&mut self, target: Option<usize>, now: u64) -> Vec<Delivery> {
+        let mut events = Vec::new();
+        self.set_target_into(target, now, &mut events);
+        events
+    }
+    #[cfg(test)]
+    fn sync(&mut self, now: u64) -> Vec<Delivery> {
+        let mut events = Vec::new();
+        self.sync_into(now, &mut events);
+        events
+    }
+    #[cfg(test)]
+    fn repeat(&mut self, now: u64) -> Vec<Delivery> {
+        let mut events = Vec::new();
+        self.repeat_into(now, &mut events);
         events
     }
 }

@@ -8,14 +8,10 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let optional = |index: usize, default: i32| -> Result<i32> {
-            args.get(index)
-                .filter(|value| !matches!(value, Value::Void))
-                .map_or(Ok(default), int)
-        };
-        let threshold = optional(0, -1)?;
-        let above = optional(1, 1)?;
-        let below = optional(2, 0)?;
+        let call = crate::CallArgs::new(args, "Layer.copyAlphaToProvince");
+        let threshold = call.opt_int(0, -1)?;
+        let above = call.opt_int(1, 1)?;
+        let below = call.opt_int(2, 0)?;
         let layer = &self.layers[&id];
         let image = layer.image.as_deref().context("src must be Layer.")?;
         let left = layer.clip[0].max(0) as usize;
@@ -24,9 +20,7 @@ impl Services {
         let bottom = layer.clip[3].max(0).min(image.height as i32) as usize;
         let count = right.saturating_sub(left) * bottom.saturating_sub(top);
         ensure!(count > 0, "src must be Layer.");
-        *budget = budget
-            .checked_sub(count as u64)
-            .ok_or_else(|| unsupported("Layer.copyAlphaToProvince execution budget exceeded"))?;
+        crate::charge_budget(budget, count as u64, "Layer.copyAlphaToProvince")?;
         let available = image_available(&self.layers, id);
         let layer = self.layers.get_mut(&id).unwrap();
         layer.allocate_province(available)?;

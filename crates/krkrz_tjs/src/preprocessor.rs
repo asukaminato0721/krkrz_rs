@@ -69,19 +69,19 @@ impl Parser<'_> {
                 (v.integer()? as i32, None)
             }
             Kind::Name(n) => (self.state.get(&n), Some(n)),
-            Kind::Symbol(s) if s == "(" => {
+            Kind::Symbol("(") => {
                 let value = self.expression(0)?.0;
                 ensure!(
-                    self.tokens[self.pos].kind == Kind::Symbol(")".into()),
+                    self.tokens[self.pos].kind == Kind::Symbol(")"),
                     "expected preprocessor closing parenthesis"
                 );
                 self.pos += 1;
                 (value, None)
             }
-            Kind::Symbol(s) if ["!", "+", "-"].contains(&s.as_str()) => {
+            Kind::Symbol(s @ ("!" | "+" | "-")) => {
                 let value = self.expression(12)?.0;
                 (
-                    match s.as_str() {
+                    match s {
                         "!" => i32::from(value == 0),
                         "-" => value.wrapping_neg(),
                         _ => value,
@@ -91,8 +91,8 @@ impl Parser<'_> {
             }
             _ => bail!("expected preprocessor operand"),
         };
-        while let Kind::Symbol(op) = self.tokens[self.pos].kind.clone() {
-            let precedence = match op.as_str() {
+        while let Kind::Symbol(op) = self.tokens[self.pos].kind {
+            let precedence = match op {
                 "," => 1,
                 "||" => 2,
                 "&&" => 3,
@@ -112,7 +112,7 @@ impl Parser<'_> {
             self.pos += 1;
             // Unlike runtime &&/||, preprocessor operands are both evaluated.
             let right = self.expression(precedence + 1)?.0;
-            left.0 = match op.as_str() {
+            left.0 = match op {
                 "=" => {
                     let name = left
                         .1

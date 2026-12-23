@@ -45,33 +45,23 @@ impl Services {
             .ok_or_else(|| unsupported("Layer clipAlphaRect execution budget exceeded"))?;
         // The original plugin walks self copies forward. Unlike copyRect, its
         // overlapping source pixels can include alpha values already modified.
-        let alphas = if source_id != id {
-            let mut values = Vec::with_capacity(count);
-            for y in top..bottom {
-                for x in left..right {
-                    values.push(src.rgba[((sy + y) * src.width as i64 + sx + x) as usize * 4 + 3]);
-                }
-            }
-            Some(values)
-        } else {
-            None
-        };
+        let shared_src = (source_id != id).then(|| Arc::clone(source.image.as_ref().unwrap()));
         let available = image_available(&self.layers, id);
         let dst = self.layers.get_mut(&id).unwrap();
         dst.prepare_image_write(available)?;
         let image = Arc::make_mut(dst.image.as_mut().unwrap());
-        let mut sample = 0;
         for y in top..bottom {
             for x in left..right {
-                let source_alpha = alphas.as_ref().map_or_else(
-                    || image.rgba[((sy + y) * image.width as i64 + sx + x) as usize * 4 + 3],
-                    |values| values[sample],
-                );
+                let source_alpha = match &shared_src {
+                    Some(src_img) => {
+                        src_img.rgba[((sy + y) * src_img.width as i64 + sx + x) as usize * 4 + 3]
+                    }
+                    None => image.rgba[((sy + y) * image.width as i64 + sx + x) as usize * 4 + 3],
+                };
                 let offset = ((dy + y) * image.width as i64 + dx + x) as usize * 4 + 3;
                 // Original DLL exhaustive check: all 65,536 alpha pairs.
                 let product = image.rgba[offset] as u16 * source_alpha as u16;
                 image.rgba[offset] = ((product + (product >> 7)) >> 8) as u8;
-                sample += 1;
             }
         }
         dst.image_modified = true;

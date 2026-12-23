@@ -155,21 +155,107 @@ impl Default for Layer {
         }
     }
 }
+define_native_props!(layer_props for Layer, with (available: usize) {
+    fields {
+        name,
+        showParentHint => show_parent_hint,
+        ignoreHintSensing => ignore_hint_sensing,
+        face,
+        holdAlpha => hold_alpha,
+        useAttention => use_attention,
+        attentionLeft => attention[0],
+        attentionTop => attention[1],
+        imeMode => ime_mode,
+        imageModified => image_modified,
+        callOnPaint => call_on_paint,
+        hitType => hit_type,
+        hitThreshold => hit_threshold,
+    }
+    custom {
+        hint: get(l) l.hint.clone(), set(l, v) {
+            l.hint = v.unary("string")?;
+            l.show_parent_hint = false;
+            l.ignore_hint_sensing = false;
+        };
+        neutralColor: get(l) {
+            let [r, g, b, a] = l.neutral;
+            Value::Integer(u32::from_be_bytes([a, r, g, b]).into())
+        }, set(l, v) {
+            let [a, r, g, b] = (v.integer()? as u32).to_be_bytes();
+            l.neutral = [r, g, b, a];
+        };
+        left: get(l) l.left.to_tjs(), set(l, v) {
+            let x = int(v)?;
+            ensure!(!l.primary || (x == 0 && l.top == 0), "cannot move primary layer");
+            l.left = x;
+        };
+        top: get(l) l.top.to_tjs(), set(l, v) {
+            let y = int(v)?;
+            ensure!(!l.primary || (l.left == 0 && y == 0), "cannot move primary layer");
+            l.top = y;
+        };
+        width: get(l) l.width.to_tjs(), set(l, v) l.size(int(v)?, l.height, available)?;
+        height: get(l) l.height.to_tjs(), set(l, v) l.size(l.width, int(v)?, available)?;
+        imageLeft: get(l) { l.bitmap()?; l.image_left.to_tjs() }, set(l, v) l.set_image_pos(int(v)?, l.image_top)?;
+        imageTop: get(l) { l.bitmap()?; l.image_top.to_tjs() }, set(l, v) l.set_image_pos(l.image_left, int(v)?)?;
+        imageWidth: get(l) Value::Integer(i64::from(l.bitmap()?.width)), set(l, v) l.image_size(int(v)?, l.bitmap()?.height as i32, available)?;
+        imageHeight: get(l) Value::Integer(i64::from(l.bitmap()?.height)), set(l, v) l.image_size(l.bitmap()?.width as i32, int(v)?, available)?;
+        clipLeft: get(l) l.clip[0].to_tjs(), set(l, v) l.set_clip_field(0, int(v)?)?;
+        clipTop: get(l) l.clip[1].to_tjs(), set(l, v) l.set_clip_field(1, int(v)?)?;
+        clipWidth: get(l) (l.clip[2] - l.clip[0]).to_tjs(), set(l, v) l.set_clip_field(2, int(v)?)?;
+        clipHeight: get(l) (l.clip[3] - l.clip[1]).to_tjs(), set(l, v) l.set_clip_field(3, int(v)?)?;
+        opacity: get(l) l.opacity.to_tjs(), set(l, v) l.opacity = int(v)?.clamp(0, 255);
+        hasImage: get(l) l.image.is_some().to_tjs(), set(l, v) {
+            if v.truth()? {
+                ensure!(!matches!(l.kind, 0 | 6 | 7), "layer type cannot have an image");
+                l.allocate(available)?;
+            } else {
+                l.image = None;
+                l.province = None;
+                l.image_modified = true;
+            }
+        };
+        isPrimary: get(l) l.primary.to_tjs();
+        window: get(l) if l.constructed { bound(l.window) } else { Value::NULL };
+        mainImageBufferPitch: get(l) Value::Integer(
+            l.image.as_ref().map_or(0, |image| -i64::from(image.width) * 4),
+        );
+        Type("type"): get(l) l.kind.to_tjs(), set(l, v) {
+            let kind = int(v)?;
+            ensure!((0..=28).contains(&kind), "invalid layer type");
+            if kind != l.kind {
+                l.kind = kind;
+                l.neutral = match kind {
+                    3 | 8 | 10..=14 | 17 | 21 | 22 | 24 | 26..=28 => [0, 0, 0, 0],
+                    18..=20 => [128, 128, 128, 0],
+                    _ => [255, 255, 255, 0],
+                };
+                if matches!(kind, 0 | 6 | 7) {
+                    l.image = None;
+                    l.province = None;
+                    l.image_modified = true;
+                } else {
+                    l.allocate(available)?;
+                }
+            }
+        };
+    }
+});
+
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     crate::plugins::declare_class(vm, "Layer", Some(crate::NativeDomain::Layer))?;
     let class = vm.global("Layer").expect("Layer class is missing");
-    vm.bind_native(&class, crate::NativeDomain::Layer.tag())?
-        .ro_properties(&[
-            "children",
-            "window",
-            "isPrimary",
-            "font",
-            "focused",
-            "nodeFocusable",
-            "nodeEnabled",
-            "nextFocusable",
-            "prevFocusable",
-        ])?;
+    let mut binding = vm.bind_native(&class, crate::NativeDomain::Layer.tag())?;
+    binding.ro_properties(&[
+        "children",
+        "font",
+        "focused",
+        "nodeFocusable",
+        "nodeEnabled",
+        "nextFocusable",
+        "prevFocusable",
+    ])?;
+    layer_props::register(&mut binding)?;
     Ok(())
 }
 pub(crate) fn object(value: &Value) -> Result<Option<usize>> {
@@ -443,47 +529,97 @@ impl Layer {
         };
         self.prepare_image_write(available)?;
         let image = Arc::make_mut(self.image.as_mut().unwrap());
-        for y in top.max(0)..bottom.min(image.height as i32) {
-            for x in left.max(0)..right.min(image.width as i32) {
-                let i = (y as usize * image.width as usize + x as usize) * 4;
-                let pixel = &mut image.rgba[i..i + 4];
+        let stride = image.width as usize;
+        let x0 = left.max(0) as usize;
+        let x1 = right.min(image.width as i32) as usize;
+        let y0 = top.max(0) as usize;
+        let y1 = bottom.min(image.height as i32) as usize;
+        if x0 < x1 && y0 < y1 {
+            for y in y0..y1 {
+                let row = image.rgba[(y * stride + x0) * 4..(y * stride + x1) * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
                 if removing {
-                    pixel[3] = ((pixel[3] as i32 * (255 - strength)) >> 8) as u8;
+                    let inv = 255 - strength;
+                    for pixel in row {
+                        pixel[3] = ((pixel[3] as i32 * inv) >> 8) as u8;
+                    }
                 } else if strength == 255 {
-                    pixel[..3].copy_from_slice(&color);
                     if face != 1 {
-                        pixel[3] = 255;
+                        row.fill([color[0], color[1], color[2], 255]);
+                    } else {
+                        for pixel in row {
+                            pixel[..3].copy_from_slice(&color);
+                        }
                     }
                 } else if face == 0 {
-                    let weight = straight_alpha_weight(pixel[3], strength as u8);
-                    for k in 0..3 {
-                        pixel[k] = (pixel[k] as i32
-                            + (((color[k] as i32 - pixel[k] as i32) * weight) >> 8))
-                            as u8;
+                    for pixel in row {
+                        let weight = straight_alpha_weight(pixel[3], strength as u8);
+                        for k in 0..3 {
+                            pixel[k] = (pixel[k] as i32
+                                + (((color[k] as i32 - pixel[k] as i32) * weight) >> 8))
+                                as u8;
+                        }
+                        pixel[3] =
+                            (255 - ((255 - pixel[3] as i32) * (255 - strength) / 255)) as u8;
                     }
-                    pixel[3] = (255 - ((255 - pixel[3] as i32) * (255 - strength) / 255)) as u8;
                 } else if face == 1 {
-                    for k in 0..3 {
-                        pixel[k] = ((pixel[k] as i32 * (255 - strength)
-                            + color[k] as i32 * strength)
-                            >> 8) as u8;
+                    let inv = 255 - strength;
+                    let cr = color[0] as i32 * strength;
+                    let cg = color[1] as i32 * strength;
+                    let cb = color[2] as i32 * strength;
+                    for pixel in row {
+                        pixel[0] = ((pixel[0] as i32 * inv + cr) >> 8) as u8;
+                        pixel[1] = ((pixel[1] as i32 * inv + cg) >> 8) as u8;
+                        pixel[2] = ((pixel[2] as i32 * inv + cb) >> 8) as u8;
                     }
                 } else {
                     // Kirikiri's SSE2 path adjusts 128..254 upward by one.
                     let alpha = strength + (strength >> 7);
-                    for k in 0..3 {
-                        pixel[k] = (pixel[k] as i32 - ((pixel[k] as i32 * alpha) >> 8)
-                            + ((color[k] as i32 * alpha) >> 8))
+                    let cr = (color[0] as i32 * alpha) >> 8;
+                    let cg = (color[1] as i32 * alpha) >> 8;
+                    let cb = (color[2] as i32 * alpha) >> 8;
+                    for pixel in row {
+                        pixel[0] = (pixel[0] as i32 - ((pixel[0] as i32 * alpha) >> 8) + cr)
+                            .min(255) as u8;
+                        pixel[1] = (pixel[1] as i32 - ((pixel[1] as i32 * alpha) >> 8) + cg)
+                            .min(255) as u8;
+                        pixel[2] = (pixel[2] as i32 - ((pixel[2] as i32 * alpha) >> 8) + cb)
+                            .min(255) as u8;
+                        pixel[3] = (pixel[3] as i32 - ((pixel[3] as i32 * alpha) >> 8) + alpha)
                             .min(255) as u8;
                     }
-                    pixel[3] =
-                        (pixel[3] as i32 - ((pixel[3] as i32 * alpha) >> 8) + alpha).min(255) as u8;
                 }
             }
         }
         self.image_modified = true;
         Ok(Value::Void)
     }
+    fn set_image_pos(&mut self, x: i32, y: i32) -> Result<()> {
+        let i = self.bitmap()?;
+        ensure!(
+            x <= 0
+                && y <= 0
+                && i64::from(i.width) + i64::from(x) >= i64::from(self.width)
+                && i64::from(i.height) + i64::from(y) >= i64::from(self.height),
+            "image position leaves layer bounds uncovered"
+        );
+        self.image_left = x;
+        self.image_top = y;
+        Ok(())
+    }
+
+    fn set_clip_field(&mut self, idx: usize, value: i32) -> Result<()> {
+        let mut c = [
+            self.clip[0],
+            self.clip[1],
+            self.clip[2] - self.clip[0],
+            self.clip[3] - self.clip[1],
+        ];
+        c[idx] = value;
+        self.set_clip(c[0], c[1], c[2], c[3])
+    }
+
     fn call(&mut self, op: &str, args: &[Value], available: usize) -> Result<Value> {
         if op == "colorRect" {
             return self.color_rect(args, available);
@@ -493,78 +629,13 @@ impl Layer {
                 .with_context(|| format!("Layer.{op}: missing argument {i}"))
         };
         let n = |i: usize| -> Result<i32> { int(arg(i)?) };
-        if let Some(key) = op.strip_prefix("get:") {
-            let v = match key {
-                "name" => return Ok(Value::string(&self.name)),
-                "hint" => return Ok(self.hint.clone()),
-                "neutralColor" => {
-                    let [r, g, b, a] = self.neutral;
-                    return Ok(Value::Integer(u32::from_be_bytes([a, r, g, b]).into()));
-                }
-                "showParentHint" => self.show_parent_hint.into(),
-                "ignoreHintSensing" => self.ignore_hint_sensing.into(),
-                "left" => self.left,
-                "top" => self.top,
-                "width" => self.width,
-                "height" => self.height,
-                "imageLeft" => {
-                    self.bitmap()?;
-                    self.image_left
-                }
-                "imageTop" => {
-                    self.bitmap()?;
-                    self.image_top
-                }
-                "imageWidth" => self.bitmap()?.width as i32,
-                "imageHeight" => self.bitmap()?.height as i32,
-                "clipLeft" => self.clip[0],
-                "clipTop" => self.clip[1],
-                "clipWidth" => self.clip[2] - self.clip[0],
-                "clipHeight" => self.clip[3] - self.clip[1],
-                "hasImage" => self.image.is_some().into(),
-                "type" => self.kind,
-                "face" => self.face,
-                "holdAlpha" => self.hold_alpha.into(),
-                "visible" => self.visible.into(),
-                "enabled" => self.enabled.into(),
-                "opacity" => self.opacity,
-                "cursor" => self.cursor,
-                "useAttention" => self.use_attention.into(),
-                "attentionLeft" => self.attention[0],
-                "attentionTop" => self.attention[1],
-                "imeMode" => self.ime_mode,
-                "imageModified" => self.image_modified.into(),
-                "callOnPaint" => self.call_on_paint.into(),
-                "hitType" => self.hit_type,
-                "hitThreshold" => self.hit_threshold,
-                _ => return Err(unsupported(format!("unsupported Layer operation: {op}"))),
-            };
-            return Ok(Value::Integer(v.into()));
-        }
         match op {
+            "get:visible" => return Ok(Value::Integer(self.visible.into())),
+            "get:enabled" => return Ok(Value::Integer(self.enabled.into())),
+            "get:cursor" => return Ok(Value::Integer(self.cursor.into())),
             "finalize" => {}
-            "set:name" => self.name = arg(0)?.text(),
-            "set:neutralColor" => {
-                let [a, r, g, b] = (arg(0)?.integer()? as u32).to_be_bytes();
-                self.neutral = [r, g, b, a];
-            }
-            "set:showParentHint" => self.show_parent_hint = arg(0)?.truth()?,
-            "set:ignoreHintSensing" => self.ignore_hint_sensing = arg(0)?.truth()?,
-            "set:useAttention" => self.use_attention = arg(0)?.truth()?,
-            "set:attentionLeft" => self.attention[0] = n(0)?,
-            "set:attentionTop" => self.attention[1] = n(0)?,
             "setAttentionPos" => self.attention = [n(0)?, n(1)?],
-            "set:imeMode" => self.ime_mode = n(0)?,
-            "set:hint" => {
-                self.hint = arg(0)?.unary("string")?;
-                self.show_parent_hint = false;
-                self.ignore_hint_sensing = false;
-            }
-            "set:visible" => self.visible = arg(0)?.truth()?,
-            "set:enabled" => self.enabled = arg(0)?.truth()?,
-            "set:opacity" => self.opacity = n(0)?.clamp(0, 255),
-            "set:imageModified" => self.image_modified = arg(0)?.truth()?,
-            "set:callOnPaint" => self.call_on_paint = arg(0)?.truth()?,
+            "set:cursor" => self.cursor = n(0)?,
             "update" => {
                 if !args.is_empty() {
                     ensure!(
@@ -577,109 +648,31 @@ impl Layer {
                 }
                 self.call_on_paint = true;
             }
-            "set:cursor" => {
-                self.cursor = n(0)?;
-            }
-            "set:holdAlpha" => self.hold_alpha = arg(0)?.truth()?,
-            "set:face" => self.face = n(0)?,
-            "set:hitType" => self.hit_type = n(0)?,
-            "set:hitThreshold" => self.hit_threshold = n(0)?,
-            "set:hasImage" => {
-                if arg(0)?.truth()? {
-                    ensure!(
-                        !matches!(self.kind, 0 | 6 | 7),
-                        "layer type cannot have an image"
-                    );
-                    self.allocate(available)?;
-                } else {
-                    self.image = None;
-                    self.province = None;
-                    self.image_modified = true;
-                }
-            }
-            "set:type" => {
-                let kind = n(0)?;
-                ensure!((0..=28).contains(&kind), "invalid layer type");
-                if kind != self.kind {
-                    self.kind = kind;
-                    self.neutral = match kind {
-                        3 | 8 | 10..=14 | 17 | 21 | 22 | 24 | 26..=28 => [0, 0, 0, 0],
-                        18..=20 => [128, 128, 128, 0],
-                        _ => [255, 255, 255, 0],
-                    };
-                    if matches!(kind, 0 | 6 | 7) {
-                        self.image = None;
-                        self.province = None;
-                        self.image_modified = true;
-                    } else {
-                        self.allocate(available)?;
-                    }
-                }
-            }
-            "set:left" | "set:top" | "setPos" => {
-                let (x, y) = match op {
-                    "set:left" => (n(0)?, self.top),
-                    "set:top" => (self.left, n(0)?),
-                    _ => (n(0)?, n(1)?),
-                };
+            "setPos" => {
+                let (x, y) = (n(0)?, n(1)?);
                 ensure!(
                     !self.primary || (x == 0 && y == 0),
                     "cannot move primary layer"
                 );
                 self.left = x;
                 self.top = y;
-                if op == "setPos" && args.len() >= 4 {
+                if args.len() >= 4 {
                     self.size(n(2)?, n(3)?, available)?;
                 }
             }
-            "set:width" => self.size(n(0)?, self.height, available)?,
-            "set:height" => self.size(self.width, n(0)?, available)?,
             "setSize" => self.size(n(0)?, n(1)?, available)?,
             "setImageSize" => self.image_size(n(0)?, n(1)?, available)?,
-            "set:imageWidth" => self.image_size(n(0)?, self.bitmap()?.height as i32, available)?,
-            "set:imageHeight" => self.image_size(self.bitmap()?.width as i32, n(0)?, available)?,
             "setSizeToImageSize" => {
                 let i = self.bitmap()?;
                 self.size(i.width as i32, i.height as i32, available)?;
             }
-            "setImagePos" | "set:imageLeft" | "set:imageTop" => {
-                let (x, y) = match op {
-                    "set:imageLeft" => (n(0)?, self.image_top),
-                    "set:imageTop" => (self.image_left, n(0)?),
-                    _ => (n(0)?, n(1)?),
-                };
-                let i = self.bitmap()?;
-                ensure!(
-                    x <= 0
-                        && y <= 0
-                        && i64::from(i.width) + i64::from(x) >= i64::from(self.width)
-                        && i64::from(i.height) + i64::from(y) >= i64::from(self.height),
-                    "image position leaves layer bounds uncovered"
-                );
-                self.image_left = x;
-                self.image_top = y;
-            }
+            "setImagePos" => self.set_image_pos(n(0)?, n(1)?)?,
             "setClip" => {
                 if args.is_empty() {
                     self.reset_clip()?;
                 } else {
                     self.set_clip(n(0)?, n(1)?, n(2)?, n(3)?)?;
                 }
-            }
-            "set:clipLeft" | "set:clipTop" | "set:clipWidth" | "set:clipHeight" => {
-                let mut c = [
-                    self.clip[0],
-                    self.clip[1],
-                    self.clip[2] - self.clip[0],
-                    self.clip[3] - self.clip[1],
-                ];
-                c[match op {
-                    "set:clipLeft" => 0,
-                    "set:clipTop" => 1,
-                    "set:clipWidth" => 2,
-                    _ => 3,
-                }] = n(0)?;
-                self.set_clip(c[0], c[1], c[2], c[3])?;
             }
             "getProvincePixel" => {
                 let (x, y) = (n(0)?, n(1)?);
@@ -755,13 +748,12 @@ impl Layer {
                             self.province = None;
                             self.image_modified = true;
                         } else {
-                            for y in top.max(0)..bottom.min(p.height as i32) {
-                                for x in left.max(0)..right.min(p.width as i32) {
-                                    p.pixels[y as usize * p.width + x as usize] = color;
-                                    self.image_modified = true;
-                                    self.image_modified = true;
-                                }
+                            let x0 = left.max(0) as usize;
+                            let x1 = right.min(p.width as i32) as usize;
+                            for y in top.max(0) as usize..bottom.min(p.height as i32) as usize {
+                                p.pixels[y * p.width + x0..y * p.width + x1].fill(color);
                             }
+                            self.image_modified = true;
                         }
                     }
                     return Ok(Value::Void);
@@ -778,16 +770,38 @@ impl Layer {
                 self.prepare_image_write(available)?;
                 let image = Arc::make_mut(self.image.as_mut().unwrap());
                 self.image_modified = true;
-                for y in top.max(0)..bottom.min(image.height as i32) {
-                    for x in left.max(0)..right.min(image.width as i32) {
-                        let i = (y as usize * image.width as usize + x as usize) * 4;
-                        if face == 2 {
-                            image.rgba[i + 3] = color as u8;
-                        } else {
-                            image.rgba[i..i + 3].copy_from_slice(&c);
-                            if !hold {
-                                image.rgba[i + 3] = (color >> 24) as u8;
+                let stride = image.width as usize;
+                let x0 = left.max(0) as usize;
+                let x1 = right.min(image.width as i32) as usize;
+                let y0 = top.max(0) as usize;
+                let y1 = bottom.min(image.height as i32) as usize;
+                if x0 < x1 && y0 < y1 {
+                    if face == 2 {
+                        let a = color as u8;
+                        for y in y0..y1 {
+                            for p in image.rgba[(y * stride + x0) * 4..(y * stride + x1) * 4]
+                                .as_chunks_mut::<4>()
+                                .0
+                            {
+                                p[3] = a;
                             }
+                        }
+                    } else if hold {
+                        for y in y0..y1 {
+                            for p in image.rgba[(y * stride + x0) * 4..(y * stride + x1) * 4]
+                                .as_chunks_mut::<4>()
+                                .0
+                            {
+                                p[..3].copy_from_slice(&c);
+                            }
+                        }
+                    } else {
+                        let fill = [c[0], c[1], c[2], (color >> 24) as u8];
+                        for y in y0..y1 {
+                            image.rgba[(y * stride + x0) * 4..(y * stride + x1) * 4]
+                                .as_chunks_mut::<4>()
+                                .0
+                                .fill(fill);
                         }
                     }
                 }
@@ -881,12 +895,38 @@ impl Services {
     pub(crate) fn layer_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         op: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
         let id = object(context)?.context("Layer requires a non-null context")?;
+        if op_id != 0 {
+            if !self.layers.contains_key(&id) {
+                return Err(unsupported(format!(
+                    "Layer.{op}: context has no Layer native instance"
+                )));
+            }
+            let available = if matches!(
+                op_id,
+                layer_props::set_id::hasImage
+                    | layer_props::set_id::Type
+                    | layer_props::set_id::width
+                    | layer_props::set_id::height
+                    | layer_props::set_id::imageWidth
+                    | layer_props::set_id::imageHeight
+            ) {
+                image_available(&self.layers, id)
+            } else {
+                0
+            };
+            if let Some(value) =
+                layer_props::dispatch(self.layers.get_mut(&id).unwrap(), op_id, available, args)?
+            {
+                return Ok(value);
+            }
+        }
         if op == "@initialize" {
             ensure!(self.layers.len() < 10000, "layer count limit exceeded");
             self.layers.entry(id).or_default();
@@ -954,9 +994,7 @@ impl Services {
             // enabled state, clipping, or the native window's visibility.
             let mut current = Some(id);
             while let Some(id) = current {
-                *budget = budget
-                    .checked_sub(1)
-                    .ok_or_else(|| unsupported("Layer visibility execution budget exceeded"))?;
+                crate::charge_budget(budget, 1, "Layer visibility")?;
                 let layer = &self.layers[&id];
                 if !layer.visible {
                     return Ok(Value::Integer(0));
@@ -1039,15 +1077,6 @@ impl Services {
                 self.layer_reparent(id, parent)?;
                 return Ok(Value::Void);
             }
-            "get:window" => {
-                let layer = &self.layers[&id];
-                return Ok(if layer.constructed {
-                    bound(layer.window)
-                } else {
-                    Value::NULL
-                });
-            }
-            "get:isPrimary" => return Ok(Value::Integer((self.layers[&id].root == id).into())),
             "get:font" => {
                 if let Some(font) = &self.layers[&id].font {
                     return Ok(font.clone());
@@ -1158,14 +1187,6 @@ impl Services {
         if op == "get:mainImageBuffer" {
             return self.layer_buffer(id);
         }
-        if op == "get:mainImageBufferPitch" {
-            return Ok(Value::Integer(
-                self.layers[&id]
-                    .image
-                    .as_ref()
-                    .map_or(0, |image| -i64::from(image.width) * 4),
-            ));
-        }
         if op == "drawText" {
             return self.layer_draw_text(id, args, budget);
         }
@@ -1206,14 +1227,8 @@ impl Services {
                 | "setMainPixel"
                 | "setMaskPixel"
                 | "setProvincePixel"
-                | "set:hasImage"
-                | "set:type"
-                | "set:width"
-                | "set:height"
                 | "setSize"
                 | "setImageSize"
-                | "set:imageWidth"
-                | "set:imageHeight"
                 | "setSizeToImageSize"
         ) || op == "setPos" && args.len() >= 4
         {
@@ -1292,8 +1307,9 @@ impl crate::Session {
     }
 }
 
-impl Layer {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
+impl crate::NativeClass for Layer {
+    const CLASS: &'static str = "Layer";
+    fn gc_trace(&self, out: &mut Vec<Value>) {
         out.extend([self.action_owner.clone(), self.hint.clone()]);
         // LayerIntf keeps the tree and FocusWork as native pointers, without
         // AddRef. Only reading children creates an owning script Array.
@@ -1345,9 +1361,7 @@ impl Layer {
         let clear = face == 0 && color >> 24 == 0;
         if clear {
             let count = (clip[2] - clip[0]).max(0) as u64 * (clip[3] - clip[1]).max(0) as u64;
-            *budget = budget
-                .checked_sub(count)
-                .ok_or_else(|| unsupported("Motion clear execution budget exceeded"))?;
+            crate::charge_budget(budget, count, "Motion clear")?;
             if count != 0 {
                 let image = self.plugin_image_mut(available)?;
                 for y in clip[1]..clip[3] {
@@ -1385,7 +1399,7 @@ impl Layer {
         Ok(Arc::make_mut(self.image.as_mut().unwrap()))
     }
 
-    pub(crate) fn set_movie_image(&mut self, image: &Image, available: usize) -> Result<()> {
+    pub(crate) fn set_movie_image(&mut self, image: Arc<Image>, available: usize) -> Result<()> {
         ensure!(
             image.rgba.len() + self.province.as_ref().map_or(0, |p| p.pixels.len()) <= available,
             "session layer image memory limit exceeded"
@@ -1394,7 +1408,7 @@ impl Layer {
         // VideoOverlay updates both the bitmap and the visible layer bounds.
         // KAG can attach a small placeholder layer before opening the movie.
         self.size(image.width as i32, image.height as i32, available)?;
-        self.image = Some(Arc::new(image.clone()));
+        self.image = Some(image);
         self.image_modified = true;
         Ok(())
     }
@@ -1415,7 +1429,7 @@ pub(crate) fn blend_motion_pixel(
 impl Layer {
     pub(crate) fn present_alpha_movie(
         &mut self,
-        image: &Image,
+        image: Image,
         left: i32,
         top: i32,
         available: usize,
@@ -1424,9 +1438,60 @@ impl Layer {
             !self.primary || (left == 0 && top == 0),
             "cannot move primary layer"
         );
-        self.set_movie_image(image, available)?;
+        self.set_movie_image(Arc::new(image), available)?;
         self.left = left;
         self.top = top;
+        Ok(())
+    }
+}
+
+pub(super) fn clipped_rect(layer: &Layer) -> Result<[usize; 4]> {
+    let image = layer.bitmap()?;
+    let left = layer.clip[0].max(0) as usize;
+    let top = layer.clip[1].max(0) as usize;
+    let right = layer.clip[2].max(0).min(image.width as i32) as usize;
+    let bottom = layer.clip[3].max(0).min(image.height as i32) as usize;
+    Ok([left, top, right, bottom])
+}
+
+impl Services {
+    /// Safe-by-construction combinator for in-place clipped pixel filters:
+    /// validates the bitmap, charges `budget`, detaches COW pixels, iterates
+    /// clipped rows, and marks `image_modified = true`.
+    pub(super) fn mutate_clipped_pixels(
+        &mut self,
+        id: usize,
+        budget: &mut u64,
+        budget_label: &str,
+        require_nonempty: Option<&str>,
+        extra_budget: u64,
+        mut apply_row: impl FnMut(&mut [[u8; 4]]),
+    ) -> Result<()> {
+        let [left, top, right, bottom] = clipped_rect(&self.layers[&id])?;
+        let width = right.saturating_sub(left);
+        let height = bottom.saturating_sub(top);
+        let count = width * height;
+        if let Some(msg) = require_nonempty {
+            ensure!(count > 0, "{msg}");
+        }
+        let charge = if count > 0 {
+            count as u64 + extra_budget
+        } else {
+            0
+        };
+        crate::charge_budget(budget, charge, budget_label)?;
+        let available = image_available(&self.layers, id);
+        let layer = self.layers.get_mut(&id).unwrap();
+        if count > 0 {
+            layer.prepare_image_write(available)?;
+            let image = Arc::make_mut(layer.image.as_mut().unwrap());
+            let stride = image.width as usize;
+            for y in top..bottom {
+                let start = (y * stride + left) * 4;
+                apply_row(image.rgba[start..start + width * 4].as_chunks_mut::<4>().0);
+            }
+        }
+        layer.image_modified = true;
         Ok(())
     }
 }

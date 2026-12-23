@@ -1,5 +1,5 @@
 //! Script Font state. Rasterization is supplied by the session's FontBook.
-use crate::{Services, layer::object};
+use crate::{NativeClass, NativeStore, Services};
 use anyhow::{Context, Result};
 use krkrz_tjs::{Value, Vm, unsupported};
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -11,6 +11,9 @@ pub(crate) struct Font {
     pub(crate) italic: bool,
     pub(crate) underline: bool,
     pub(crate) strikeout: bool,
+}
+impl NativeClass for Font {
+    const CLASS: &'static str = "Font";
 }
 impl Default for Font {
     fn default() -> Self {
@@ -25,87 +28,64 @@ impl Default for Font {
         }
     }
 }
+define_native_props!(font_props for Font {
+    fields { face, angle, bold, italic, underline, strikeout }
+    custom {
+        height: get(f) f.height.to_tjs(), set(f, v) f.height = (v.integer()? as i32).wrapping_abs();
+    }
+});
+
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    vm.register_class("Font", crate::NativeDomain::Font.tag())?
-        .methods(&[
-            "Font",
-            "finalize",
-            "getTextWidth",
-            "getTextHeight",
-            "getEscWidthX",
-            "getEscWidthY",
-            "getEscHeightX",
-            "getEscHeightY",
-            "getList",
-            "getGlyphDrawRect",
-            "mapPrerenderedFont",
-            "unmapPrerenderedFont",
-        ])?
-        .rw_properties(&[
-            "face",
-            "height",
-            "angle",
-            "bold",
-            "italic",
-            "underline",
-            "strikeout",
-        ])?;
+    let mut binding = vm.register_class("Font", crate::NativeDomain::Font.tag())?;
+    binding.methods(&[
+        "Font",
+        "finalize",
+        "getTextWidth",
+        "getTextHeight",
+        "getEscWidthX",
+        "getEscWidthY",
+        "getEscHeightX",
+        "getEscHeightY",
+        "getList",
+        "getGlyphDrawRect",
+        "mapPrerenderedFont",
+        "unmapPrerenderedFont",
+    ])?;
+    font_props::register(&mut binding)?;
     Ok(())
 }
 impl Services {
     pub(crate) fn font_call(
         &mut self,
+        op_id: u16,
         op: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let id = object(context)?.context("Font requires non-null context")?;
-        if op == "@initialize" {
-            self.font_objects.entry(id).or_default();
-            return Ok(Value::Void);
+        let id = NativeStore::<Font>::id(context)?;
+        if let Some(value) = self.font_objects.dispatch_props(id, op_id, args, font_props::dispatch)? {
+            return Ok(value);
         }
-        if op == "@invalidate" {
-            self.font_objects.remove(&id);
-            return Ok(Value::Void);
+        if let Some(value) = self.font_objects.lifecycle(id, op) {
+            return Ok(value);
         }
         if op == "mapPrerenderedFont" {
-            let style = self
-                .font_objects
-                .get(&id)
-                .context("context has no Font native instance")?
-                .clone();
+            let style = self.font_objects.require(id)?.clone();
             let storage = args
                 .first()
                 .context("Font.mapPrerenderedFont: missing argument 0")?
                 .text();
             let data = self.read_storage(&storage)?;
-            *budget = budget
-                .checked_sub(data.len() as u64)
-                .ok_or_else(|| unsupported("Font mapping execution budget exceeded"))?;
+            crate::charge_budget(budget, data.len() as u64, "Font mapping")?;
             self.fonts.map_prerendered(style, data)?;
             return Ok(Value::Void);
         }
-        let f = self
-            .font_objects
-            .get_mut(&id)
-            .context("context has no Font native instance")?;
+        let f = self.font_objects.require_mut(id)?;
         let arg = |i: usize| {
             args.get(i)
                 .with_context(|| format!("Font.{op}: missing argument {i}"))
         };
-        if let Some(key) = op.strip_prefix("get:") {
-            return Ok(match key {
-                "face" => Value::string(&f.face),
-                "height" => Value::Integer(f.height.into()),
-                "angle" => Value::Integer(f.angle.into()),
-                "bold" => Value::Integer(f.bold.into()),
-                "italic" => Value::Integer(f.italic.into()),
-                "underline" => Value::Integer(f.underline.into()),
-                "strikeout" => Value::Integer(f.strikeout.into()),
-                _ => return Err(unsupported(format!("unsupported Font property: {key}"))),
-            });
-        }
         match op {
             "Font" => {
                 if !args.is_empty() {
@@ -115,22 +95,13 @@ impl Services {
                 }
             }
             "finalize" => {}
-            "set:face" => f.face = arg(0)?.text(),
-            "set:height" => f.height = (arg(0)?.integer()? as i32).wrapping_abs(),
-            "set:angle" => f.angle = arg(0)?.integer()? as i32,
-            "set:bold" => f.bold = arg(0)?.truth()?,
-            "set:italic" => f.italic = arg(0)?.truth()?,
-            "set:underline" => f.underline = arg(0)?.truth()?,
-            "set:strikeout" => f.strikeout = arg(0)?.truth()?,
             "unmapPrerenderedFont" => self.fonts.unmap_prerendered(f),
             "getTextWidth" | "getEscWidthX" | "getEscWidthY" | "getEscHeightX"
             | "getEscHeightY" => {
                 let Value::String(text) = arg(0)?.unary("string")? else {
                     unreachable!()
                 };
-                *budget = budget
-                    .checked_sub(text.len() as u64)
-                    .ok_or_else(|| unsupported("Font measurement execution budget exceeded"))?;
+                crate::charge_budget(budget, text.len() as u64, "Font measurement")?;
                 let angle = f.angle as f64 * (std::f64::consts::PI / 1800.0);
                 let extent = if op.starts_with("getEscHeight") {
                     f.height.unsigned_abs() as f64

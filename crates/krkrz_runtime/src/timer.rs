@@ -1,5 +1,4 @@
 //! Timer bindings and 16.16 millisecond deadlines, following Kirikiri TimerIntf/Impl.
-use crate::coroutine::TaskId;
 use crate::{Services, scheduler::EventKind};
 use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
@@ -14,7 +13,6 @@ pub(crate) struct Timer {
     enabled: bool,
     capacity: i32,
     mode: i32,
-    task: Option<TaskId>,
 }
 impl Default for Timer {
     fn default() -> Self {
@@ -27,7 +25,6 @@ impl Default for Timer {
             enabled: false,
             capacity: 6,
             mode: 0,
-            task: None,
         }
     }
 }
@@ -51,9 +48,6 @@ impl Services {
             if owner.context().or(owner.object()) == Some(window) {
                 timer.enabled = false;
                 self.events.cancel(id, EventKind::Timer);
-                if let Some(task) = timer.task.take() {
-                    self.timer_tasks.cancel(task);
-                }
             }
         }
     }
@@ -66,34 +60,18 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("Timer requires an Object context");
-        };
-        let id = reference
-            .object()
-            .context("Timer requires a non-null context")?;
-        if operation == "@initialize" {
-            self.timers.entry(id).or_default();
-            return Ok(Value::Void);
-        }
+        let id = crate::NativeStore::<Timer>::id(context)?;
         if operation == "@invalidate" {
             self.events.cancel(id, EventKind::Timer);
-            if let Some(timer) = self.timers.remove(&id)
-                && let Some(task) = timer.task
-            {
-                self.timer_tasks.cancel(task);
-            }
-            return Ok(Value::Void);
         }
-        let timer = self
-            .timers
-            .get_mut(&id)
-            .context("context has no Timer native instance")?;
+        if let Some(value) = self.timers.lifecycle(id, operation) {
+            return Ok(value);
+        }
+        let timer = self.timers.require_mut(id)?;
         let arg = |index: usize| {
             args.get(index)
                 .with_context(|| format!("Timer.{operation}: missing argument {index}"))
         };
-        let mut rearm = false;
         if operation == "finalize" {
             return Ok(Value::Void);
         }
@@ -132,7 +110,6 @@ impl Services {
                 if timer.enabled {
                     self.events.cancel(id, EventKind::Timer);
                     timer.next = ticks(self.time_ms)?.wrapping_add(timer.interval);
-                    rearm = true;
                 }
             }
             "set:enabled" => {
@@ -142,70 +119,43 @@ impl Services {
                 } else {
                     self.events.cancel(id, EventKind::Timer);
                 }
-                rearm = true;
             }
             "set:capacity" => timer.capacity = arg(0)?.integer()? as i32,
             "set:mode" => timer.mode = arg(0)?.integer()? as i32,
             "onTimer" => {
                 let owner = timer.owner.clone();
                 let action = timer.action.clone();
-                if matches!(owner, Value::Object(r) if r.object().is_none()) {
-                    return Ok(Value::Void);
-                }
-                let event = vm.new_dictionary()?;
-                vm.set_member(&event, &Value::string("type"), Value::string("onTimer"))?;
-                vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
-                let callback = if action == Value::string("") {
-                    owner.clone()
-                } else {
-                    vm.get_property(&owner, &action, true, false, self, budget)?
-                };
-                if callback == Value::Void {
-                    return Ok(Value::Void);
-                }
-                return vm.call_function(&callback, &owner, &[event], self, budget);
+                return self.dispatch_action_event(
+                    vm,
+                    &owner,
+                    Some(&action),
+                    "onTimer",
+                    id,
+                    &[],
+                    true,
+                    budget,
+                );
             }
             _ => return Err(unsupported(format!("Timer.{operation}"))),
         }
-        if rearm {
-            self.arm_timer(id)?;
-        }
         Ok(Value::Void)
-    }
-
-    fn arm_timer(&mut self, id: usize) -> Result<()> {
-        let timer = self.timers.get_mut(&id).context("timer no longer exists")?;
-        if let Some(task) = timer.task.take() {
-            self.timer_tasks.cancel(task);
-        }
-        if timer.constructed && timer.enabled && timer.interval != 0 {
-            // Kirikiri fires strictly after the 16.16 deadline, not at equality.
-            let deadline = timer.next.saturating_add(1);
-            timer.task = Some(self.timer_tasks.spawn(move |cx| async move {
-                cx.wait_until(deadline).await;
-                id
-            })?);
-        }
-        Ok(())
     }
 
     /// Sample the native timer thread at the host's deterministic clock value.
     pub(crate) fn advance_timers(&mut self, time_ms: u64) -> Result<()> {
         let now = ticks(time_ms)?;
         let lax = self.arguments.get("-laxtimer").is_some_and(|v| v == "yes");
-        // Preserve object order for simultaneous timers, regardless of task order.
-        let mut due = self.timer_tasks.advance(now)?;
-        due.sort_unstable_by_key(|(_, id)| *id);
-        let mut due = due.into_iter();
-        while let Some((_, id)) = due.next() {
-            if let Err(error) = self.post_due_timer(id, now, lax) {
-                // An event queue error must not discard other completed waits.
-                // Recreate those waits with their unchanged timer deadlines.
-                for (_, id) in due {
-                    self.arm_timer(id)?;
-                }
-                return Err(error);
-            }
+        // Kirikiri fires strictly after the 16.16 deadline, in ascending object order.
+        let due: Vec<usize> = self
+            .timers
+            .iter()
+            .filter_map(|(&id, timer)| {
+                (timer.constructed && timer.enabled && timer.interval != 0 && now > timer.next)
+                    .then_some(id)
+            })
+            .collect();
+        for id in due {
+            self.post_due_timer(id, now, lax)?;
         }
         Ok(())
     }
@@ -215,7 +165,6 @@ impl Services {
             .timers
             .get_mut(&id)
             .context("timer task has no owner")?;
-        timer.task = None;
         let missed = (now - timer.next) as u128 / timer.interval as u128 + 1;
         let count = if missed > 40 {
             timer.next = now.wrapping_add(timer.interval);
@@ -235,7 +184,6 @@ impl Services {
         };
         let available = capacity.saturating_sub(self.events.count(id, EventKind::Timer));
         let mode = timer.mode;
-        self.arm_timer(id)?;
         for _ in 0..count.min(available) {
             self.events.post(id, EventKind::Timer, mode)?;
         }
@@ -243,8 +191,12 @@ impl Services {
     }
 }
 
-impl Timer {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
+impl crate::NativeClass for Timer {
+    const CLASS: &'static str = "Timer";
+    fn constructed(&self) -> bool {
+        self.constructed
+    }
+    fn gc_trace(&self, out: &mut Vec<Value>) {
         out.extend([self.owner.clone(), self.action.clone()]);
     }
 }

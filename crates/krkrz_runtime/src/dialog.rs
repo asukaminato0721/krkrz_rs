@@ -18,10 +18,28 @@ enum Constant {
 }
 mod modal;
 pub use modal::{InputDialog, InputField};
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DialogClass {
+    Dialog,
+    Header,
+    Items,
+    Blob,
+}
+impl DialogClass {
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "WIN32Dialog" => Some(Self::Dialog),
+            "Header" => Some(Self::Header),
+            "Items" => Some(Self::Items),
+            "Blob" => Some(Self::Blob),
+            _ => None,
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct State {
     links: BTreeSet<String>,
-    objects: BTreeMap<(usize, String), Object>,
+    objects: BTreeMap<(usize, DialogClass), Object>,
     input_handler: Option<modal::InputHandler>,
 }
 #[derive(Clone, Default)]
@@ -37,16 +55,10 @@ enum Object {
     Blob(Vec<u8>),
 }
 fn id(v: &Value) -> Result<usize> {
-    match v {
-        Value::Object(r) => r.object().context("WIN32Dialog requires a non-null object"),
-        _ => bail!("WIN32Dialog requires an object"),
-    }
+    crate::native_id(v, "WIN32Dialog")
 }
 fn charge(budget: &mut u64, n: u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(n)
-        .ok_or_else(|| unsupported("WIN32Dialog execution budget exceeded"))?;
-    Ok(())
+    crate::charge_budget(budget, n, "WIN32Dialog")
 }
 impl State {
     pub(crate) fn link(&mut self, vm: &mut Vm, spelling: &str) -> Result<()> {
@@ -206,9 +218,15 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let (class, method) = op.split_once('.').context("invalid dialog operation")?;
+        let (class_name, method) = op.split_once('.').context("invalid dialog operation")?;
         let object_id = id(context)?;
-        let key = (object_id, class.to_string());
+        let Some(class) = DialogClass::parse(class_name) else {
+            if method == "@invalidate" {
+                return Ok(Value::Void);
+            }
+            return Err(unsupported(format!("WIN32Dialog.{op}")));
+        };
+        let key = (object_id, class);
         if method == "@initialize" {
             self.dialogs.objects.insert(key, Object::Pending);
             return Ok(Value::Void);
@@ -221,17 +239,17 @@ impl Services {
             args.get(i)
                 .with_context(|| format!("WIN32Dialog.{op}: missing argument {i}"))
         };
-        if method == class {
+        if method == class_name {
             let object = match class {
-                "WIN32Dialog" => {
+                DialogClass::Dialog => {
                     ensure!(
                         matches!(arg(0)?, Value::Object(_)),
                         "WIN32Dialog owner must be an object or null"
                     );
                     Object::Dialog(Box::new(modal::Dialog::new(arg(0)?.clone())))
                 }
-                "Header" | "Items" => Object::Template(Template::default()),
-                "Blob" => {
+                DialogClass::Header | DialogClass::Items => Object::Template(Template::default()),
+                DialogClass::Blob => {
                     let size = arg(0)?.integer()? as u32 as usize;
                     ensure!(
                         size <= 16 * 1024 * 1024,
@@ -240,7 +258,6 @@ impl Services {
                     charge(budget, (size as u64).div_ceil(256))?;
                     Object::Blob(vec![0; size])
                 }
-                _ => return Err(unsupported(format!("WIN32Dialog.{op}"))),
             };
             ensure!(
                 self.dialogs.objects.contains_key(&key),
@@ -263,7 +280,7 @@ impl Services {
                 "WIN32Dialog.{op}: platform operation is not implemented"
             )));
         }
-        if class == "WIN32Dialog"
+        if class == DialogClass::Dialog
             && let Some(result) = self.modal_dialog_call(vm, method, context, args, budget)?
         {
             return Ok(result);
@@ -310,7 +327,7 @@ impl Services {
                     let Object::Template(head) = self
                         .dialogs
                         .objects
-                        .get(&(h, "Header".into()))
+                        .get(&(h, DialogClass::Header))
                         .context("makeTemplate requires a Header")?
                     else {
                         bail!("makeTemplate requires a Header");
@@ -325,7 +342,7 @@ impl Services {
                         let Object::Template(item) = self
                             .dialogs
                             .objects
-                            .get(&(item, "Items".into()))
+                            .get(&(item, DialogClass::Items))
                             .context("makeTemplate requires Items")?
                         else {
                             bail!("makeTemplate requires Items");
@@ -348,13 +365,13 @@ impl Services {
                 _ => {}
             },
             Object::Template(_) => match method {
-                "get:dlgItems" if class == "Header" => {
+                "get:dlgItems" if class == DialogClass::Header => {
                     let Object::Template(t) = object else {
                         unreachable!()
                     };
                     return Ok(Value::Integer(t.count as i64));
                 }
-                "set:dlgItems" if class == "Header" => {
+                "set:dlgItems" if class == DialogClass::Header => {
                     let n = arg(0)?.integer()? as u16;
                     if let Object::Template(t) = self.dialogs.objects.get_mut(&key).unwrap() {
                         t.count = n;
@@ -364,7 +381,7 @@ impl Services {
                 "store" => {
                     let input = arg(0)?.clone();
                     id(&input)?;
-                    let keys = if class == "Header" {
+                    let keys = if class == DialogClass::Header {
                         &[
                             "helpID",
                             "exStyle",
@@ -419,7 +436,7 @@ impl Services {
                             budget,
                         )?;
                         let ordinal = matches!(field, "menu" | "windowClass")
-                            || class == "Items" && field == "title";
+                            || class == DialogClass::Items && field == "title";
                         let is_string = if ordinal {
                             matches!(first, Value::String(_))
                         } else {
@@ -491,13 +508,14 @@ impl Services {
 
 impl State {
     pub(crate) fn gc_trace(&self, id: usize, out: &mut Vec<Value>) {
-        for ((owner, _), value) in &self.objects {
-            if *owner == id {
-                match value {
-                    Object::Template(template) => out.extend(template.fields.values().cloned()),
-                    Object::Dialog(dialog) => out.push(dialog.owner.clone()),
-                    _ => {}
-                }
+        for (_, value) in self
+            .objects
+            .range((id, DialogClass::Dialog)..=(id, DialogClass::Blob))
+        {
+            match value {
+                Object::Template(template) => out.extend(template.fields.values().cloned()),
+                Object::Dialog(dialog) => out.push(dialog.owner.clone()),
+                _ => {}
             }
         }
     }

@@ -2,18 +2,10 @@
 use crate::file_dialog_egui::{matches_filter, with_default_extension};
 use anyhow::{Result, ensure};
 use krkrz_runtime::file_dialog::{FileDialog, FileSelection};
-use std::{
-    io::{Read, Write},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 pub fn run_child() -> Result<()> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take((1 << 20) + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= 1 << 20, "file dialog request exceeds limit");
-    let request: FileDialog = serde_json::from_slice(&bytes)?;
+    let request: FileDialog = crate::input_dialog::read_stdin_json(1 << 20, "file dialog")?;
     ensure!(
         request.filters.len() <= 128,
         "file dialog filter count exceeds limit"
@@ -28,8 +20,7 @@ pub fn run_child() -> Result<()> {
         // as `stand_??.bmp`. Preserve those filters with the existing UI.
         None => crate::file_dialog_egui::show(request)?,
     };
-    std::io::stdout().write_all(&serde_json::to_vec(&result)?)?;
-    Ok(())
+    crate::input_dialog::write_stdout_json(&result, 16 << 20, "file dialog")
 }
 
 #[derive(Debug, PartialEq)]

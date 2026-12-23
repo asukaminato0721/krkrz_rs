@@ -98,37 +98,42 @@ pub(super) fn prepare<'a>(
             }
         }
     }
-    *budget = budget
-        .checked_sub(work.saturating_mul(4))
-        .ok_or_else(|| unsupported("Motion.Player.draw execution budget exceeded"))?;
+    crate::charge_budget(budget, work.saturating_mul(4), "Motion.Player.draw")?;
     Ok(output)
 }
 
 pub(super) fn render(image: &mut Image, commands: &[Prepared<'_>], face: i32, hold: bool) {
+    let dst_w = image.width as usize;
     for command in commands {
         let source = &command.draw.sprite.image;
         let opacity = command.draw.opacity.round().clamp(0.0, 255.0) as i32;
-        let [left, top, right, bottom] = command.bounds;
-        for y in top..bottom {
-            for x in left..right {
-                let [sx, sy] = command
-                    .inverse
-                    .point(f64::from(x) + 0.5, f64::from(y) + 0.5);
-                if sx >= 0.0
-                    && sy >= 0.0
-                    && sx < f64::from(source.width)
-                    && sy < f64::from(source.height)
-                {
-                    let offset = (sy as usize * source.width as usize + sx as usize) * 4;
-                    let target = (y as usize * image.width as usize + x as usize) * 4;
-                    let pixel = source.rgba[offset..offset + 4].try_into().unwrap();
-                    crate::layer::blend_motion_pixel(
-                        &mut image.rgba[target..target + 4],
-                        pixel,
-                        face,
-                        opacity,
-                        hold,
-                    );
+        if opacity != 0 {
+            let [left, top, right, bottom] = command.bounds;
+            let [a, b, c, d, tx, ty] = command.inverse.0;
+            let src_w = source.width as usize;
+            let src_wf = f64::from(source.width);
+            let src_hf = f64::from(source.height);
+            let x0 = f64::from(left) + 0.5;
+            for y in top..bottom {
+                let yf = f64::from(y) + 0.5;
+                let mut sx = a * x0 + c * yf + tx;
+                let mut sy = b * x0 + d * yf + ty;
+                let row_base = y as usize * dst_w;
+                for x in left..right {
+                    if sx >= 0.0 && sy >= 0.0 && sx < src_wf && sy < src_hf {
+                        let offset = (sy as usize * src_w + sx as usize) * 4;
+                        let target = (row_base + x as usize) * 4;
+                        let pixel = source.rgba[offset..offset + 4].try_into().unwrap();
+                        crate::layer::blend_motion_pixel(
+                            &mut image.rgba[target..target + 4],
+                            pixel,
+                            face,
+                            opacity,
+                            hold,
+                        );
+                    }
+                    sx += a;
+                    sy += b;
                 }
             }
         }

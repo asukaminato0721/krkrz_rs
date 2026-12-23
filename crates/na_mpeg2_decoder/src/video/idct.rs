@@ -11,95 +11,38 @@ const W7: i64 = 4520;
 
 const ROW_SHIFT: i64 = 11;
 const COL_SHIFT: i64 = 20;
-const DC_SHIFT: i64 = 3;
+const COL_ADD: i64 = (1i64 << (COL_SHIFT - 1)) / W4;
 
 #[inline]
-fn idct_row_cond_dc(row: &mut [i16; 8]) {
-    // This is the generic path (no DC-only shortcut).
-    let r0 = row[0] as i64;
-    let r1 = row[1] as i64;
-    let r2 = row[2] as i64;
-    let r3 = row[3] as i64;
-    let r4 = row[4] as i64;
-    let r5 = row[5] as i64;
-    let r6 = row[6] as i64;
-    let r7 = row[7] as i64;
+fn idct_1d(x: &[i16; 8], a0_init: i64) -> [i64; 8] {
+    let x1 = x[1] as i64;
+    let x2 = x[2] as i64;
+    let x3 = x[3] as i64;
+    let x4 = x[4] as i64;
+    let x5 = x[5] as i64;
+    let x6 = x[6] as i64;
+    let x7 = x[7] as i64;
 
-    let mut a0 = W4 * r0 + (1 << (ROW_SHIFT - 1));
-    let mut a1 = a0;
-    let mut a2 = a0;
-    let mut a3 = a0;
+    let mut a0 = a0_init + W2 * x2;
+    let mut a1 = a0_init + W6 * x2;
+    let mut a2 = a0_init - W6 * x2;
+    let mut a3 = a0_init - W2 * x2;
 
-    a0 += W2 * r2;
-    a1 += W6 * r2;
-    a2 -= W6 * r2;
-    a3 -= W2 * r2;
+    let mut b0 = W1 * x1 + W3 * x3;
+    let mut b1 = W3 * x1 - W7 * x3;
+    let mut b2 = W5 * x1 - W1 * x3;
+    let mut b3 = W7 * x1 - W5 * x3;
 
-    let mut b0 = W1 * r1 + W3 * r3;
-    let mut b1 = W3 * r1 - W7 * r3;
-    let mut b2 = W5 * r1 - W1 * r3;
-    let mut b3 = W7 * r1 - W5 * r3;
+    if (x4 | x5 | x6 | x7) != 0 {
+        a0 += W4 * x4 + W6 * x6;
+        a1 += -W4 * x4 - W2 * x6;
+        a2 += -W4 * x4 + W2 * x6;
+        a3 += W4 * x4 - W6 * x6;
 
-    if (r4 | r5 | r6 | r7) != 0 {
-        a0 += W4 * r4 + W6 * r6;
-        a1 += -W4 * r4 - W2 * r6;
-        a2 += -W4 * r4 + W2 * r6;
-        a3 += W4 * r4 - W6 * r6;
-
-        b0 += W5 * r5 + W7 * r7;
-        b1 += -W1 * r5 - W5 * r7;
-        b2 += W7 * r5 + W3 * r7;
-        b3 += W3 * r5 - W1 * r7;
-    }
-
-    row[0] = ((a0 + b0) >> ROW_SHIFT) as i16;
-    row[7] = ((a0 - b0) >> ROW_SHIFT) as i16;
-    row[1] = ((a1 + b1) >> ROW_SHIFT) as i16;
-    row[6] = ((a1 - b1) >> ROW_SHIFT) as i16;
-    row[2] = ((a2 + b2) >> ROW_SHIFT) as i16;
-    row[5] = ((a2 - b2) >> ROW_SHIFT) as i16;
-    row[3] = ((a3 + b3) >> ROW_SHIFT) as i16;
-    row[4] = ((a3 - b3) >> ROW_SHIFT) as i16;
-}
-
-#[inline]
-fn idct_cols(col: [i16; 8]) -> [i64; 8] {
-    let c0 = col[0] as i64;
-    let c1 = col[1] as i64;
-    let c2 = col[2] as i64;
-    let c3 = col[3] as i64;
-    let c4 = col[4] as i64;
-    let c5 = col[5] as i64;
-    let c6 = col[6] as i64;
-    let c7 = col[7] as i64;
-
-    // a0 = W4 * (col0 + ((1<<(COL_SHIFT-1))/W4));
-    let add = (1i64 << (COL_SHIFT - 1)) / W4;
-    let mut a0 = W4 * (c0 + add);
-    let mut a1 = a0;
-    let mut a2 = a0;
-    let mut a3 = a0;
-
-    a0 += W2 * c2;
-    a1 += W6 * c2;
-    a2 -= W6 * c2;
-    a3 -= W2 * c2;
-
-    let mut b0 = W1 * c1 + W3 * c3;
-    let mut b1 = W3 * c1 - W7 * c3;
-    let mut b2 = W5 * c1 - W1 * c3;
-    let mut b3 = W7 * c1 - W5 * c3;
-
-    if (c4 | c5 | c6 | c7) != 0 {
-        a0 += W4 * c4 + W6 * c6;
-        a1 += -W4 * c4 - W2 * c6;
-        a2 += -W4 * c4 + W2 * c6;
-        a3 += W4 * c4 - W6 * c6;
-
-        b0 += W5 * c5 + W7 * c7;
-        b1 += -W1 * c5 - W5 * c7;
-        b2 += W7 * c5 + W3 * c7;
-        b3 += W3 * c5 - W1 * c7;
+        b0 += W5 * x5 + W7 * x7;
+        b1 += -W1 * x5 - W5 * x7;
+        b2 += W7 * x5 + W3 * x7;
+        b3 += W3 * x5 - W1 * x7;
     }
 
     [
@@ -114,55 +57,44 @@ fn idct_cols(col: [i16; 8]) -> [i64; 8] {
     ]
 }
 
-pub fn simple_idct_put(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
-    // Row transforms (in-place)
-    for y in 0..8 {
-        let mut row = [0i16; 8];
-        for x in 0..8 {
-            row[x] = block[y * 8 + x];
+#[inline]
+fn idct_row(row: &mut [i16; 8]) {
+    let ac = row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7];
+    if ac == 0 {
+        if row[0] != 0 {
+            let dc = ((W4 * row[0] as i64 + (1 << (ROW_SHIFT - 1))) >> ROW_SHIFT) as i16;
+            row.fill(dc);
         }
-        idct_row_cond_dc(&mut row);
-        for x in 0..8 {
-            block[y * 8 + x] = row[x];
-        }
+        return;
+    }
+    let out = idct_1d(row, W4 * row[0] as i64 + (1 << (ROW_SHIFT - 1)));
+    for (dst, v) in row.iter_mut().zip(out) {
+        *dst = (v >> ROW_SHIFT) as i16;
+    }
+}
+
+#[inline]
+fn simple_idct_impl<const ADD: bool>(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+    for row in block.chunks_exact_mut(8) {
+        let row: &mut [i16; 8] = row.try_into().unwrap();
+        idct_row(row);
     }
 
-    // Column transforms + store
     for x in 0..8 {
         let col = std::array::from_fn(|y| block[y * 8 + x]);
-        let out = idct_cols(col);
+        let out = idct_1d(&col, W4 * (col[0] as i64 + COL_ADD));
         for y in 0..8 {
             let v = (out[y] >> COL_SHIFT) as i32;
-            dest[y * stride + x] = clip_u8(v);
+            let cell = &mut dest[y * stride + x];
+            *cell = clip_u8(if ADD { *cell as i32 + v } else { v });
         }
     }
+}
+
+pub fn simple_idct_put(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+    simple_idct_impl::<false>(dest, stride, block);
 }
 
 pub fn simple_idct_add(dest: &mut [u8], stride: usize, block: &mut [i16; 64]) {
-    for y in 0..8 {
-        let mut row = [0i16; 8];
-        for x in 0..8 {
-            row[x] = block[y * 8 + x];
-        }
-        idct_row_cond_dc(&mut row);
-        for x in 0..8 {
-            block[y * 8 + x] = row[x];
-        }
-    }
-
-    for x in 0..8 {
-        let col = std::array::from_fn(|y| block[y * 8 + x]);
-        let out = idct_cols(col);
-        for y in 0..8 {
-            let add = (out[y] >> COL_SHIFT) as i32;
-            let cur = dest[y * stride + x] as i32;
-            dest[y * stride + x] = clip_u8(cur + add);
-        }
-    }
-}
-
-// For completeness; MPEG-2 DC scaling uses (1<<(3-dc_precision)) in the block decode.
-#[allow(dead_code)]
-pub fn dc_shift() -> i64 {
-    DC_SHIFT
+    simple_idct_impl::<true>(dest, stride, block);
 }

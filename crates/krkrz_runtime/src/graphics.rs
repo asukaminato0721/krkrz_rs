@@ -1,13 +1,21 @@
 //! Decoded-image cache. Cache limits are bytes, as in GraphicsLoaderIntf.cpp.
 use krkrz_assets::media::Image;
 use lru::LruCache;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone)]
+pub(crate) struct CachedGraphic {
+    pub image: Arc<Image>,
+    pub tags: Arc<BTreeMap<String, String>>,
+    pub is_palette: bool,
+    pub is_png: bool,
+}
 
 pub struct ImageCache {
     maximum: usize,
     limit: usize,
     bytes: usize,
-    entries: LruCache<String, Arc<Image>>,
+    entries: LruCache<String, CachedGraphic>,
 }
 
 impl ImageCache {
@@ -38,24 +46,41 @@ impl ImageCache {
     }
 
     pub fn get(&mut self, name: &str) -> Option<Arc<Image>> {
+        self.entries.get(name).map(|e| e.image.clone())
+    }
+
+    pub(crate) fn get_graphic(&mut self, name: &str) -> Option<CachedGraphic> {
         self.entries.get(name).cloned()
     }
 
     pub fn insert(&mut self, name: String, image: Arc<Image>) {
+        self.insert_graphic(
+            name,
+            CachedGraphic {
+                image,
+                tags: Arc::new(BTreeMap::new()),
+                is_palette: false,
+                is_png: false,
+            },
+        );
+    }
+
+    pub(crate) fn insert_graphic(&mut self, name: String, entry: CachedGraphic) {
         if let Some(old) = self.entries.pop(&name) {
-            self.bytes -= old.rgba.len();
+            self.bytes -= old.image.rgba.len();
         }
-        if image.rgba.len() <= self.limit && self.limit != 0 {
-            self.bytes += image.rgba.len();
-            self.entries.put(name, image);
+        let len = entry.image.rgba.len();
+        if len <= self.limit && self.limit != 0 {
+            self.bytes += len;
+            self.entries.put(name, entry);
         }
         self.trim();
     }
 
     fn trim(&mut self) {
         while self.bytes > self.limit {
-            let (_, image) = self.entries.pop_lru().unwrap();
-            self.bytes -= image.rgba.len();
+            let (_, entry) = self.entries.pop_lru().unwrap();
+            self.bytes -= entry.image.rgba.len();
         }
         if self.limit == 0 {
             self.entries.clear();

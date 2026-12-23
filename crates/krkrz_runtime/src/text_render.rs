@@ -38,43 +38,128 @@ const OUTPUTS: &[&str] = &[
     "renderText",
     "renderTop",
 ];
-// Property suffix, tag attribute, conversion, default. Attributes are case sensitive.
-const FIELDS: &[(&str, &str, char, f64)] = &[
-    ("Align", "align", 'i', -1.0),
-    ("BigFontSize", "bigfontsize", 'f', 48.0),
-    ("Bold", "bold", 'b', 0.0),
-    ("ChColor", "color", 'c', 4294967295.0),
-    ("Edge", "edge", 'b', 0.0),
-    ("EdgeColor", "edgecolor", 'c', 4278223103.0),
-    ("Face", "face", 's', 0.0),
-    ("FontSize", "fontsize", 'f', 24.0),
-    ("Italic", "", 'b', 0.0),
-    ("LineSize", "linesize", 'f', 24.0),
-    ("LineSpacing", "linespacing", 'f', 6.0),
-    ("Pitch", "pitch", 'f', 0.0),
-    ("RubyOffset", "rubyoffset", 'f', -2.0),
-    ("RubySize", "rubysize", 'f', 10.0),
-    ("Shadow", "shadow", 'b', 1.0),
-    ("ShadowColor", "shadowcolor", 'c', 4278190080.0),
-    ("ShadowDiff", "shadowdiff", 'i', 1.0),
-    ("SmallFontSize", "smallfontsize", 'f', 12.0),
-    ("Valign", "valign", 'i', -1.0),
+// Property suffix and tag attribute (case sensitive).
+const FIELDS: &[(&str, &str)] = &[
+    ("Align", "align"),
+    ("BigFontSize", "bigfontsize"),
+    ("Bold", "bold"),
+    ("ChColor", "color"),
+    ("Edge", "edge"),
+    ("EdgeColor", "edgecolor"),
+    ("Face", "face"),
+    ("FontSize", "fontsize"),
+    ("Italic", ""),
+    ("LineSize", "linesize"),
+    ("LineSpacing", "linespacing"),
+    ("Pitch", "pitch"),
+    ("RubyOffset", "rubyoffset"),
+    ("RubySize", "rubysize"),
+    ("Shadow", "shadow"),
+    ("ShadowColor", "shadowcolor"),
+    ("ShadowDiff", "shadowdiff"),
+    ("SmallFontSize", "smallfontsize"),
+    ("Valign", "valign"),
 ];
-type Format = BTreeMap<&'static str, Value>;
-fn defaults() -> Format {
-    FIELDS
-        .iter()
-        .map(|&(key, _, kind, n)| {
-            (
-                key,
-                match kind {
-                    's' => Value::string("normal"),
-                    'f' => Value::Real(n),
-                    _ => Value::Integer(n as i64),
-                },
-            )
-        })
-        .collect()
+#[derive(Clone)]
+struct Format {
+    align: i32,
+    big_font_size: f32,
+    bold: bool,
+    ch_color: u32,
+    edge: bool,
+    edge_color: u32,
+    face: Value,
+    font_size: f32,
+    italic: bool,
+    line_size: f32,
+    line_spacing: f32,
+    pitch: f32,
+    ruby_offset: f32,
+    ruby_size: f32,
+    shadow: bool,
+    shadow_color: u32,
+    shadow_diff: i32,
+    small_font_size: f32,
+    valign: i32,
+}
+impl Default for Format {
+    fn default() -> Self {
+        Self {
+            align: -1,
+            big_font_size: 48.0,
+            bold: false,
+            ch_color: 4_294_967_295,
+            edge: false,
+            edge_color: 4_278_223_103,
+            face: Value::string("normal"),
+            font_size: 24.0,
+            italic: false,
+            line_size: 24.0,
+            line_spacing: 6.0,
+            pitch: 0.0,
+            ruby_offset: -2.0,
+            ruby_size: 10.0,
+            shadow: true,
+            shadow_color: 4_278_190_080,
+            shadow_diff: 1,
+            small_font_size: 12.0,
+            valign: -1,
+        }
+    }
+}
+impl Format {
+    fn get(&self, key: &str) -> Value {
+        match key {
+            "Align" => Value::Integer(self.align.into()),
+            "BigFontSize" => real(self.big_font_size),
+            "Bold" => Value::Integer(self.bold.into()),
+            "ChColor" => Value::Integer(self.ch_color.into()),
+            "Edge" => Value::Integer(self.edge.into()),
+            "EdgeColor" => Value::Integer(self.edge_color.into()),
+            "Face" => self.face.clone(),
+            "FontSize" => real(self.font_size),
+            "Italic" => Value::Integer(self.italic.into()),
+            "LineSize" => real(self.line_size),
+            "LineSpacing" => real(self.line_spacing),
+            "Pitch" => real(self.pitch),
+            "RubyOffset" => real(self.ruby_offset),
+            "RubySize" => real(self.ruby_size),
+            "Shadow" => Value::Integer(self.shadow.into()),
+            "ShadowColor" => Value::Integer(self.shadow_color.into()),
+            "ShadowDiff" => Value::Integer(self.shadow_diff.into()),
+            "SmallFontSize" => real(self.small_font_size),
+            "Valign" => Value::Integer(self.valign.into()),
+            _ => unreachable!("unknown TextRender field: {key}"),
+        }
+    }
+    fn set(&mut self, key: &str, value: &Value) -> Result<()> {
+        match key {
+            "Align" => self.align = value.integer()? as i32,
+            "BigFontSize" => self.big_font_size = numeric(value)?,
+            "Bold" => self.bold = value.integer()? != 0,
+            "ChColor" => self.ch_color = value.integer()? as u32,
+            "Edge" => self.edge = value.integer()? != 0,
+            "EdgeColor" => self.edge_color = value.integer()? as u32,
+            "Face" => self.face = value.unary("string")?,
+            "FontSize" => self.font_size = numeric(value)?,
+            "Italic" => self.italic = value.integer()? != 0,
+            "LineSize" => self.line_size = numeric(value)?,
+            "LineSpacing" => self.line_spacing = numeric(value)?,
+            "Pitch" => self.pitch = numeric(value)?,
+            "RubyOffset" => self.ruby_offset = numeric(value)?,
+            "RubySize" => self.ruby_size = numeric(value)?,
+            "Shadow" => self.shadow = value.integer()? != 0,
+            "ShadowColor" => self.shadow_color = value.integer()? as u32,
+            "ShadowDiff" => self.shadow_diff = value.integer()? as i32,
+            "SmallFontSize" => self.small_font_size = numeric(value)?,
+            "Valign" => self.valign = value.integer()? as i32,
+            _ => anyhow::bail!("unknown TextRender field"),
+        }
+        Ok(())
+    }
+    fn font_signature(&self) -> (bool, bool, Value) {
+        (self.bold, self.italic, self.face.clone())
+    }
 }
 fn numeric(value: &Value) -> Result<f32> {
     let n = value.real()? as f32;
@@ -84,23 +169,8 @@ fn numeric(value: &Value) -> Result<f32> {
     }
     Ok(n)
 }
-fn convert(value: &Value, kind: char) -> Result<Value> {
-    Ok(match kind {
-        's' => value.unary("string")?,
-        'f' => real(numeric(value)?),
-        'b' => Value::Integer((value.integer()? != 0).into()),
-        'c' => Value::Integer(value.integer()? as u32 as i64),
-        _ => Value::Integer(value.integer()? as i32 as i64),
-    })
-}
 fn real(n: f32) -> Value {
     Value::Real(n as f64)
-}
-fn number(format: &Format, key: &str) -> f32 {
-    format[key].real().expect("typed TextRender field") as f32
-}
-fn font_signature(f: &Format) -> [Value; 3] {
-    [f["Bold"].clone(), f["Italic"].clone(), f["Face"].clone()]
 }
 fn style_field(key: &str) -> bool {
     matches!(
@@ -109,10 +179,7 @@ fn style_field(key: &str) -> bool {
     )
 }
 fn charge(budget: &mut u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(1)
-        .ok_or_else(|| unsupported("TextRender execution budget exceeded"))?;
-    Ok(())
+    crate::charge_budget(budget, 1, "TextRender")
 }
 fn dictionary(
     vm: &mut Vm,
@@ -128,7 +195,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     let mut binding =
         vm.register_class("TextRenderBase", crate::NativeDomain::TextRenderBase.tag())?;
     binding.methods(METHODS)?;
-    for &(suffix, _, _, _) in FIELDS {
+    for &(suffix, _) in FIELDS {
         let name = format!("default{suffix}");
         binding.property(
             &name,
@@ -165,22 +232,22 @@ impl Character {
         let f = &self.format;
         // Preserve the native dictionary's observed bucket-chain enumeration.
         let mut fields = vec![
-            ("face", f["Face"].clone()),
+            ("face", f.face.clone()),
             ("y", real(self.y)),
-            ("edgeColor", f["EdgeColor"].clone()),
-            ("color", f["ChColor"].clone()),
+            ("edgeColor", Value::Integer(f.edge_color.into())),
+            ("color", Value::Integer(f.ch_color.into())),
             ("vertical", Value::Integer(0)),
-            ("shadow", f["Shadow"].clone()),
+            ("shadow", Value::Integer(f.shadow.into())),
             ("cw", real(self.width)),
-            ("bold", f["Bold"].clone()),
+            ("bold", Value::Integer(f.bold.into())),
             ("text", Value::from_utf16(self.text.as_slice())),
             ("delay", real(self.delay)),
-            ("shadowColor", f["ShadowColor"].clone()),
+            ("shadowColor", Value::Integer(f.shadow_color.into())),
             ("x", real(self.x)),
-            ("edge", f["Edge"].clone()),
-            ("italic", f["Italic"].clone()),
+            ("edge", Value::Integer(f.edge.into())),
+            ("italic", Value::Integer(f.italic.into())),
             ("graph", Value::Integer(0)),
-            ("shadowDiff", f["ShadowDiff"].clone()),
+            ("shadowDiff", Value::Integer(f.shadow_diff.into())),
             ("size", real(self.size)),
         ];
         if let Some(ruby) = &self.ruby {
@@ -237,8 +304,8 @@ pub(crate) struct Renderer {
 impl Default for Renderer {
     fn default() -> Self {
         Self {
-            defaults: defaults(),
-            current: defaults(),
+            defaults: Format::default(),
+            current: Format::default(),
             options: BTreeMap::new(),
             width: 0.0,
             height: 0.0,
@@ -296,7 +363,7 @@ impl Renderer {
             .unwrap_or(0.0)
     }
     fn advance(&self, ch: &Character) -> f32 {
-        (if self.vertical { ch.size } else { ch.width }) + number(&ch.format, "Pitch")
+        (if self.vertical { ch.size } else { ch.width }) + ch.format.pitch
     }
     fn option_contains(&self, name: &str, unit: u16) -> bool {
         matches!(self.options.get(name),Some(Value::String(s)) if s.contains(&unit))
@@ -305,15 +372,33 @@ impl Renderer {
         self.pending.iter().map(|c| self.advance(c)).sum()
     }
     fn reset(&mut self, style: bool) {
-        for &(key, _, _, _) in FIELDS {
-            if style_field(key) == style {
-                self.current.insert(key, self.defaults[key].clone());
-            }
+        if style {
+            self.current.align = self.defaults.align;
+            self.current.valign = self.defaults.valign;
+            self.current.pitch = self.defaults.pitch;
+            self.current.line_size = self.defaults.line_size;
+            self.current.line_spacing = self.defaults.line_spacing;
+        } else {
+            let saved = (
+                self.current.align,
+                self.current.valign,
+                self.current.pitch,
+                self.current.line_size,
+                self.current.line_spacing,
+            );
+            self.current = self.defaults.clone();
+            (
+                self.current.align,
+                self.current.valign,
+                self.current.pitch,
+                self.current.line_size,
+                self.current.line_spacing,
+            ) = saved;
         }
     }
     fn getter(&self, name: &str) -> Result<Value> {
         if let Some(field) = name.strip_prefix("default") {
-            return Ok(self.defaults[field].clone());
+            return Ok(self.defaults.get(field));
         }
         match name {
             "fontScale" => return Ok(real(self.font_scale)),
@@ -347,9 +432,7 @@ impl Renderer {
 }
 impl Services {
     fn renderer(&mut self, id: usize) -> Result<&mut Renderer> {
-        self.text_renderers
-            .get_mut(&id)
-            .context("context has no TextRenderBase native instance")
+        self.text_renderers.require_mut(id)
     }
     pub(crate) fn text_render_call(
         &mut self,
@@ -359,19 +442,9 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("TextRenderBase requires an object context");
-        };
-        let id = reference
-            .object()
-            .context("TextRenderBase requires a non-null context")?;
-        if op == "@initialize" {
-            self.text_renderers.insert(id, Renderer::default());
-            return Ok(Value::Void);
-        }
-        if op == "@invalidate" {
-            self.text_renderers.remove(&id);
-            return Ok(Value::Void);
+        let id = crate::NativeStore::<Renderer>::id(context)?;
+        if let Some(value) = self.text_renderers.lifecycle(id, op) {
+            return Ok(value);
         }
         let arg = |i| {
             args.get(i)
@@ -384,11 +457,7 @@ impl Services {
             let value = arg(0)?;
             let r = self.renderer(id)?;
             if let Some(field) = name.strip_prefix("default") {
-                let &(key, _, kind, _) = FIELDS
-                    .iter()
-                    .find(|f| f.0 == field)
-                    .context("unknown TextRender field")?;
-                r.defaults.insert(key, convert(value, kind)?);
+                r.defaults.set(field, value)?;
             } else {
                 match name {
                     "fontScale" => r.font_scale = numeric(value)?,
@@ -424,16 +493,16 @@ impl Services {
                     r.width = width;
                     r.height = height;
                 }
-                let before = font_signature(&self.renderer(id)?.current);
+                let before = self.renderer(id)?.current.font_signature();
                 self.renderer(id)?.clear();
-                if before != font_signature(&self.renderer(id)?.current) {
+                if before != self.renderer(id)?.current.font_signature() {
                     self.font_changed(vm, id, context, budget)?;
                 }
             }
             "resetFont" | "resetStyle" => {
-                let before = font_signature(&self.renderer(id)?.current);
+                let before = self.renderer(id)?.current.font_signature();
                 self.renderer(id)?.reset(op == "resetStyle");
-                if before != font_signature(&self.renderer(id)?.current) {
+                if before != self.renderer(id)?.current.font_signature() {
                     self.font_changed(vm, id, context, budget)?;
                 }
             }
@@ -443,32 +512,30 @@ impl Services {
                     matches!(value, Value::Object(o) if o.object().is_some()),
                     "TextRender settings require an object"
                 );
-                let before = font_signature(&self.renderer(id)?.current);
-                for &(key, attribute, kind, _) in FIELDS {
-                    if attribute.is_empty()
-                        || op != "setDefault" && style_field(key) != (op == "setStyle")
+                let before = self.renderer(id)?.current.font_signature();
+                for &(key, attribute) in FIELDS {
+                    if !attribute.is_empty()
+                        && (op == "setDefault" || style_field(key) == (op == "setStyle"))
                     {
-                        continue;
-                    }
-                    let field = vm.get_property(
-                        value,
-                        &Value::string(attribute),
-                        true,
-                        false,
-                        self,
-                        budget,
-                    )?;
-                    if field != Value::Void {
-                        let field = convert(&field, kind)?;
-                        let r = self.renderer(id)?;
-                        if op == "setDefault" {
-                            r.defaults.insert(key, field);
-                        } else {
-                            r.current.insert(key, field);
+                        let field = vm.get_property(
+                            value,
+                            &Value::string(attribute),
+                            true,
+                            false,
+                            self,
+                            budget,
+                        )?;
+                        if field != Value::Void {
+                            let r = self.renderer(id)?;
+                            if op == "setDefault" {
+                                r.defaults.set(key, &field)?;
+                            } else {
+                                r.current.set(key, &field)?;
+                            }
                         }
                     }
                 }
-                if op == "setFont" && before != font_signature(&self.renderer(id)?.current) {
+                if op == "setFont" && before != self.renderer(id)?.current.font_signature() {
                     self.font_changed(vm, id, context, budget)?;
                 }
             }
@@ -598,15 +665,15 @@ impl Services {
                                     }
                                 }
                                 if !r.published.is_empty() {
-                                    let valign = number(&r.current, "Valign");
+                                    let valign = r.current.valign;
                                     let available = if r.vertical {
                                         -(r.width - r.left)
                                     } else {
                                         r.height - r.bottom
                                     };
-                                    let offset = if valign == 0.0 {
+                                    let offset = if valign == 0 {
                                         (available / 2.0).trunc()
-                                    } else if valign == 1.0 {
+                                    } else if valign == 1 {
                                         available
                                     } else {
                                         0.0
@@ -707,9 +774,9 @@ impl Services {
         let data = dictionary(
             vm,
             [
-                ("bold", f["Bold"].clone()),
-                ("italic", f["Italic"].clone()),
-                ("face", f["Face"].clone()),
+                ("bold", Value::Integer(f.bold.into())),
+                ("italic", Value::Integer(f.italic.into())),
+                ("face", f.face.clone()),
             ],
         )?;
         self.text_callback(vm, context, "onFontChange", &[data], budget)?;
@@ -731,7 +798,7 @@ impl Services {
             .pending
             .iter()
             .map(|c| c.size)
-            .fold(number(&r.current, "LineSize") * r.font_scale, f32::max);
+            .fold(r.current.line_size * r.font_scale, f32::max);
         let y = r.offset();
         let limit = if r.vertical { r.width } else { r.height };
         if limit > 0.0 && y + h > limit {
@@ -739,7 +806,7 @@ impl Services {
             r.pending.clear();
             return Ok(());
         }
-        let space_size = number(&r.current, "FontSize") * r.font_scale;
+        let space_size = r.current.font_size * r.font_scale;
         let measured_space = self.text_width(vm, context, vec![0x3000], space_size, budget)?;
         let r = self.renderer(id)?;
         let space = if r.vertical {
@@ -749,10 +816,10 @@ impl Services {
         };
         let size = r.pending_width();
         let limit = if r.vertical { r.height } else { r.width };
-        let align = number(&r.current, "Align");
-        let mut x = if align == 0.0 {
+        let align = r.current.align;
+        let mut x = if align == 0 {
             ((limit - size) / 2.0).trunc()
-        } else if align == 1.0 {
+        } else if align == 1 {
             limit - size
         } else {
             r.line_indent
@@ -789,7 +856,7 @@ impl Services {
         r.lines.push(Line {
             characters,
             height: h,
-            spacing: number(&r.current, "LineSpacing"),
+            spacing: r.current.line_spacing,
             offset: y,
         });
         Ok(())
@@ -848,7 +915,7 @@ impl Services {
         self.font_changed(vm, id, context, budget)?;
         let size = {
             let r = self.renderer(id)?;
-            number(&r.current, "FontSize") * r.font_scale
+            r.current.font_size * r.font_scale
         };
         self.text_width(vm, context, vec![0x3000], size, budget)?;
         let start_count = self.renderer(id)?.count;
@@ -877,7 +944,7 @@ impl Services {
                     119 => {
                         let size = {
                             let r = self.renderer(id)?;
-                            number(&r.current, "FontSize") * r.font_scale
+                            r.current.font_size * r.font_scale
                         };
                         let width = self.text_width(vm, context, vec![0x3000], size, budget)?;
                         let r = self.renderer(id)?;
@@ -885,8 +952,7 @@ impl Services {
                             r.line_indent += width;
                         }
                         if let Some(last) = r.pending.last_mut() {
-                            last.format
-                                .insert("Pitch", real(number(&last.format, "Pitch") + width));
+                            last.format.pitch += width;
                         }
                         continue;
                     }
@@ -912,52 +978,44 @@ impl Services {
                     98 | 105 | 115 | 101 => {
                         let flag = *units.get(i).context("missing TextRender format flag")?;
                         i += 1;
-                        let key = match command {
-                            98 => "Bold",
-                            105 => "Italic",
-                            115 => "Shadow",
-                            _ => "Edge",
-                        };
                         let r = self.renderer(id)?;
-                        let value = match flag {
-                            48 => Value::Integer(0),
-                            49 => Value::Integer(1),
-                            _ => r.defaults[key].clone(),
+                        let set = |default: bool| match flag {
+                            48 => false,
+                            49 => true,
+                            _ => default,
                         };
-                        r.current.insert(key, value);
+                        match command {
+                            98 => r.current.bold = set(r.defaults.bold),
+                            105 => r.current.italic = set(r.defaults.italic),
+                            115 => r.current.shadow = set(r.defaults.shadow),
+                            _ => r.current.edge = set(r.defaults.edge),
+                        }
                         if command == 98 || command == 105 {
                             self.font_changed(vm, id, context, budget)?;
                         }
                     }
                     66 | 83 => {
                         let r = self.renderer(id)?;
-                        let value = r.defaults[if command == 66 {
-                            "BigFontSize"
+                        r.current.font_size = if command == 66 {
+                            r.defaults.big_font_size
                         } else {
-                            "SmallFontSize"
-                        }]
-                        .clone();
-                        r.current.insert("FontSize", value);
+                            r.defaults.small_font_size
+                        };
                     }
                     114 => {
                         self.renderer(id)?.reset(false);
                         self.font_changed(vm, id, context, budget)?;
                     }
                     67 | 82 | 76 => {
-                        self.renderer(id)?.current.insert(
-                            "Align",
-                            Value::Integer(match command {
-                                67 => 0,
-                                82 => 1,
-                                _ => -1,
-                            }),
-                        );
+                        self.renderer(id)?.current.align = match command {
+                            67 => 0,
+                            82 => 1,
+                            _ => -1,
+                        };
                     }
                     102 => {
                         let text = terminated(&units, &mut i, 59)?;
-                        self.renderer(id)?
-                            .current
-                            .insert("Face", Value::from_utf16(text));
+                        self.renderer(id)?.current.face = Value::from_utf16(text);
                         self.font_changed(vm, id, context, budget)?;
                     }
                     112 | 100 | 119 | 68 | 48..=57 => {
@@ -982,16 +1040,13 @@ impl Services {
                                 .context("invalid TextRender numeric command")?;
                             ensure!(value.is_finite(), "TextRender command must be finite");
                             match command {
-                                112 => {
-                                    self.renderer(id)?.current.insert("Pitch", real(value));
-                                }
+                                112 => self.renderer(id)?.current.pitch = value,
                                 100 => step = base_delay * value / 100.0,
                                 119 => delay += base_delay * value / 100.0,
                                 68 => delay = delay.max(value),
                                 _ => {
                                     let r = self.renderer(id)?;
-                                    let size = number(&r.defaults, "FontSize") * value / 100.0;
-                                    r.current.insert("FontSize", real(size));
+                                    r.current.font_size = r.defaults.font_size * value / 100.0;
                                 }
                             }
                         }
@@ -1009,9 +1064,7 @@ impl Services {
                 let token = terminated(&units, &mut i, 59)?;
                 let color = u32::from_str_radix(&String::from_utf16(&token)?, 16)
                     .context("invalid TextRender color")?;
-                self.renderer(id)?
-                    .current
-                    .insert("ChColor", Value::Integer((color | 0xff000000) as i64));
+                self.renderer(id)?.current.ch_color = color | 0xff000000;
                 continue;
             }
             if !escaped && unit == 36 {
@@ -1080,10 +1133,7 @@ impl Services {
             }
             let (format, size) = {
                 let r = self.renderer(id)?;
-                (
-                    r.current.clone(),
-                    number(&r.current, "FontSize") * r.font_scale,
-                )
+                (r.current.clone(), r.current.font_size * r.font_scale)
             };
             let width = self.text_width(vm, context, text.clone(), size, budget)?;
             let ruby = if let Some((text, count, index)) = &mut ruby_pending {
@@ -1092,8 +1142,8 @@ impl Services {
                 let (rs, offset) = {
                     let r = self.renderer(id)?;
                     (
-                        number(&r.current, "RubySize") * r.font_scale,
-                        number(&r.current, "RubyOffset") * r.font_scale,
+                        r.current.ruby_size * r.font_scale,
+                        r.current.ruby_offset * r.font_scale,
                     )
                 };
                 let rw = self.text_width(vm, context, chunk.clone(), rs, budget)?;
@@ -1275,18 +1325,9 @@ fn terminated(units: &[u16], i: &mut usize, end: u16) -> Result<Vec<u16>> {
     Ok(result)
 }
 
-impl Renderer {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
-        out.extend(self.defaults.values().chain(self.current.values()).cloned());
+impl crate::NativeClass for Renderer {
+    const CLASS: &'static str = "TextRenderBase";
+    fn gc_trace(&self, out: &mut Vec<Value>) {
         out.extend(self.options.values().cloned());
-        for character in self
-            .lines
-            .iter()
-            .flat_map(|line| &line.characters)
-            .chain(&self.pending)
-            .chain(&self.published)
-        {
-            out.extend(character.format.values().cloned());
-        }
     }
 }

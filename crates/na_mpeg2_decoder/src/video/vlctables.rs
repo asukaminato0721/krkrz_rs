@@ -117,52 +117,14 @@ fn init_2d_vlc_rl(table_vlc: &[[u16; 2]; 113]) -> Vec<RlVlcElem> {
     out
 }
 
+fn init_vlc_u8(nb_bits: i32, table: &[[u8; 2]], symbols: Option<&[i16]>) -> Vlc {
+    let bits: Vec<u8> = table.iter().map(|&[_, b]| b).collect();
+    let codes: Vec<u16> = table.iter().map(|&[c, _]| c as u16).collect();
+    Vlc::init_sparse(nb_bits, &bits, &codes, symbols)
+}
+
 fn build() -> Mpeg12Vlcs {
-    // DC tables.
-    let dc_lum = Vlc::init_sparse(
-        DC_VLC_BITS,
-        &FF_MPEG12_VLC_DC_LUM_BITS,
-        &FF_MPEG12_VLC_DC_LUM_CODE,
-        None,
-    );
-    let dc_chroma = Vlc::init_sparse(
-        DC_VLC_BITS,
-        &FF_MPEG12_VLC_DC_CHROMA_BITS,
-        &FF_MPEG12_VLC_DC_CHROMA_CODE,
-        None,
-    );
-
-    // MV table.
-    let mut mv_bits = [0u8; 17];
-    let mut mv_codes = [0u16; 17];
-    for (i, [c, b]) in FF_MPEG12_MBMOTIONVECTORTABLE.iter().enumerate() {
-        mv_codes[i] = *c as u16;
-        mv_bits[i] = *b;
-    }
-    let mv = Vlc::init_sparse(MV_VLC_BITS, &mv_bits, &mv_codes, None);
-
-    // MB incr.
-    let mut mbincr_bits = [0u8; 36];
-    let mut mbincr_codes = [0u16; 36];
-    for (i, [c, b]) in FF_MPEG12_MBADDRINCRTABLE.iter().enumerate() {
-        mbincr_codes[i] = *c as u16;
-        mbincr_bits[i] = *b;
-    }
-    let mbincr = Vlc::init_sparse(MBINCR_VLC_BITS, &mbincr_bits, &mbincr_codes, None);
-
-    // MB pattern.
-    let mut mbpat_bits = [0u8; 64];
-    let mut mbpat_codes = [0u16; 64];
-    for (i, [c, b]) in FF_MPEG12_MBPATTABLE.iter().enumerate() {
-        mbpat_codes[i] = *c as u16;
-        mbpat_bits[i] = *b;
-    }
-    let mb_pat = Vlc::init_sparse(MB_PAT_VLC_BITS, &mbpat_bits, &mbpat_codes, None);
-
-    // P-type and B-type.
-    // From mpeg12.c `table_mb_ptype` and `ptype2mb_type`.
     const TABLE_MB_PTYPE: [[u8; 2]; 7] = [[3, 5], [1, 2], [1, 3], [1, 1], [1, 6], [1, 5], [2, 5]];
-
     const PTYPE2MB_TYPE: [i16; 7] = [
         MB_TYPE_INTRA,
         MB_TYPE_FORWARD_MV | MB_TYPE_CBP | MB_TYPE_ZERO_MV | MB_TYPE_16x16,
@@ -172,22 +134,6 @@ fn build() -> Mpeg12Vlcs {
         MB_TYPE_QUANT | MB_TYPE_FORWARD_MV | MB_TYPE_CBP | MB_TYPE_ZERO_MV | MB_TYPE_16x16,
         MB_TYPE_QUANT | MB_TYPE_FORWARD_MV | MB_TYPE_CBP,
     ];
-
-    let mut ptype_bits = [0u8; 7];
-    let mut ptype_codes = [0u16; 7];
-    let mut ptype_syms = [0i16; 7];
-    for i in 0..7 {
-        ptype_codes[i] = TABLE_MB_PTYPE[i][0] as u16;
-        ptype_bits[i] = TABLE_MB_PTYPE[i][1];
-        ptype_syms[i] = PTYPE2MB_TYPE[i];
-    }
-    let mb_ptype = Vlc::init_sparse(
-        MB_PTYPE_VLC_BITS,
-        &ptype_bits,
-        &ptype_codes,
-        Some(&ptype_syms),
-    );
-
     const TABLE_MB_BTYPE: [[u8; 2]; 11] = [
         [3, 5],
         [2, 3],
@@ -201,7 +147,6 @@ fn build() -> Mpeg12Vlcs {
         [3, 6],
         [2, 5],
     ];
-
     const BTYPE2MB_TYPE: [i16; 11] = [
         MB_TYPE_INTRA,
         MB_TYPE_BACKWARD_MV,
@@ -216,34 +161,26 @@ fn build() -> Mpeg12Vlcs {
         MB_TYPE_QUANT | MB_TYPE_BIDIR_MV | MB_TYPE_CBP,
     ];
 
-    let mut btype_bits = [0u8; 11];
-    let mut btype_codes = [0u16; 11];
-    let mut btype_syms = [0i16; 11];
-    for i in 0..11 {
-        btype_codes[i] = TABLE_MB_BTYPE[i][0] as u16;
-        btype_bits[i] = TABLE_MB_BTYPE[i][1];
-        btype_syms[i] = BTYPE2MB_TYPE[i];
-    }
-    let mb_btype = Vlc::init_sparse(
-        MB_BTYPE_VLC_BITS,
-        &btype_bits,
-        &btype_codes,
-        Some(&btype_syms),
-    );
-
-    let rl_mpeg1 = init_2d_vlc_rl(&FF_MPEG1_VLC_TABLE);
-    let rl_mpeg2 = init_2d_vlc_rl(&FF_MPEG2_VLC_TABLE);
-
     Mpeg12Vlcs {
-        dc_lum,
-        dc_chroma,
-        mv,
-        mbincr,
-        mb_pat,
-        mb_ptype,
-        mb_btype,
-        rl_mpeg1,
-        rl_mpeg2,
+        dc_lum: Vlc::init_sparse(
+            DC_VLC_BITS,
+            &FF_MPEG12_VLC_DC_LUM_BITS,
+            &FF_MPEG12_VLC_DC_LUM_CODE,
+            None,
+        ),
+        dc_chroma: Vlc::init_sparse(
+            DC_VLC_BITS,
+            &FF_MPEG12_VLC_DC_CHROMA_BITS,
+            &FF_MPEG12_VLC_DC_CHROMA_CODE,
+            None,
+        ),
+        mv: init_vlc_u8(MV_VLC_BITS, &FF_MPEG12_MBMOTIONVECTORTABLE, None),
+        mbincr: init_vlc_u8(MBINCR_VLC_BITS, &FF_MPEG12_MBADDRINCRTABLE, None),
+        mb_pat: init_vlc_u8(MB_PAT_VLC_BITS, &FF_MPEG12_MBPATTABLE, None),
+        mb_ptype: init_vlc_u8(MB_PTYPE_VLC_BITS, &TABLE_MB_PTYPE, Some(&PTYPE2MB_TYPE)),
+        mb_btype: init_vlc_u8(MB_BTYPE_VLC_BITS, &TABLE_MB_BTYPE, Some(&BTYPE2MB_TYPE)),
+        rl_mpeg1: init_2d_vlc_rl(&FF_MPEG1_VLC_TABLE),
+        rl_mpeg2: init_2d_vlc_rl(&FF_MPEG2_VLC_TABLE),
     }
 }
 

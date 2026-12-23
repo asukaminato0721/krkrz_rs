@@ -13,6 +13,9 @@ pub(crate) struct File {
     root: Arc<ReadOnlyData>,
     alive: Arc<AtomicBool>,
 }
+impl crate::NativeClass for Option<File> {
+    const CLASS: &'static str = "PSBFile";
+}
 impl Drop for File {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
@@ -66,24 +69,13 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("PSBFile requires an object context");
-        };
-        let id = reference
-            .object()
-            .context("PSBFile requires a non-null context")?;
+        let id = crate::NativeStore::<Option<File>>::id(context)?;
+        if let Some(value) = self.psb_files.lifecycle(id, operation) {
+            return Ok(value);
+        }
         match operation {
-            "@initialize" => {
-                self.psb_files.insert(id, None);
-            }
-            "@invalidate" => {
-                self.psb_files.remove(&id);
-            }
             "PSBFile" => {
-                anyhow::ensure!(
-                    self.psb_files.contains_key(&id),
-                    "context has no PSBFile native instance"
-                );
+                self.psb_files.require(id)?;
                 let name = args
                     .first()
                     .context("PSBFile requires a storage name")?
@@ -102,8 +94,8 @@ impl Services {
             "get:root" => {
                 let file = self
                     .psb_files
-                    .get(&id)
-                    .and_then(Option::as_ref)
+                    .require(id)?
+                    .as_ref()
                     .context("PSBFile is not initialized")?;
                 return vm.new_readonly_data(file.root.clone(), file.alive.clone());
             }

@@ -73,12 +73,7 @@ impl Services {
             }
             _ => {}
         }
-        let Value::Object(reference) = context else {
-            anyhow::bail!("sample access requires an object context")
-        };
-        let id = reference
-            .object()
-            .context("sample access requires a non-null context")?;
+        let id = crate::native_id(context, "sample access")?;
         let legacy = operation == "getSample";
         let settings = if legacy {
             let n = if args.is_empty() { 100 } else { arg()? };

@@ -23,46 +23,76 @@ pub(crate) fn tjs_hash(key: &[u16]) -> u32 {
     if hash == 0 { u32::MAX } else { hash }
 }
 
+macro_rules! impl_arc_slice {
+    ($name:ident, $elem:ty, $from_vec:ident, $from_slice:ident) => {
+        impl $name {
+            pub fn empty() -> Self {
+                static EMPTY: OnceLock<$name> = OnceLock::new();
+                EMPTY.get_or_init(|| Self(Arc::from([] as [$elem; 0]))).clone()
+            }
+            pub fn $from_slice(items: &[$elem]) -> Self {
+                if items.is_empty() { Self::empty() } else { Self(Arc::from(items)) }
+            }
+            pub fn $from_vec(items: Vec<$elem>) -> Self {
+                if items.is_empty() { Self::empty() } else { Self(Arc::from(items)) }
+            }
+            #[inline]
+            pub fn as_slice(&self) -> &[$elem] { &self.0 }
+        }
+        impl Default for $name {
+            fn default() -> Self { Self::empty() }
+        }
+        impl Deref for $name {
+            type Target = [$elem];
+            #[inline]
+            fn deref(&self) -> &[$elem] { &self.0 }
+        }
+        impl AsRef<[$elem]> for $name {
+            #[inline]
+            fn as_ref(&self) -> &[$elem] { &self.0 }
+        }
+        impl fmt::Debug for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.as_slice().fmt(f) }
+        }
+        impl PartialEq for $name {
+            #[inline]
+            fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0 }
+        }
+        impl From<Vec<$elem>> for $name {
+            fn from(items: Vec<$elem>) -> Self { Self::$from_vec(items) }
+        }
+        impl From<&[$elem]> for $name {
+            fn from(items: &[$elem]) -> Self { Self::$from_slice(items) }
+        }
+        impl Serialize for $name {
+            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+                self.as_slice().serialize(s)
+            }
+        }
+        impl<'de> Deserialize<'de> for $name {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+                Ok(Self::$from_vec(Vec::<$elem>::deserialize(d)?))
+            }
+        }
+    };
+}
+
 /// Immutable, O(1)-clonable UTF-16 TJS string (single allocation for all lengths).
 /// Preserves isolated UTF-16 surrogates and embedded NULs.
 #[derive(Clone, Eq, PartialOrd, Ord, Hash)]
 pub struct TjsString(Arc<[u16]>);
 
+impl_arc_slice!(TjsString, u16, from_units, from_units_slice);
+
 impl TjsString {
-    pub fn empty() -> Self {
-        static EMPTY: OnceLock<TjsString> = OnceLock::new();
-        EMPTY
-            .get_or_init(|| Self(Arc::from([] as [u16; 0])))
-            .clone()
-    }
-
-    pub fn from_units_slice(units: &[u16]) -> Self {
-        if units.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(units))
-        }
-    }
-
-    pub fn from_units(units: Vec<u16>) -> Self {
-        if units.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(units))
-        }
-    }
-
     pub fn from_str_value(text: &str) -> Self {
         if text.is_empty() {
             Self::empty()
+        } else if text.is_ascii() {
+            Self(Arc::from_iter(text.bytes().map(u16::from)))
         } else {
             Self(Arc::from(text.encode_utf16().collect::<Vec<u16>>()))
         }
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u16] {
-        &self.0
     }
 
     #[inline]
@@ -75,78 +105,15 @@ impl TjsString {
     }
 }
 
-impl Default for TjsString {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl Deref for TjsString {
-    type Target = [u16];
-    #[inline]
-    fn deref(&self) -> &[u16] {
-        &self.0
-    }
-}
-
-impl AsRef<[u16]> for TjsString {
-    #[inline]
-    fn as_ref(&self) -> &[u16] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for TjsString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.as_slice().fmt(f)
-    }
-}
-
-impl PartialEq for TjsString {
-    #[inline]
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
-    }
-}
-
 impl PartialEq<[u16]> for TjsString {
     fn eq(&self, other: &[u16]) -> bool {
         self.as_slice() == other
     }
 }
 
-impl From<Vec<u16>> for TjsString {
-    fn from(units: Vec<u16>) -> Self {
-        Self::from_units(units)
-    }
-}
-
-impl From<&[u16]> for TjsString {
-    fn from(units: &[u16]) -> Self {
-        Self::from_units_slice(units)
-    }
-}
-
 impl From<&str> for TjsString {
     fn from(text: &str) -> Self {
         Self::from_str_value(text)
-    }
-}
-
-impl Serialize for TjsString {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        self.as_slice().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for TjsString {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Ok(Self::from_units(Vec::<u16>::deserialize(deserializer)?))
     }
 }
 
@@ -198,92 +165,10 @@ impl Ord for HashedKey {
 }
 
 /// Immutable, O(1)-clonable TJS octet buffer.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Eq)]
 pub struct TjsOctet(Arc<[u8]>);
 
-impl TjsOctet {
-    pub fn empty() -> Self {
-        static EMPTY: OnceLock<TjsOctet> = OnceLock::new();
-        EMPTY.get_or_init(|| Self(Arc::from([] as [u8; 0]))).clone()
-    }
-
-    pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        if bytes.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(bytes))
-        }
-    }
-
-    pub fn from_slice(bytes: &[u8]) -> Self {
-        if bytes.is_empty() {
-            Self::empty()
-        } else {
-            Self(Arc::from(bytes))
-        }
-    }
-
-    #[inline]
-    pub fn as_slice(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl Default for TjsOctet {
-    fn default() -> Self {
-        Self::empty()
-    }
-}
-
-impl Deref for TjsOctet {
-    type Target = [u8];
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl AsRef<[u8]> for TjsOctet {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        &self.0
-    }
-}
-
-impl fmt::Debug for TjsOctet {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.as_slice().fmt(f)
-    }
-}
-
-impl From<Vec<u8>> for TjsOctet {
-    fn from(bytes: Vec<u8>) -> Self {
-        Self::from_bytes(bytes)
-    }
-}
-
-impl From<&[u8]> for TjsOctet {
-    fn from(bytes: &[u8]) -> Self {
-        Self::from_slice(bytes)
-    }
-}
-
-impl Serialize for TjsOctet {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        self.as_slice().serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for TjsOctet {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        Ok(Self::from_bytes(Vec::<u8>::deserialize(deserializer)?))
-    }
-}
+impl_arc_slice!(TjsOctet, u8, from_bytes, from_slice);
 
 #[derive(Serialize, Deserialize)]
 struct ObjectRefSerde {
@@ -572,6 +457,14 @@ impl Value {
             Self::String(s) => Ok(s.clone()),
             Self::Octet(_) => bail!("cannot convert TJS Octet to String"),
             Self::Void => Ok(TjsString::empty()),
+            Self::Integer(n) => {
+                use std::io::Write;
+                let mut buf = [0u8; 24];
+                let mut cur = std::io::Cursor::new(&mut buf[..]);
+                let _ = write!(cur, "{n}");
+                let len = cur.position() as usize;
+                Ok(TjsString(Arc::from_iter(buf[..len].iter().map(|&b| u16::from(b)))))
+            }
             _ => Ok(TjsString::from_str_value(&self.text())),
         }
     }
@@ -582,7 +475,17 @@ impl Value {
             Self::Void => Self::Integer(0),
             Self::Integer(n) => Self::Integer(*n),
             Self::Real(n) => Self::Real(*n),
-            Self::String(s) => parse_number(&s.to_utf8_lossy()),
+            Self::String(s) => {
+                if s.len() <= 64 && s.iter().all(|&u| u < 128) {
+                    let mut buf = [0u8; 64];
+                    for (dst, &src) in buf.iter_mut().zip(s.iter()) {
+                        *dst = src as u8;
+                    }
+                    parse_number(std::str::from_utf8(&buf[..s.len()]).unwrap())
+                } else {
+                    parse_number(&s.to_utf8_lossy())
+                }
+            }
             Self::Object(_) => bail!("cannot convert TJS Object to number"),
             Self::Octet(_) => bail!("cannot convert TJS Octet to number"),
         })
@@ -642,6 +545,7 @@ impl Value {
             (Self::Octet(_), _) | (_, Self::Octet(_)) => false,
             (Self::Object(a), Self::Object(b)) => a == b,
             (Self::Object(_), _) | (_, Self::Object(_)) => false,
+            (Self::String(s), Self::Void) | (Self::Void, Self::String(s)) => s.is_empty(),
             (Self::String(_), _) | (_, Self::String(_)) => self.text() == b.text(),
             _ => self
                 .real()
@@ -726,10 +630,9 @@ impl Value {
                 } else if right.is_empty() {
                     Ok(Self::String(left))
                 } else {
-                    let mut units = Vec::with_capacity(left.len() + right.len());
-                    units.extend_from_slice(&left);
-                    units.extend_from_slice(&right);
-                    Ok(Self::String(TjsString::from_units(units)))
+                    Ok(Self::String(TjsString(Arc::from_iter(
+                        left.iter().chain(right.iter()).copied(),
+                    ))))
                 }
             }
             BinaryOp::Add if matches!((self, b), (Self::Octet(_), Self::Octet(_))) => {
@@ -740,10 +643,9 @@ impl Value {
                     a.len().saturating_add(b.len()) <= 64 << 20,
                     "octet exceeds size limit"
                 );
-                let mut bytes = Vec::with_capacity(a.len() + b.len());
-                bytes.extend_from_slice(a);
-                bytes.extend_from_slice(b);
-                Ok(Self::Octet(TjsOctet::from_bytes(bytes)))
+                Ok(Self::Octet(TjsOctet(Arc::from_iter(
+                    a.iter().chain(b.iter()).copied(),
+                ))))
             }
             BinaryOp::Lt | BinaryOp::Gt | BinaryOp::Le | BinaryOp::Ge => {
                 let order = match (self, b) {

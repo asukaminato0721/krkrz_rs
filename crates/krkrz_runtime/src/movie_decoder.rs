@@ -34,7 +34,7 @@ pub(super) struct Movie {
     pub duration_ms: f64,
     pub frames: u64,
     pub audio: Vec<f32>,
-    pub image: Option<Image>,
+    pub image: Option<Arc<Image>>,
     pub image_frame: Option<u64>,
 }
 
@@ -200,7 +200,9 @@ impl Movie {
             return Ok(false);
         }
         if let Some(video) = &mut self.ffmpeg {
-            video.frame(frame, &mut self.image)?;
+            let mut img = self.image.take().map(Arc::unwrap_or_clone);
+            video.frame(frame, &mut img)?;
+            self.image = img.map(Arc::new);
             self.image_frame = Some(frame);
             return Ok(true);
         }
@@ -219,11 +221,13 @@ impl Movie {
                 "movie dimensions changed during decoding"
             );
             if self.next_frame == frame {
-                let image = self.image.get_or_insert_with(|| Image {
-                    width: self.width,
-                    height: self.height,
-                    rgba: vec![0; self.width as usize * self.height as usize * 4],
-                });
+                let image = Arc::make_mut(self.image.get_or_insert_with(|| {
+                    Arc::new(Image {
+                        width: self.width,
+                        height: self.height,
+                        rgba: vec![0; self.width as usize * self.height as usize * 4],
+                    })
+                }));
                 // The decoder retains full macroblocks for motion prediction.
                 // Present only the sequence's visible dimensions.
                 self.padded_rgba

@@ -136,9 +136,16 @@ impl Vm {
                 let keys = self.reflection_keys(arg(0)?, true)?;
                 self.new_native_array(keys.into_iter().map(Value::String).collect())
             }
-            "getObjectCount" => Ok(Value::Integer(
-                self.reflection_keys(arg(0)?, false)?.len() as i64
-            )),
+            "getObjectCount" => {
+                let id = self.object_id(arg(0)?)?;
+                let object = &self.objects[id];
+                let count = match &object.kind {
+                    ObjectKind::ReadOnly(view) => view.len()?,
+                    _ if object.template.is_none() => object.member_count(),
+                    _ => self.reflection_keys(arg(0)?, false)?.len(),
+                };
+                Ok(Value::Integer(count as i64))
+            }
             "propGet" | "propSet" => {
                 let receiver = arg(0)?;
                 let key = arg(1)?;
@@ -212,53 +219,63 @@ impl Vm {
                 if matches!(self.objects[id].kind, ObjectKind::Instance) {
                     self.materialize_template(id);
                 }
-                let keys: Vec<Value> = match &self.objects[id].kind {
-                    ObjectKind::ReadOnly(view) => view.keys()?,
-                    ObjectKind::Array(items) => (0..items.len())
-                        .map(|index| Value::Integer(index as i64))
-                        .collect(),
-                    ObjectKind::Dictionary | ObjectKind::Instance => self.objects[id]
-                        .members_ref()
-                        .map(|table| table.keys().into_iter().map(Value::String).collect())
-                        .unwrap_or_default(),
+                let mut call_args = Vec::with_capacity(2 + args.len().saturating_sub(2));
+                call_args.push(Value::Void);
+                call_args.push(Value::Void);
+                call_args.extend_from_slice(&args[2..]);
+                match &self.objects[id].kind {
+                    ObjectKind::Dictionary | ObjectKind::Instance => {
+                        let keys: Vec<HashedKey> = self.objects[id]
+                            .members_ref()
+                            .map(|table| table.iter_entries().map(|e| e.key.clone()).collect())
+                            .unwrap_or_default();
+                        for key in keys {
+                            charge(budget, 0)?;
+                            let entry = self.objects[id]
+                                .members_ref()
+                                .and_then(|table| table.get(&key));
+                            if entry.is_none_or(|e| e.flags != HIDDEN) {
+                                call_args[0] = Value::String(key.text);
+                                call_args[1] =
+                                    entry.map_or(Value::Void, |e| e.value.clone());
+                                let result =
+                                    self.invoke(callback, context, &call_args, host, budget)?;
+                                if !matches!(result, Value::Void) {
+                                    return Ok(result);
+                                }
+                            }
+                        }
+                    }
+                    ObjectKind::ReadOnly(view) => {
+                        for key in view.keys()? {
+                            charge(budget, 0)?;
+                            call_args[1] = self.get_member(receiver, &key, false)?;
+                            call_args[0] = key;
+                            let result =
+                                self.invoke(callback, context, &call_args, host, budget)?;
+                            if !matches!(result, Value::Void) {
+                                return Ok(result);
+                            }
+                        }
+                    }
+                    ObjectKind::Array(items) => {
+                        let len = items.len();
+                        for index in 0..len {
+                            charge(budget, 0)?;
+                            let key = Value::Integer(index as i64);
+                            call_args[1] = self.get_member(receiver, &key, false)?;
+                            call_args[0] = key;
+                            let result =
+                                self.invoke(callback, context, &call_args, host, budget)?;
+                            if !matches!(result, Value::Void) {
+                                return Ok(result);
+                            }
+                        }
+                    }
                     _ => {
                         return Err(unsupported(
                             "Scripts.foreach currently requires Array, Dictionary, or a script instance",
                         ));
-                    }
-                };
-                for key in keys {
-                    charge(budget, 0)?;
-                    let hashed = if let Value::String(s) = &key {
-                        Some(HashedKey::from_tjs_string(s.clone()))
-                    } else {
-                        None
-                    };
-                    let hidden = hashed.as_ref().is_some_and(|k| {
-                        self.objects[id]
-                            .members_ref()
-                            .is_some_and(|table| table.flags(k) == HIDDEN)
-                    });
-                    if !hidden {
-                        let value = if matches!(self.objects[id].kind, ObjectKind::ReadOnly(_)) {
-                            self.get_member(receiver, &key, false)?
-                        } else if let Some(k) = &hashed {
-                            self.objects[id]
-                                .members_ref()
-                                .and_then(|table| table.get(k))
-                                .map(|entry| entry.value.clone())
-                                .unwrap_or(Value::Void)
-                        } else {
-                            self.get_member(receiver, &key, false)?
-                        };
-                        let mut call_args = Vec::with_capacity(2 + args.len().saturating_sub(2));
-                        call_args.push(key);
-                        call_args.push(value);
-                        call_args.extend_from_slice(&args[2..]);
-                        let result = self.invoke(callback, context, &call_args, host, budget)?;
-                        if !matches!(result, Value::Void) {
-                            return Ok(result);
-                        }
                     }
                 }
                 Ok(Value::Void)

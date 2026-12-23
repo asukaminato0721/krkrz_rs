@@ -188,35 +188,51 @@ impl Decoder {
             cur.pts_90k = pts_90k;
         }
 
-        self.es_buf.extend_from_slice(data);
+        let mut buf = std::mem::take(&mut self.es_buf);
+        buf.extend_from_slice(data);
         let mut out: Vec<Arc<Frame>> = Vec::new();
+        let mut pos = 0usize;
+        let mut done = false;
 
-        loop {
-            let Some((unit_start, code)) = find_next_start_code(&self.es_buf, 0) else {
-                if self.es_buf.len() > 3 {
-                    let keep = self.es_buf.split_off(self.es_buf.len() - 3);
-                    self.es_buf = keep;
+        while !done {
+            match crate::find_start_code(&buf, pos) {
+                None => {
+                    if buf.len().saturating_sub(pos) > 3 {
+                        pos = buf.len() - 3;
+                    }
+                    done = true;
                 }
-                break;
-            };
-
-            if unit_start > 0 {
-                self.es_buf.drain(0..unit_start);
+                Some((unit_start, code)) => {
+                    let payload_start = unit_start + 4;
+                    match crate::find_start_code(&buf, payload_start) {
+                        None => {
+                            pos = unit_start;
+                            done = true;
+                        }
+                        Some((next_start, _)) => {
+                            if let Err(err) = self.process_unit(
+                                code,
+                                &buf[payload_start..next_start],
+                                pts_90k,
+                                &mut out,
+                            ) {
+                                if unit_start > 0 {
+                                    buf.drain(0..unit_start);
+                                }
+                                self.es_buf = buf;
+                                return Err(err);
+                            }
+                            pos = next_start;
+                        }
+                    }
+                }
             }
-            if self.es_buf.len() < 4 {
-                break;
-            }
-
-            let payload_start = 4usize;
-            let Some((next_start, _)) = find_next_start_code(&self.es_buf, payload_start) else {
-                break;
-            };
-
-            let payload = self.es_buf[payload_start..next_start].to_vec();
-            self.process_unit(code, &payload, pts_90k, &mut out)?;
-            self.es_buf.drain(0..next_start);
         }
 
+        if pos > 0 {
+            buf.drain(0..pos);
+        }
+        self.es_buf = buf;
         Ok(out)
     }
 
@@ -358,14 +374,14 @@ impl Decoder {
         let _ = gb.get_bits1();
 
         if gb.get_bits1() != 0 {
-            self.load_matrix_from_stream(&mut gb, true)?;
+            self.load_matrix_from_stream(&mut gb, true, false)?;
         } else {
-            self.load_default_intra_matrix();
+            self.load_default_matrix(true);
         }
         if gb.get_bits1() != 0 {
-            self.load_matrix_from_stream(&mut gb, false)?;
+            self.load_matrix_from_stream(&mut gb, false, false)?;
         } else {
-            self.load_default_inter_matrix();
+            self.load_default_matrix(false);
         }
 
         self.width = w;
@@ -488,17 +504,10 @@ impl Decoder {
     }
 
     fn decode_quant_matrix_extension(&mut self, gb: &mut GetBits<'_>) -> Result<()> {
-        if gb.get_bits1() != 0 {
-            self.load_matrix_from_stream(gb, true)?;
-        }
-        if gb.get_bits1() != 0 {
-            self.load_matrix_from_stream(gb, false)?;
-        }
-        if gb.get_bits1() != 0 {
-            self.load_matrix_chroma_only(gb, true)?;
-        }
-        if gb.get_bits1() != 0 {
-            self.load_matrix_chroma_only(gb, false)?;
+        for (intra, chroma_only) in [(true, false), (false, false), (true, true), (false, true)] {
+            if gb.get_bits1() != 0 {
+                self.load_matrix_from_stream(gb, intra, chroma_only)?;
+            }
         }
         Ok(())
     }
@@ -1002,9 +1011,6 @@ impl Decoder {
             self.last_dc[2] = self.last_dc[0];
 
             if (mb_type & MB_TYPE_CBP) != 0 {
-                for i in 0..mb_block_count {
-                    self.blocks[i] = [0i16; 64];
-                }
                 let cbp = get_vlc2(gb, &vlcs.mb_pat.table, vlcs.mb_pat.bits, 1);
                 if cbp <= 0 {
                     return Err(DecodeError::InvalidData("cbp"));
@@ -1019,6 +1025,7 @@ impl Decoder {
                     cbp_u <<= shift as u32;
                     for i in 0..mb_block_count {
                         if (cbp_u & (1 << 11)) != 0 {
+                            self.blocks[i] = [0i16; 64];
                             self.mpeg2_decode_block_non_intra(gb, i)?;
                         } else {
                             self.block_last_index[i] = -1;
@@ -1028,6 +1035,7 @@ impl Decoder {
                 } else {
                     for i in 0..6 {
                         if (cbp_u & 32) != 0 {
+                            self.blocks[i] = [0i16; 64];
                             self.mpeg1_decode_block_inter(gb, i)?;
                         } else {
                             self.block_last_index[i] = -1;
@@ -1036,9 +1044,7 @@ impl Decoder {
                     }
                 }
             } else {
-                for i in 0..12 {
-                    self.block_last_index[i] = -1;
-                }
+                self.block_last_index.fill(-1);
             }
         }
 
@@ -1068,7 +1074,7 @@ impl Decoder {
             .ok_or(DecodeError::Internal("no current frame"))?;
 
         if self.mb_intra {
-            self.put_intra_blocks(&mut cur);
+            self.apply_blocks::<false>(&mut cur);
             self.cur = Some(cur);
             return Ok(());
         }
@@ -1091,7 +1097,6 @@ impl Decoder {
                     self.mb_y,
                     &self.mv,
                     &self.field_select,
-                    false,
                 );
             }
             PICT_TYPE_B => {
@@ -1110,7 +1115,6 @@ impl Decoder {
                         self.mb_y,
                         &self.mv,
                         &self.field_select,
-                        false,
                     );
                     did_any = true;
                 }
@@ -1132,21 +1136,23 @@ impl Decoder {
                         self.mb_y,
                         &self.mv,
                         &self.field_select,
-                        false,
                     );
-                    did_any = true;
                 }
-                let _ = did_any;
             }
             _ => {}
         }
 
-        self.add_inter_blocks(&mut cur);
+        self.apply_blocks::<true>(&mut cur);
         self.cur = Some(cur);
         Ok(())
     }
 
-    fn put_intra_blocks(&mut self, cur: &mut Frame) {
+    fn apply_blocks<const INTER: bool>(&mut self, cur: &mut Frame) {
+        let idct = if INTER {
+            simple_idct_add
+        } else {
+            simple_idct_put
+        };
         let base_x = self.mb_x * 16;
         let base_y = self.mb_y * 16;
 
@@ -1155,9 +1161,9 @@ impl Decoder {
                 let bi = by * 2 + bx;
                 let x = base_x + bx * 8;
                 let y = base_y + by * 8;
-                if x + 8 <= cur.width && y + 8 <= cur.height {
+                if (!INTER || self.block_last_index[bi] >= 0) && x + 8 <= cur.width && y + 8 <= cur.height {
                     let off = y * cur.linesize_y + x;
-                    simple_idct_put(&mut cur.data_y[off..], cur.linesize_y, &mut self.blocks[bi]);
+                    idct(&mut cur.data_y[off..], cur.linesize_y, &mut self.blocks[bi]);
                 }
             }
         }
@@ -1166,98 +1172,13 @@ impl Decoder {
             PixelFormat::Yuv420p => {
                 let x = self.mb_x * 8;
                 let y = self.mb_y * 8;
-                let off_u = y * cur.linesize_u + x;
-                let off_v = y * cur.linesize_v + x;
-                simple_idct_put(
-                    &mut cur.data_u[off_u..],
-                    cur.linesize_u,
-                    &mut self.blocks[4],
-                );
-                simple_idct_put(
-                    &mut cur.data_v[off_v..],
-                    cur.linesize_v,
-                    &mut self.blocks[5],
-                );
-            }
-            PixelFormat::Yuv422p => {
-                let x = self.mb_x * 8;
-                let y = self.mb_y * 16;
-                for by in 0..2 {
-                    let off_u = (y + by * 8) * cur.linesize_u + x;
-                    simple_idct_put(
-                        &mut cur.data_u[off_u..],
-                        cur.linesize_u,
-                        &mut self.blocks[4 + by],
-                    );
-                }
-                for by in 0..2 {
-                    let off_v = (y + by * 8) * cur.linesize_v + x;
-                    simple_idct_put(
-                        &mut cur.data_v[off_v..],
-                        cur.linesize_v,
-                        &mut self.blocks[6 + by],
-                    );
-                }
-            }
-            PixelFormat::Yuv444p => {
-                for plane in 0..2 {
-                    for by in 0..2 {
-                        for bx in 0..2 {
-                            let b = by * 2 + bx;
-                            let x = base_x + bx * 8;
-                            let y = base_y + by * 8;
-                            let (dst, stride, idx) = if plane == 0 {
-                                (&mut cur.data_u, cur.linesize_u, 4 + b)
-                            } else {
-                                (&mut cur.data_v, cur.linesize_v, 8 + b)
-                            };
-                            let off = y * stride + x;
-                            simple_idct_put(&mut dst[off..], stride, &mut self.blocks[idx]);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn add_inter_blocks(&mut self, cur: &mut Frame) {
-        let base_x = self.mb_x * 16;
-        let base_y = self.mb_y * 16;
-
-        for by in 0..2 {
-            for bx in 0..2 {
-                let bi = by * 2 + bx;
-                if self.block_last_index[bi] < 0 {
-                    continue;
-                }
-                let x = base_x + bx * 8;
-                let y = base_y + by * 8;
-                let off = y * cur.linesize_y + x;
-                simple_idct_add(&mut cur.data_y[off..], cur.linesize_y, &mut self.blocks[bi]);
-            }
-        }
-
-        match cur.format {
-            PixelFormat::Yuv420p => {
-                if self.block_last_index[4] >= 0 {
-                    let x = self.mb_x * 8;
-                    let y = self.mb_y * 8;
+                if !INTER || self.block_last_index[4] >= 0 {
                     let off_u = y * cur.linesize_u + x;
-                    simple_idct_add(
-                        &mut cur.data_u[off_u..],
-                        cur.linesize_u,
-                        &mut self.blocks[4],
-                    );
+                    idct(&mut cur.data_u[off_u..], cur.linesize_u, &mut self.blocks[4]);
                 }
-                if self.block_last_index[5] >= 0 {
-                    let x = self.mb_x * 8;
-                    let y = self.mb_y * 8;
+                if !INTER || self.block_last_index[5] >= 0 {
                     let off_v = y * cur.linesize_v + x;
-                    simple_idct_add(
-                        &mut cur.data_v[off_v..],
-                        cur.linesize_v,
-                        &mut self.blocks[5],
-                    );
+                    idct(&mut cur.data_v[off_v..], cur.linesize_v, &mut self.blocks[5]);
                 }
             }
             PixelFormat::Yuv422p => {
@@ -1265,22 +1186,14 @@ impl Decoder {
                 let y = self.mb_y * 16;
                 for by in 0..2 {
                     let idx_u = 4 + by;
-                    if self.block_last_index[idx_u] >= 0 {
+                    if !INTER || self.block_last_index[idx_u] >= 0 {
                         let off_u = (y + by * 8) * cur.linesize_u + x;
-                        simple_idct_add(
-                            &mut cur.data_u[off_u..],
-                            cur.linesize_u,
-                            &mut self.blocks[idx_u],
-                        );
+                        idct(&mut cur.data_u[off_u..], cur.linesize_u, &mut self.blocks[idx_u]);
                     }
                     let idx_v = 6 + by;
-                    if self.block_last_index[idx_v] >= 0 {
+                    if !INTER || self.block_last_index[idx_v] >= 0 {
                         let off_v = (y + by * 8) * cur.linesize_v + x;
-                        simple_idct_add(
-                            &mut cur.data_v[off_v..],
-                            cur.linesize_v,
-                            &mut self.blocks[idx_v],
-                        );
+                        idct(&mut cur.data_v[off_v..], cur.linesize_v, &mut self.blocks[idx_v]);
                     }
                 }
             }
@@ -1289,18 +1202,15 @@ impl Decoder {
                     for by in 0..2 {
                         for bx in 0..2 {
                             let b = by * 2 + bx;
-                            let x = base_x + bx * 8;
-                            let y = base_y + by * 8;
                             let (dst, stride, idx) = if plane == 0 {
                                 (&mut cur.data_u, cur.linesize_u, 4 + b)
                             } else {
                                 (&mut cur.data_v, cur.linesize_v, 8 + b)
                             };
-                            if self.block_last_index[idx] < 0 {
-                                continue;
+                            if !INTER || self.block_last_index[idx] >= 0 {
+                                let off = (base_y + by * 8) * stride + (base_x + bx * 8);
+                                idct(&mut dst[off..], stride, &mut self.blocks[idx]);
                             }
-                            let off = y * stride + x;
-                            simple_idct_add(&mut dst[off..], stride, &mut self.blocks[idx]);
                         }
                     }
                 }
@@ -1316,12 +1226,7 @@ impl Decoder {
         } else {
             &self.chroma_intra_matrix
         };
-        let alt = self.alternate_scan;
-        let scantable: &'static [u8; 64] = if alt {
-            &FF_ALTERNATE_VERTICAL_SCAN
-        } else {
-            &FF_ZIGZAG_DIRECT
-        };
+        let scantable = self.scan_table();
         let qscale = self.qscale;
 
         let diff = self.decode_dc(gb, component)?;
@@ -1337,12 +1242,12 @@ impl Decoder {
             &vlcs.rl_mpeg1
         };
 
-        loop {
+        let mut done = false;
+        while !done {
             let (level, run) = get_rl_vlc(gb, rl, super::vlctables::TEX_VLC_BITS, 2);
             if level == 127 {
-                break;
-            }
-            if level != 0 {
+                done = true;
+            } else if level != 0 {
                 i += run as i32;
                 if i > 63 {
                     return Err(DecodeError::InvalidData("ac"));
@@ -1363,12 +1268,11 @@ impl Decoder {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                let mut lv = lv0;
-                if lv < 0 {
-                    lv = -(((-lv) * qscale * quant_matrix[j] as i32) >> 4);
+                let lv = if lv0 < 0 {
+                    -(((-lv0) * qscale * quant_matrix[j] as i32) >> 4)
                 } else {
-                    lv = (lv * qscale * quant_matrix[j] as i32) >> 4;
-                }
+                    (lv0 * qscale * quant_matrix[j] as i32) >> 4
+                };
                 let lv_c = clip_coeff12(lv) as i32;
                 self.blocks[n][j] = lv_c as i16;
                 mismatch ^= lv_c;
@@ -1388,12 +1292,7 @@ impl Decoder {
         } else {
             &self.chroma_inter_matrix
         };
-        let alt = self.alternate_scan;
-        let scantable: &'static [u8; 64] = if alt {
-            &FF_ALTERNATE_VERTICAL_SCAN
-        } else {
-            &FF_ZIGZAG_DIRECT
-        };
+        let scantable = self.scan_table();
         let qscale = self.qscale;
 
         let mut mismatch: i32 = 1;
@@ -1412,14 +1311,12 @@ impl Decoder {
             i += 1;
         }
 
-        while gb.bits_left() > 0 {
-            if gb.show_bits(2) == 2 {
-                gb.skip_bits(2);
-                break;
-            }
-
+        let mut done = false;
+        while !done && gb.bits_left() > 0 {
             let (level0, run) = get_rl_vlc(gb, &vlcs.rl_mpeg1, super::vlctables::TEX_VLC_BITS, 2);
-            if level0 != 0 {
+            if level0 == 127 {
+                done = true;
+            } else if level0 != 0 {
                 i += run as i32;
                 if i > 63 {
                     return Err(DecodeError::InvalidData("ac"));
@@ -1440,12 +1337,11 @@ impl Decoder {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                let mut lv = lv0;
-                if lv < 0 {
-                    lv = -((((-lv) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5);
+                let lv = if lv0 < 0 {
+                    -((((-lv0) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5)
                 } else {
-                    lv = (((lv) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
-                }
+                    ((lv0 * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5
+                };
                 let lv_c = clip_coeff12(lv) as i32;
                 self.blocks[n][j] = lv_c as i16;
                 mismatch ^= lv_c;
@@ -1469,31 +1365,22 @@ impl Decoder {
         self.last_dc[component] = dc;
         self.blocks[n][0] = clip_coeff12(dc * self.intra_matrix[0] as i32);
 
-        let alt = self.alternate_scan;
-        let scantable: &'static [u8; 64] = if alt {
-            &FF_ALTERNATE_VERTICAL_SCAN
-        } else {
-            &FF_ZIGZAG_DIRECT
-        };
+        let scantable = self.scan_table();
         let vlcs = get_vlcs();
         let mut i: i32 = 0;
 
-        while gb.bits_left() > 0 {
-            if gb.show_bits(2) == 2 {
-                gb.skip_bits(2);
-                break;
-            }
-
+        let mut done = false;
+        while !done && gb.bits_left() > 0 {
             let (level0, run) = get_rl_vlc(gb, &vlcs.rl_mpeg1, super::vlctables::TEX_VLC_BITS, 2);
-            let mut level: i32;
-            let run_i = run as i32;
-            if level0 != 0 {
-                i += run_i;
+            if level0 == 127 {
+                done = true;
+            } else if level0 != 0 {
+                i += run as i32;
                 if i > 63 {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                level = (level0 as i32 * qscale * self.intra_matrix[j] as i32) >> 4;
+                let mut level = (level0 as i32 * qscale * self.intra_matrix[j] as i32) >> 4;
                 level = (level - 1) | 1;
                 if gb.get_bits1() != 0 {
                     level = -level;
@@ -1512,14 +1399,11 @@ impl Decoder {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                if lv < 0 {
-                    lv = -lv;
-                    level = (lv * qscale * self.intra_matrix[j] as i32) >> 4;
-                    level = (level - 1) | 1;
+                let neg = lv < 0;
+                let mut level = (lv.abs() * qscale * self.intra_matrix[j] as i32) >> 4;
+                level = (level - 1) | 1;
+                if neg {
                     level = -level;
-                } else {
-                    level = (lv * qscale * self.intra_matrix[j] as i32) >> 4;
-                    level = (level - 1) | 1;
                 }
                 self.blocks[n][j] = clip_coeff12(level);
             }
@@ -1531,12 +1415,7 @@ impl Decoder {
 
     fn mpeg1_decode_block_inter(&mut self, gb: &mut GetBits<'_>, n: usize) -> Result<()> {
         let vlcs = get_vlcs();
-        let alt = self.alternate_scan;
-        let scantable: &'static [u8; 64] = if alt {
-            &FF_ALTERNATE_VERTICAL_SCAN
-        } else {
-            &FF_ZIGZAG_DIRECT
-        };
+        let scantable = self.scan_table();
         let qscale = self.qscale;
         let quant_matrix = &self.inter_matrix;
 
@@ -1554,21 +1433,18 @@ impl Decoder {
             i += 1;
         }
 
-        while gb.bits_left() > 0 {
-            if gb.show_bits(2) == 2 {
-                gb.skip_bits(2);
-                break;
-            }
-
+        let mut done = false;
+        while !done && gb.bits_left() > 0 {
             let (level0, run) = get_rl_vlc(gb, &vlcs.rl_mpeg1, super::vlctables::TEX_VLC_BITS, 2);
-            let mut level: i32;
-            if level0 != 0 {
+            if level0 == 127 {
+                done = true;
+            } else if level0 != 0 {
                 i += run as i32;
                 if i > 63 {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                level = (((level0 as i32) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
+                let mut level = (((level0 as i32) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
                 level = (level - 1) | 1;
                 if gb.get_bits1() != 0 {
                     level = -level;
@@ -1587,14 +1463,11 @@ impl Decoder {
                     return Err(DecodeError::InvalidData("ac"));
                 }
                 let j = scantable[i as usize] as usize;
-                if lv < 0 {
-                    lv = -lv;
-                    level = (((lv) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
-                    level = (level - 1) | 1;
+                let neg = lv < 0;
+                let mut level = ((lv.abs() * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
+                level = (level - 1) | 1;
+                if neg {
                     level = -level;
-                } else {
-                    level = (((lv) * 2 + 1) * qscale * quant_matrix[j] as i32) >> 5;
-                    level = (level - 1) | 1;
                 }
                 self.blocks[n][j] = clip_coeff12(level);
             }
@@ -1621,7 +1494,7 @@ impl Decoder {
         }
     }
 
-    fn scan_table(&self) -> &[u8; 64] {
+    fn scan_table(&self) -> &'static [u8; 64] {
         if self.alternate_scan {
             &FF_ALTERNATE_VERTICAL_SCAN
         } else {
@@ -1662,29 +1535,39 @@ impl Decoder {
     }
 
     fn load_default_matrices(&mut self) {
-        self.load_default_intra_matrix();
-        self.load_default_inter_matrix();
+        self.load_default_matrix(true);
+        self.load_default_matrix(false);
     }
 
-    fn load_default_intra_matrix(&mut self) {
+    fn load_default_matrix(&mut self, intra: bool) {
+        let src = if intra {
+            &FF_MPEG1_DEFAULT_INTRA_MATRIX
+        } else {
+            &FF_MPEG1_DEFAULT_NON_INTRA_MATRIX
+        };
+        let (luma, chroma) = if intra {
+            (&mut self.intra_matrix, &mut self.chroma_intra_matrix)
+        } else {
+            (&mut self.inter_matrix, &mut self.chroma_inter_matrix)
+        };
         for i in 0..64 {
             let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_INTRA_MATRIX[i];
-            self.intra_matrix[j] = v;
-            self.chroma_intra_matrix[j] = v;
+            luma[j] = src[i];
+            chroma[j] = src[i];
         }
     }
 
-    fn load_default_inter_matrix(&mut self) {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let v = FF_MPEG1_DEFAULT_NON_INTRA_MATRIX[i];
-            self.inter_matrix[j] = v;
-            self.chroma_inter_matrix[j] = v;
-        }
-    }
-
-    fn load_matrix_from_stream(&mut self, gb: &mut GetBits<'_>, intra: bool) -> Result<()> {
+    fn load_matrix_from_stream(
+        &mut self,
+        gb: &mut GetBits<'_>,
+        intra: bool,
+        chroma_only: bool,
+    ) -> Result<()> {
+        let (luma, chroma) = if intra {
+            (&mut self.intra_matrix, &mut self.chroma_intra_matrix)
+        } else {
+            (&mut self.inter_matrix, &mut self.chroma_inter_matrix)
+        };
         for i in 0..64 {
             let j = FF_ZIGZAG_DIRECT[i] as usize;
             let mut v = gb.get_bits(8) as u16;
@@ -1694,32 +1577,10 @@ impl Decoder {
             if intra && i == 0 && v != 8 {
                 v = 8;
             }
-            if intra {
-                self.intra_matrix[j] = v;
-                self.chroma_intra_matrix[j] = v;
-            } else {
-                self.inter_matrix[j] = v;
-                self.chroma_inter_matrix[j] = v;
+            if !chroma_only {
+                luma[j] = v;
             }
-        }
-        Ok(())
-    }
-
-    fn load_matrix_chroma_only(&mut self, gb: &mut GetBits<'_>, intra: bool) -> Result<()> {
-        for i in 0..64 {
-            let j = FF_ZIGZAG_DIRECT[i] as usize;
-            let mut v = gb.get_bits(8) as u16;
-            if v == 0 {
-                return Err(DecodeError::InvalidData("matrix"));
-            }
-            if intra && i == 0 && v != 8 {
-                v = 8;
-            }
-            if intra {
-                self.chroma_intra_matrix[j] = v;
-            } else {
-                self.chroma_inter_matrix[j] = v;
-            }
+            chroma[j] = v;
         }
         Ok(())
     }
@@ -1782,18 +1643,4 @@ fn get_dmv(gb: &mut GetBits<'_>) -> i32 {
     } else {
         0
     }
-}
-
-fn find_next_start_code(buf: &[u8], from: usize) -> Option<(usize, u8)> {
-    if buf.len() < 4 {
-        return None;
-    }
-    let mut i = from;
-    while i + 3 < buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            return Some((i, buf[i + 3]));
-        }
-        i += 1;
-    }
-    None
 }

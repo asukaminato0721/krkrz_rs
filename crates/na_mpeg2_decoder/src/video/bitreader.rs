@@ -23,16 +23,6 @@ impl<'a> GetBits<'a> {
     }
 
     #[inline]
-    pub fn bits_count(&self) -> usize {
-        self.bit_pos
-    }
-
-    #[inline]
-    pub fn align(&mut self) {
-        self.bit_pos = (self.bit_pos + 7) & !7;
-    }
-
-    #[inline]
     pub fn skip_bits(&mut self, n: usize) {
         self.bit_pos = self.bit_pos.saturating_add(n);
     }
@@ -55,23 +45,18 @@ impl<'a> GetBits<'a> {
         }
         let byte_pos = self.bit_pos >> 3;
         let bit_off = self.bit_pos & 7;
-
-        // Load up to 8 bytes.
-        let mut acc: u64 = 0;
-        for i in 0..8 {
-            let b = self.buf.get(byte_pos + i).copied().unwrap_or(0);
-            acc = (acc << 8) | (b as u64);
-        }
-        // Align so that the current bit is at the top.
-        let shift = bit_off; // = bit_off
-        let acc = acc << shift;
-
-        (acc >> (64 - n)) as u32
-    }
-
-    #[inline]
-    pub fn show_bits_long(&self, n: usize) -> u32 {
-        self.show_bits(n)
+        let acc = if let Some(chunk) = self.buf.get(byte_pos..byte_pos + 8) {
+            u64::from_be_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ])
+        } else {
+            let mut bytes = [0u8; 8];
+            if let Some(tail) = self.buf.get(byte_pos..) {
+                bytes[..tail.len()].copy_from_slice(tail);
+            }
+            u64::from_be_bytes(bytes)
+        };
+        ((acc << bit_off) >> (64 - n)) as u32
     }
 
     #[inline]

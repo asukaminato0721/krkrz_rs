@@ -57,11 +57,48 @@ impl Rect {
     }
 }
 fn charge(budget: &mut u64, count: u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(count)
-        .ok_or_else(|| unsupported("layer composition execution budget exceeded"))?;
-    Ok(())
+    crate::charge_budget(budget, count, "layer composition")
 }
+
+impl FrameSnapshot {
+    fn matches(
+        &self,
+        layers: &BTreeMap<usize, Layer>,
+        window_id: usize,
+        root: usize,
+        rect: [i32; 4],
+        mask_generation: u64,
+    ) -> bool {
+        if self.root != root || self.rect != rect || self.mask_generation != mask_generation {
+            return false;
+        }
+        let mut iter = self.layers.iter();
+        for (&id, l) in layers.iter().filter(|(_, l)| l.window == window_id) {
+            let Some(prev) = iter.next() else {
+                return false;
+            };
+            let same_image = match (&prev.image, &l.image) {
+                (None, None) => true,
+                (Some(prev_id), Some(img)) => prev_id.0.as_ptr() == Arc::as_ptr(img),
+                _ => false,
+            };
+            if prev.id != id
+                || prev.bounds != [l.left, l.top, l.width, l.height]
+                || prev.image_origin != [l.image_left, l.image_top]
+                || !same_image
+                || prev.kind != l.kind
+                || prev.opacity != l.opacity
+                || prev.visible != l.visible
+                || prev.neutral != l.neutral
+                || prev.children != l.children
+            {
+                return false;
+            }
+        }
+        iter.next().is_none()
+    }
+}
+
 impl Services {
     fn layer_self_image(
         &self,
@@ -82,30 +119,59 @@ impl Services {
             .layers
             .get(&id)
             .context("composition source is not a Layer")?;
+        if let Some(image) = &layer.image {
+            let img_l = layer.image_left as i64;
+            let img_t = layer.image_top as i64;
+            let img_w = image.width as i64;
+            let img_h = image.height as i64;
+            if img_l == rect.x && img_t == rect.y && img_w == rect.w && img_h == rect.h {
+                return Ok(image.as_ref().clone());
+            }
+            if img_l <= rect.x
+                && img_t <= rect.y
+                && img_l + img_w >= rect.x + rect.w
+                && img_t + img_h >= rect.y + rect.h
+            {
+                let mut rgba = Vec::with_capacity(n * 4);
+                let sx = (rect.x - img_l) as usize;
+                let row_bytes = rect.w as usize * 4;
+                let stride = image.width as usize * 4;
+                for y in 0..rect.h {
+                    let sy = (rect.y + y - img_t) as usize;
+                    let src = sy * stride + sx * 4;
+                    rgba.extend_from_slice(&image.rgba[src..src + row_bytes]);
+                }
+                return Ok(Image {
+                    width: rect.w as u32,
+                    height: rect.h as u32,
+                    rgba,
+                });
+            }
+        }
         let mut result = Image {
             width: rect.w as u32,
             height: rect.h as u32,
             rgba: layer.neutral.repeat(n),
         };
         if let Some(image) = &layer.image {
-            for y in 0..rect.h {
-                let sy = rect.y + y - layer.image_top as i64;
-                if sy < 0 || sy >= image.height as i64 {
-                    continue;
-                }
-                let left = 0.max(layer.image_left as i64 - rect.x);
-                let right = rect
-                    .w
-                    .min(layer.image_left as i64 + image.width as i64 - rect.x);
-                if right <= left {
-                    continue;
-                }
-                let src = (sy * image.width as i64 + rect.x + left - layer.image_left as i64)
-                    as usize
-                    * 4;
-                let dst = (y * rect.w + left) as usize * 4;
+            let left = 0.max(layer.image_left as i64 - rect.x);
+            let right = rect
+                .w
+                .min(layer.image_left as i64 + image.width as i64 - rect.x);
+            if right > left {
                 let len = (right - left) as usize * 4;
-                result.rgba[dst..dst + len].copy_from_slice(&image.rgba[src..src + len]);
+                let y0 = 0.max(layer.image_top as i64 - rect.y);
+                let y1 = rect
+                    .h
+                    .min(layer.image_top as i64 + image.height as i64 - rect.y);
+                for y in y0..y1 {
+                    let sy = rect.y + y - layer.image_top as i64;
+                    let src = (sy * image.width as i64 + rect.x + left - layer.image_left as i64)
+                        as usize
+                        * 4;
+                    let dst = (y * rect.w + left) as usize * 4;
+                    result.rgba[dst..dst + len].copy_from_slice(&image.rgba[src..src + len]);
+                }
             }
         }
         Ok(result)
@@ -202,6 +268,7 @@ impl Services {
         self.layer_draw_children(
             id,
             &mut result,
+            [0, 0],
             rect,
             layer.kind,
             rect.x,
@@ -227,6 +294,7 @@ impl Services {
         &self,
         id: usize,
         target: &mut Image,
+        dst_offset: [usize; 2],
         rect: Rect,
         target_kind: i32,
         origin_x: i64,
@@ -235,91 +303,114 @@ impl Services {
         live_bytes: usize,
     ) -> Result<()> {
         ensure!(depth < 128, "layer composition nesting limit exceeded");
+        let face = match target_kind {
+            2 | 13 | 16 => 0,
+            12 => 4,
+            _ => 1,
+        };
         for child in &self.layers[&id].children {
             charge(budget, 1)?;
             let layer = &self.layers[child];
-            if !layer.visible || layer.opacity == 0 {
-                continue;
-            }
-            let Some(clipped) = rect.intersection(Rect {
-                x: layer.left as i64,
-                y: layer.top as i64,
-                w: layer.width as i64,
-                h: layer.height as i64,
-            }) else {
-                continue;
-            };
-            let local = Rect {
-                x: clipped.x - layer.left as i64,
-                y: clipped.y - layer.top as i64,
-                ..clipped
-            };
-            if matches!(layer.kind, 0 | 6 | 7) {
-                // Binders forward child pixels straight to their own target.
-                // Their bounds clip children, but nonzero opacity is ignored.
-                let bytes = piece_bytes(clipped);
-                ensure!(
-                    live_bytes + bytes <= MAX_LAYER_IMAGE_BYTES,
-                    "layer composition memory limit exceeded"
-                );
-                charge(budget, bytes as u64 / 4)?;
-                let mut piece = Image {
-                    width: clipped.w as u32,
-                    height: clipped.h as u32,
-                    rgba: vec![0; (clipped.w * clipped.h * 4) as usize],
+            if layer.visible
+                && layer.opacity != 0
+                && let Some(clipped) = rect.intersection(Rect {
+                    x: layer.left as i64,
+                    y: layer.top as i64,
+                    w: layer.width as i64,
+                    h: layer.height as i64,
+                })
+            {
+                let local = Rect {
+                    x: clipped.x - layer.left as i64,
+                    y: clipped.y - layer.top as i64,
+                    ..clipped
                 };
-                copy_region(
-                    target,
-                    &mut piece,
-                    clipped.x - rect.x,
-                    clipped.y - rect.y,
-                    false,
-                );
-                self.layer_draw_children(
-                    *child,
-                    &mut piece,
-                    local,
-                    target_kind,
-                    origin_x + clipped.x - rect.x,
-                    budget,
-                    depth + 1,
-                    live_bytes + piece_bytes(clipped),
-                )?;
-                copy_region(
-                    target,
-                    &mut piece,
-                    clipped.x - rect.x,
-                    clipped.y - rect.y,
-                    true,
-                );
-                continue;
-            }
-            if !matches!(layer.kind, 1 | 2 | 12 | 16) {
-                return Err(unsupported(format!(
-                    "layer composition blend type {}",
-                    layer.kind
-                )));
-            }
-            let source = self.layer_complete(*child, local, budget, depth + 1, live_bytes)?;
-            let face = match target_kind {
-                2 | 13 | 16 => 0,
-                12 => 4,
-                _ => 1,
-            };
-            let x = (clipped.x - rect.x) as usize;
-            let y = (clipped.y - rect.y) as usize;
-            for row in 0..source.height as usize {
-                let start = ((y + row) * target.width as usize + x) * 4;
-                let len = source.width as usize * 4;
-                super::blit::blend_row(
-                    &mut target.rgba[start..start + len],
-                    &source.rgba[row * len..(row + 1) * len],
-                    (origin_x + x as i64) as usize,
-                    face,
-                    layer.kind,
-                    layer.opacity,
-                    layer.kind == 16 && face != 1,
-                );
+                let rel_x = (clipped.x - rect.x) as usize;
+                let rel_y = (clipped.y - rect.y) as usize;
+                let dx = dst_offset[0] + rel_x;
+                let dy = dst_offset[1] + rel_y;
+                if matches!(layer.kind, 0 | 6 | 7) {
+                    // Binders forward child pixels directly into `target` in-place,
+                    // preserving nesting, memory, and budget bounds without an extra copy.
+                    let bytes = piece_bytes(clipped);
+                    ensure!(
+                        live_bytes + bytes <= MAX_LAYER_IMAGE_BYTES,
+                        "layer composition memory limit exceeded"
+                    );
+                    charge(budget, bytes as u64 / 4)?;
+                    self.layer_draw_children(
+                        *child,
+                        target,
+                        [dx, dy],
+                        local,
+                        target_kind,
+                        origin_x + rel_x as i64,
+                        budget,
+                        depth + 1,
+                        live_bytes + bytes,
+                    )?;
+                } else if !matches!(layer.kind, 1 | 2 | 12 | 16) {
+                    return Err(unsupported(format!(
+                        "layer composition blend type {}",
+                        layer.kind
+                    )));
+                } else {
+                    let hold = layer.kind == 16 && face != 1;
+                    let leaf_image = layer.image.as_deref().filter(|img| {
+                        layer.transition.is_none()
+                            && layer.children.is_empty()
+                            && layer.image_left as i64 <= local.x
+                            && layer.image_top as i64 <= local.y
+                            && layer.image_left as i64 + img.width as i64 >= local.x + local.w
+                            && layer.image_top as i64 + img.height as i64 >= local.y + local.h
+                    });
+                    if let Some(src_img) = leaf_image {
+                        ensure!(depth + 1 < 128, "layer composition nesting limit exceeded");
+                        let n = pixel_count(local.w as i32, local.h as i32)?;
+                        ensure!(
+                            live_bytes + n * 4 <= MAX_LAYER_IMAGE_BYTES,
+                            "layer composition memory limit exceeded"
+                        );
+                        charge(budget, n as u64)?;
+                        let sx = (local.x - layer.image_left as i64) as usize;
+                        let sy0 = (local.y - layer.image_top as i64) as usize;
+                        let len = local.w as usize * 4;
+                        let src_stride = src_img.width as usize * 4;
+                        let dst_stride = target.width as usize * 4;
+                        let blend_x = (origin_x + rel_x as i64) as usize;
+                        for row in 0..local.h as usize {
+                            let d_start = (dy + row) * dst_stride + dx * 4;
+                            let s_start = (sy0 + row) * src_stride + sx * 4;
+                            super::blit::blend_row(
+                                &mut target.rgba[d_start..d_start + len],
+                                &src_img.rgba[s_start..s_start + len],
+                                blend_x,
+                                face,
+                                layer.kind,
+                                layer.opacity,
+                                hold,
+                            );
+                        }
+                    } else {
+                        let source =
+                            self.layer_complete(*child, local, budget, depth + 1, live_bytes)?;
+                        let len = source.width as usize * 4;
+                        let dst_stride = target.width as usize * 4;
+                        let blend_x = (origin_x + rel_x as i64) as usize;
+                        for row in 0..source.height as usize {
+                            let d_start = (dy + row) * dst_stride + dx * 4;
+                            super::blit::blend_row(
+                                &mut target.rgba[d_start..d_start + len],
+                                &source.rgba[row * len..(row + 1) * len],
+                                blend_x,
+                                face,
+                                layer.kind,
+                                layer.opacity,
+                                hold,
+                            );
+                        }
+                    }
+                }
             }
         }
         Ok(())
@@ -457,10 +548,19 @@ impl crate::Session {
                 .videos
                 .values()
                 .any(|v| v.overlay(id).is_some());
+        let rect = window_state.draw_rect(root_layer.width, root_layer.height);
+        let mask_generation = window_state.mask_generation;
+        if !dynamic
+            && state.snapshot.as_ref().is_some_and(|prev| {
+                prev.matches(&self.services.layers, id, root, rect, mask_generation)
+            })
+        {
+            return Ok(None);
+        }
         let snapshot = (!dynamic).then(|| FrameSnapshot {
             root,
-            rect: window_state.draw_rect(root_layer.width, root_layer.height),
-            mask_generation: window_state.mask_generation,
+            rect,
+            mask_generation,
             layers: self
                 .services
                 .layers
@@ -482,9 +582,6 @@ impl crate::Session {
                 })
                 .collect(),
         });
-        if snapshot.is_some() && snapshot == state.snapshot {
-            return Ok(None);
-        }
         let image = self.capture_window_prepared(window)?;
         // Completion callbacks can change the tree. Keep the pre-completion
         // snapshot so those changes cause another frame on the next tick.
@@ -567,27 +664,34 @@ impl Services {
         )?;
         self.layer_after_completion(vm, root, budget)?;
         for video in self.videos.values() {
-            if let Some((frame, [x, y, width, height])) = video.overlay(window_id) {
-                if width <= 0 || height <= 0 {
-                    continue;
-                }
+            if let Some((frame, [x, y, width, height])) = video.overlay(window_id)
+                && width > 0
+                && height > 0
+            {
                 let left = i64::from(x).max(0);
                 let top = i64::from(y).max(0);
                 let right = (i64::from(x) + i64::from(width)).min(i64::from(image.width));
                 let bottom = (i64::from(y) + i64::from(height)).min(i64::from(image.height));
-                if left >= right || top >= bottom {
-                    continue;
-                }
-                charge(budget, ((right - left) * (bottom - top)) as u64)?;
-                for dy in top..bottom {
-                    let sy = ((dy - i64::from(y)) * i64::from(frame.height) / i64::from(height))
-                        as usize;
-                    for dx in left..right {
-                        let sx = ((dx - i64::from(x)) * i64::from(frame.width) / i64::from(width))
+                if left < right && top < bottom {
+                    charge(budget, ((right - left) * (bottom - top)) as u64)?;
+                    let x_map: Vec<usize> = (left..right)
+                        .map(|dx| {
+                            ((dx - i64::from(x)) * i64::from(frame.width) / i64::from(width))
+                                as usize
+                                * 4
+                        })
+                        .collect();
+                    let dst_stride = image.width as usize * 4;
+                    let src_stride = frame.width as usize * 4;
+                    let dst_left = left as usize * 4;
+                    for dy in top..bottom {
+                        let sy = ((dy - i64::from(y)) * i64::from(frame.height) / i64::from(height))
                             as usize;
-                        let src = (sy * frame.width as usize + sx) * 4;
-                        let dst = (dy as usize * image.width as usize + dx as usize) * 4;
-                        image.rgba[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+                        let src_row = &frame.rgba[sy * src_stride..(sy + 1) * src_stride];
+                        let dst_row = &mut image.rgba[dy as usize * dst_stride + dst_left..];
+                        for (i, &sx) in x_map.iter().enumerate() {
+                            dst_row[i * 4..i * 4 + 4].copy_from_slice(&src_row[sx..sx + 4]);
+                        }
                     }
                 }
             }

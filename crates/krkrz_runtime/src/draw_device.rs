@@ -1,52 +1,48 @@
 //! Native draw-device ownership. OS presentation is a separate host operation.
-use crate::{Services, layer::object};
-use anyhow::{Context, Result, ensure};
+use crate::{NativeClass, NativeStore, Services, layer::object};
+use anyhow::{Context, Result};
 use krkrz_tjs::{Value, Vm, unsupported};
-use std::collections::BTreeMap;
 #[derive(Default)]
 pub(crate) struct Devices {
     pub class: Option<Value>,
-    live: BTreeMap<usize, Device>,
+    live: NativeStore<Device>,
 }
 #[derive(Default)]
 struct Device {
     generation: u64,
     preferred: i64,
 }
+impl NativeClass for Device {
+    const CLASS: &'static str = "BasicDrawDevice";
+}
 impl Devices {
     pub fn new(class: Value) -> Self {
         Self {
             class: Some(class),
-            live: BTreeMap::new(),
+            live: NativeStore::default(),
         }
     }
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<Value> {
     let tag = crate::NativeDomain::BasicDrawDevice.tag();
-    let class = {
-        let mut binding = vm.new_class("BasicDrawDevice", tag, "@initialize", "@invalidate")?;
+    let bind_device = |vm: &mut Vm, name: &str, constants: &[&str]| -> Result<Value> {
+        let mut binding = vm.new_class(name, tag, "@initialize", "@invalidate")?;
         binding
-            .methods(&["BasicDrawDevice", "finalize", "recreate"])?
-            .rw_properties(&["preferredDrawer"])?
-            .ro_properties(&["interface", "drawer"])?;
-        binding.value()
-    };
-    let legacy = {
-        let mut binding =
-            vm.new_class("PassThroughDrawDevice", tag, "@initialize", "@invalidate")?;
-        binding
-            .method("PassThroughDrawDevice", "BasicDrawDevice")?
+            .method(name, "BasicDrawDevice")?
             .methods(&["finalize", "recreate"])?
             .rw_properties(&["preferredDrawer"])?
             .ro_properties(&["interface", "drawer"])?;
-        for (index, name) in ["dtNone", "dtDrawDib", "dtDBGDI", "dtDBDD", "dtDBD3D"]
-            .into_iter()
-            .enumerate()
-        {
-            binding.static_value(name, Value::Integer(index as i64))?;
+        for (index, cname) in constants.iter().enumerate() {
+            binding.static_value(cname, Value::Integer(index as i64))?;
         }
-        binding.value()
+        Ok(binding.value())
     };
+    let class = bind_device(vm, "BasicDrawDevice", &[])?;
+    let legacy = bind_device(
+        vm,
+        "PassThroughDrawDevice",
+        &["dtNone", "dtDrawDib", "dtDBGDI", "dtDBDD", "dtDBD3D"],
+    )?;
     let window = vm.global("Window").context("Window class is missing")?;
     vm.bind_native(&window, crate::NativeDomain::Window.tag())?
         .static_value("BasicDrawDevice", class.clone())?
@@ -61,65 +57,26 @@ impl Services {
         context: &Value,
         args: &[Value],
     ) -> Result<Value> {
-        let id = object(context)?.context("BasicDrawDevice requires a non-null context")?;
+        let id = NativeStore::<Device>::id(context)?;
+        if let Some(value) = self.draw_devices.live.lifecycle(id, op) {
+            return Ok(value);
+        }
+        let device = self.draw_devices.live.require_mut(id)?;
         match op {
-            "@initialize" => {
-                self.draw_devices.live.entry(id).or_default();
-            }
-            "@invalidate" => {
-                self.draw_devices.live.remove(&id);
-            }
-            "BasicDrawDevice" | "finalize" => {
-                ensure!(
-                    self.draw_devices.live.contains_key(&id),
-                    "context has no BasicDrawDevice native instance"
-                );
-            }
-            "get:interface" => {
-                ensure!(
-                    self.draw_devices.live.contains_key(&id),
-                    "context has no BasicDrawDevice native instance"
-                );
-                return Ok(Value::Integer(id as i64 + 1));
-            }
-            "recreate" => {
-                let generation = self
-                    .draw_devices
-                    .live
-                    .get_mut(&id)
-                    .context("context has no BasicDrawDevice native instance")?;
-                // CPU pixels belong to Layers and survive device recreation.
-                // Hosts must discard presentation resources for the old epoch.
-                generation.generation = generation.generation.wrapping_add(1);
-            }
-            "get:preferredDrawer" => {
-                return Ok(Value::Integer(
-                    self.draw_devices
-                        .live
-                        .get(&id)
-                        .context("draw device is invalid")?
-                        .preferred,
-                ));
-            }
+            "BasicDrawDevice" | "finalize" => {}
+            "get:interface" => return Ok(Value::Integer(id as i64 + 1)),
+            // CPU pixels belong to Layers and survive device recreation.
+            // Hosts must discard presentation resources for the old epoch.
+            "recreate" => device.generation = device.generation.wrapping_add(1),
+            "get:preferredDrawer" => return Ok(Value::Integer(device.preferred)),
             "set:preferredDrawer" => {
-                let preferred = args
+                device.preferred = args
                     .first()
                     .context("preferredDrawer requires a value")?
                     .integer()?;
-                self.draw_devices
-                    .live
-                    .get_mut(&id)
-                    .context("draw device is invalid")?
-                    .preferred = preferred;
             }
             // The CPU compositor supplies a bitmap for the platform presenter.
-            "get:drawer" => {
-                ensure!(
-                    self.draw_devices.live.contains_key(&id),
-                    "draw device is invalid"
-                );
-                return Ok(Value::Integer(1));
-            }
+            "get:drawer" => return Ok(Value::Integer(1)),
             _ => {
                 return Err(unsupported(format!(
                     "unsupported BasicDrawDevice operation: {op}"

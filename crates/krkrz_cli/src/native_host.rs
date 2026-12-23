@@ -24,10 +24,58 @@ use winit::{
     },
 };
 
+struct SyncedWindow {
+    caption: String,
+    visible: bool,
+    minimized: bool,
+    maximized: bool,
+    border_style: i32,
+    full_screen: bool,
+    inner_width: i32,
+    inner_height: i32,
+    left: i32,
+    top: i32,
+    has_primary_layer: bool,
+}
+impl SyncedWindow {
+    fn from_state(state: &WindowState) -> Self {
+        Self {
+            caption: state.caption.clone(),
+            visible: state.visible,
+            minimized: state.minimized,
+            maximized: state.maximized,
+            border_style: state.border_style,
+            full_screen: state.is_full_screen(),
+            inner_width: state.inner_width,
+            inner_height: state.inner_height,
+            left: state.left,
+            top: state.top,
+            has_primary_layer: state.primary_layer != Value::NULL,
+        }
+    }
+}
+
+struct FrameClock {
+    next_ms: Option<u64>,
+}
+impl FrameClock {
+    fn new() -> Self {
+        Self { next_ms: Some(0) }
+    }
+    fn advance(&mut self, now: u64) -> bool {
+        if self.next_ms.is_some_and(|deadline| now >= deadline) {
+            self.next_ms = now.checked_add(16);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 struct NativeWindow {
     window: Arc<dyn Window>,
     presenter: Presenter,
-    state: WindowState,
+    state: SyncedWindow,
     pointer: [i32; 2],
     modifiers: ModifiersState,
     buttons: u32,
@@ -38,12 +86,14 @@ struct NativeWindow {
     suspended: bool,
     frame_state: WindowFrameState,
     frame: Option<krkrz_assets::media::Image>,
+    frame_dirty: bool,
     cursor: Option<i32>,
 }
 impl NativeWindow {
     fn refresh_frame(&mut self, session: &mut Session, target: &Value) -> Result<bool> {
         if let Some(image) = session.capture_window_if_changed(target, &mut self.frame_state)? {
             self.frame = Some(image);
+            self.frame_dirty = true;
             return Ok(true);
         }
         Ok(false)
@@ -129,6 +179,13 @@ fn icon_executable(project: &std::path::Path) -> Result<Option<std::path::PathBu
     krkrz_core::project_executable(project, None)
 }
 
+fn timed<T>(wait: &Cell<Duration>, f: impl FnOnce() -> T) -> T {
+    let start = Instant::now();
+    let result = f();
+    wait.set(wait.get() + start.elapsed());
+    result
+}
+
 pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Result<()> {
     let mut event_loop = EventLoop::new()?;
     let dialog_wait = Rc::new(Cell::new(Duration::ZERO));
@@ -137,35 +194,23 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
         .services
         .set_modal_window_handler(move || crate::modal_window::Process::start(wait.clone()));
     let wait = dialog_wait.clone();
-    session.services.set_input_dialog_handler(move |request| {
-        let start = Instant::now();
-        let answer = crate::input_dialog::show(request);
-        wait.set(wait.get() + start.elapsed());
-        answer
-    });
+    session
+        .services
+        .set_input_dialog_handler(move |request| timed(&wait, || crate::input_dialog::show(request)));
     let wait = dialog_wait.clone();
     session.services.set_file_dialog_handler(move |request| {
-        let start = Instant::now();
-        let answer = crate::input_dialog::run_process("--file-dialog", request);
-        wait.set(wait.get() + start.elapsed());
-        answer
+        timed(&wait, || crate::input_dialog::run_process("--file-dialog", request))
     });
     let wait = dialog_wait.clone();
-    session.services.set_inform_handler(move |request| {
-        let start = Instant::now();
-        let answer = crate::inform_dialog::show(request);
-        wait.set(wait.get() + start.elapsed());
-        answer
-    });
+    session
+        .services
+        .set_inform_handler(move |request| timed(&wait, || crate::inform_dialog::show(request)));
     let project = session.services.storage.project.clone();
     let wait = dialog_wait.clone();
     session
         .services
         .set_shell_execute_handler(move |target, parameters| {
-            let start = Instant::now();
-            let result = crate::shell_execute::execute(&project, target, parameters);
-            wait.set(wait.get() + start.elapsed());
-            result
+            timed(&wait, || crate::shell_execute::execute(&project, target, parameters))
         });
     let mut host = Host {
         session,
@@ -181,7 +226,7 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
         started: false,
         origin: Instant::now(),
         dialog_wait,
-        frame_tasks: frame_clock()?,
+        frame_clock: FrameClock::new(),
         error: None,
         messages: 0,
     };
@@ -202,7 +247,7 @@ struct Host<'a> {
     started: bool,
     origin: Instant,
     dialog_wait: Rc<Cell<Duration>>,
-    frame_tasks: krkrz_runtime::coroutine::CoroutineScheduler<()>,
+    frame_clock: FrameClock,
     error: Option<anyhow::Error>,
     messages: usize,
 }
@@ -268,127 +313,128 @@ impl Host<'_> {
             state.fit_to_client = state.border_style == 1;
         }
         for (&id, state) in &self.session.services.windows {
-            if !state.constructed {
-                continue;
-            }
-            if let std::collections::btree_map::Entry::Vacant(entry) = self.windows.entry(id) {
-                let attributes = WindowAttributes::default()
-                    .with_window_icon(self.icon.clone())
-                    .with_title(&state.caption)
-                    .with_visible(false)
-                    .with_surface_size(PhysicalSize::new(
-                        state.inner_width.max(1) as u32,
-                        state.inner_height.max(1) as u32,
-                    ))
-                    .with_position(PhysicalPosition::new(state.left, state.top))
-                    .with_decorations(state.border_style != 0)
-                    .with_resizable(matches!(state.border_style, 1 | 2 | 5));
-                let window: Arc<dyn Window> = Arc::from(event_loop.create_window(attributes)?);
-                let presenter = Presenter::new(window.clone())?;
-                let request =
-                    ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default())
-                        .expect("empty IME capabilities match empty request data");
-                let _ = window.request_ime_update(ImeRequest::Enable(request));
-                window.set_visible(state.visible);
-                window.set_maximized(state.maximized);
-                window.set_minimized(state.minimized);
-                if state.is_full_screen() {
-                    window.set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+            if state.constructed {
+                if let std::collections::btree_map::Entry::Vacant(entry) = self.windows.entry(id) {
+                    let attributes = WindowAttributes::default()
+                        .with_window_icon(self.icon.clone())
+                        .with_title(&state.caption)
+                        .with_visible(false)
+                        .with_surface_size(PhysicalSize::new(
+                            state.inner_width.max(1) as u32,
+                            state.inner_height.max(1) as u32,
+                        ))
+                        .with_position(PhysicalPosition::new(state.left, state.top))
+                        .with_decorations(state.border_style != 0)
+                        .with_resizable(matches!(state.border_style, 1 | 2 | 5));
+                    let window: Arc<dyn Window> = Arc::from(event_loop.create_window(attributes)?);
+                    let presenter = Presenter::new(window.clone())?;
+                    let request =
+                        ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default())
+                            .expect("empty IME capabilities match empty request data");
+                    let _ = window.request_ime_update(ImeRequest::Enable(request));
+                    window.set_visible(state.visible);
+                    window.set_maximized(state.maximized);
+                    window.set_minimized(state.minimized);
+                    if state.is_full_screen() {
+                        window
+                            .set_fullscreen(Some(Fullscreen::Borderless(window.current_monitor())));
+                    }
+                    entry.insert(NativeWindow {
+                        window,
+                        presenter,
+                        state: SyncedWindow::from_state(state),
+                        pointer: [0; 2],
+                        modifiers: ModifiersState::empty(),
+                        buttons: 0,
+                        keys: BTreeSet::new(),
+                        focused: false,
+                        pressed_at: None,
+                        last_click: None,
+                        suspended: false,
+                        frame_state: WindowFrameState::default(),
+                        frame: None,
+                        frame_dirty: false,
+                        cursor: None,
+                    });
                 }
-                entry.insert(NativeWindow {
-                    window,
-                    presenter,
-                    state: state.clone(),
-                    pointer: [0; 2],
-                    modifiers: ModifiersState::empty(),
-                    buttons: 0,
-                    keys: BTreeSet::new(),
-                    focused: false,
-                    pressed_at: None,
-                    last_click: None,
-                    suspended: false,
-                    frame_state: WindowFrameState::default(),
-                    frame: None,
-                    cursor: None,
-                });
-            }
-            let native = self.windows.get_mut(&id).unwrap();
-            if state.caption != native.state.caption {
-                native.window.set_title(&state.caption);
-            }
-            if state.visible != native.state.visible {
-                native.window.set_visible(state.visible);
-                if state.visible {
-                    native.window.request_redraw();
+                let native = self.windows.get_mut(&id).unwrap();
+                if state.caption != native.state.caption {
+                    native.window.set_title(&state.caption);
                 }
-            }
-            if state.minimized != native.state.minimized {
-                native.window.set_minimized(state.minimized);
-            }
-            if state.maximized != native.state.maximized {
-                native.window.set_maximized(state.maximized);
-            }
-            if state.border_style != native.state.border_style {
-                native.window.set_decorations(state.border_style != 0);
+                if state.visible != native.state.visible {
+                    native.window.set_visible(state.visible);
+                    if state.visible {
+                        native.window.request_redraw();
+                    }
+                }
+                if state.minimized != native.state.minimized {
+                    native.window.set_minimized(state.minimized);
+                }
+                if state.maximized != native.state.maximized {
+                    native.window.set_maximized(state.maximized);
+                }
+                if state.border_style != native.state.border_style {
+                    native.window.set_decorations(state.border_style != 0);
+                    native
+                        .window
+                        .set_resizable(matches!(state.border_style, 1 | 2 | 5));
+                }
+                if state.is_full_screen() != native.state.full_screen {
+                    native.window.set_fullscreen(
+                        state
+                            .is_full_screen()
+                            .then(|| Fullscreen::Borderless(native.window.current_monitor())),
+                    );
+                }
+                if (state.inner_width, state.inner_height)
+                    != (native.state.inner_width, native.state.inner_height)
+                    && !state.is_full_screen()
+                {
+                    let _ = native.window.request_surface_size(
+                        PhysicalSize::new(
+                            state.inner_width.max(1) as u32,
+                            state.inner_height.max(1) as u32,
+                        )
+                        .into(),
+                    );
+                }
+                if (state.left, state.top) != (native.state.left, native.state.top)
+                    && !state.is_full_screen()
+                {
+                    native
+                        .window
+                        .set_outer_position(PhysicalPosition::new(state.left, state.top).into());
+                }
+                let cursor = self.session.window_cursor(&Value::object(id))?;
                 native
                     .window
-                    .set_resizable(matches!(state.border_style, 1 | 2 | 5));
-            }
-            if state.is_full_screen() != native.state.is_full_screen() {
-                native.window.set_fullscreen(
-                    state
-                        .is_full_screen()
-                        .then(|| Fullscreen::Borderless(native.window.current_monitor())),
-                );
-            }
-            if (state.inner_width, state.inner_height)
-                != (native.state.inner_width, native.state.inner_height)
-                && !state.is_full_screen()
-            {
-                let _ = native.window.request_surface_size(
-                    PhysicalSize::new(
-                        state.inner_width.max(1) as u32,
-                        state.inner_height.max(1) as u32,
-                    )
-                    .into(),
-                );
-            }
-            if (state.left, state.top) != (native.state.left, native.state.top)
-                && !state.is_full_screen()
-            {
-                native
-                    .window
-                    .set_outer_position(PhysicalPosition::new(state.left, state.top).into());
-            }
-            let cursor = self.session.window_cursor(&Value::object(id))?;
-            native
-                .window
-                .set_cursor_visible(state.mouse_cursor_state == 0 && cursor != -1);
-            if native.cursor != Some(cursor) {
-                let shape = if let Some(image) = self.session.cursor_image(cursor) {
-                    let custom = match self.cursors.entry(cursor) {
-                        std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            let [x, y] = image.hotspot();
-                            let image = image.image();
-                            let source = CustomCursorSource::from_rgba(
-                                image.rgba.clone(),
-                                image.width.try_into()?,
-                                image.height.try_into()?,
-                                x,
-                                y,
-                            )?;
-                            entry.insert(event_loop.create_custom_cursor(source)?)
-                        }
+                    .set_cursor_visible(state.mouse_cursor_state == 0 && cursor != -1);
+                if native.cursor != Some(cursor) {
+                    let shape = if let Some(image) = self.session.cursor_image(cursor) {
+                        let custom = match self.cursors.entry(cursor) {
+                            std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                            std::collections::btree_map::Entry::Vacant(entry) => {
+                                let [x, y] = image.hotspot();
+                                let image = image.image();
+                                let source = CustomCursorSource::from_rgba(
+                                    image.rgba.clone(),
+                                    image.width.try_into()?,
+                                    image.height.try_into()?,
+                                    x,
+                                    y,
+                                )?;
+                                entry.insert(event_loop.create_custom_cursor(source)?)
+                            }
+                        };
+                        custom.clone().into()
+                    } else {
+                        cursor_icon(cursor).into()
                     };
-                    custom.clone().into()
-                } else {
-                    cursor_icon(cursor).into()
-                };
-                native.window.set_cursor(shape);
-                native.cursor = Some(cursor);
+                    native.window.set_cursor(shape);
+                    native.cursor = Some(cursor);
+                }
+                native.state = SyncedWindow::from_state(state);
             }
-            native.state = state.clone();
         }
         if self.started && self.windows.is_empty() {
             event_loop.exit();
@@ -563,9 +609,11 @@ impl Host<'_> {
                         .as_ref()
                         .context("window frame was not captured")?;
                     if let Some(state) = self.session.services.windows.get(&id) {
+                        let upload = std::mem::take(&mut native.frame_dirty);
                         native.presenter.present(
                             image,
                             state.draw_rect(image.width as i32, image.height as i32),
+                            upload,
                         )?;
                     }
                 }
@@ -640,24 +688,13 @@ impl ApplicationHandler for Host<'_> {
             }
         }
         let now = self.origin.elapsed().as_millis().min(u64::MAX as u128) as u64;
-        let frames = match self.frame_tasks.advance(now) {
-            Ok(frames) => frames,
-            Err(error) => {
-                self.fail(event_loop, error);
-                return;
-            }
-        };
-        if !frames.is_empty() {
+        if self.frame_clock.advance(now) {
             if let Err(error) = self.poll_gamepads(now) {
                 self.fail(event_loop, error);
                 return;
             }
             if self.session.vm.should_collect_garbage() {
-                let mut roots = Vec::new();
-                for (&id, native) in &self.windows {
-                    roots.push(Value::object(id));
-                    native.state.gc_trace(&mut roots);
-                }
+                let roots: Vec<Value> = self.windows.keys().copied().map(Value::object).collect();
                 if let Err(error) = self.session.collect_garbage(&roots) {
                     self.fail(event_loop, error);
                     return;
@@ -691,6 +728,7 @@ impl ApplicationHandler for Host<'_> {
                         }
                         let completed = if let Some(image) = completed.remove(&id) {
                             native.frame = Some(image);
+                            native.frame_dirty = true;
                             // The final transition callback can mutate the tree.
                             // Compare/capture that new state on the next tick.
                             native.frame_state = WindowFrameState::default();
@@ -701,7 +739,7 @@ impl ApplicationHandler for Host<'_> {
                         if native.state.visible
                             && !native.state.minimized
                             && !native.suspended
-                            && native.state.primary_layer != Value::NULL
+                            && native.state.has_primary_layer
                             && (completed
                                 || native.refresh_frame(self.session, &Value::object(id))?)
                         {
@@ -716,26 +754,13 @@ impl ApplicationHandler for Host<'_> {
             }
             self.flush_messages();
         }
-        event_loop.set_control_flow(match self.frame_tasks.next_deadline() {
+        event_loop.set_control_flow(match self.frame_clock.next_ms {
             Some(deadline) => ControlFlow::WaitUntil(self.origin + Duration::from_millis(deadline)),
             None => ControlFlow::Wait,
         });
     }
 }
 
-fn frame_clock() -> Result<krkrz_runtime::coroutine::CoroutineScheduler<()>> {
-    let mut tasks = krkrz_runtime::coroutine::CoroutineScheduler::default();
-    tasks.spawn_routine(|cx, frames| async move {
-        loop {
-            frames.emit(());
-            let Some(next) = cx.now().checked_add(16) else {
-                return;
-            };
-            cx.wait_until(next).await;
-        }
-    })?;
-    Ok(tasks)
-}
 fn shift(native: &NativeWindow) -> u32 {
     native.buttons
         | u32::from(native.modifiers.shift_key())
@@ -913,16 +938,16 @@ mod icon_tests {
 
     #[test]
     fn frame_clock_waits_and_skips_missed_frames() {
-        let mut tasks = frame_clock().unwrap();
-        assert_eq!(tasks.advance(0).unwrap().len(), 1);
-        assert_eq!(tasks.next_deadline(), Some(16));
-        assert!(tasks.advance(0).unwrap().is_empty());
-        assert!(tasks.advance(15).unwrap().is_empty());
-        assert_eq!(tasks.advance(16).unwrap().len(), 1);
-        assert_eq!(tasks.next_deadline(), Some(32));
-        assert_eq!(tasks.advance(1000).unwrap().len(), 1);
-        assert_eq!(tasks.next_deadline(), Some(1016));
-        assert!(tasks.advance(1000).unwrap().is_empty());
+        let mut clock = FrameClock::new();
+        assert!(clock.advance(0));
+        assert_eq!(clock.next_ms, Some(16));
+        assert!(!clock.advance(0));
+        assert!(!clock.advance(15));
+        assert!(clock.advance(16));
+        assert_eq!(clock.next_ms, Some(32));
+        assert!(clock.advance(1000));
+        assert_eq!(clock.next_ms, Some(1016));
+        assert!(!clock.advance(1000));
     }
 
     #[test]

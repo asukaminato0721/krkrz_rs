@@ -22,9 +22,7 @@ pub(super) fn resize(
         (pixels + intermediate) * 4 + tables <= MAX_LAYER_IMAGE_BYTES as u64,
         "resize temporary memory limit exceeded"
     );
-    *budget = budget
-        .checked_sub((source_pixels + intermediate + pixels) * 8)
-        .ok_or_else(|| unsupported("resize execution budget exceeded"))?;
+    crate::charge_budget(budget, (source_pixels + intermediate + pixels) * 8, "resize")?;
     let input = ImageRef::new(source.width, source.height, &source.rgba, PixelType::U8x4)?;
     let mut output = ResizeImage::new(width, height, PixelType::U8x4);
     // copy operations sample all four stored channels independently. Premultiplying
@@ -64,22 +62,16 @@ impl Services {
             .get(&source)
             .context("stretch source is not a Layer")?;
         let src = source_layer.bitmap()?;
-        let optional_int = |index, default| {
-            args.get(index)
-                .filter(|v| !matches!(v, Value::Void))
-                .map(int)
-                .transpose()
-                .map(|v| v.unwrap_or(default))
-        };
+        let call = crate::CallArgs::new(args, op);
         let operation = if op == "operateStretch" {
-            let mode = match optional_int(9, 128)? {
+            let mode = match call.opt_int(9, 128)? {
                 128 => match source_layer.kind {
                     2..=5 | 8..=28 => source_layer.kind,
                     _ => 1,
                 },
                 mode => mode,
             };
-            Some((mode, optional_int(10, 255)?.clamp(0, 255)))
+            Some((mode, call.opt_int(10, 255)?.clamp(0, 255)))
         } else {
             None
         };
@@ -114,7 +106,7 @@ impl Services {
                 return Ok(Value::Void);
             }
         }
-        let mode = optional_int(if operation.is_some() { 11 } else { 9 }, 0)?;
+        let mode = call.opt_int(if operation.is_some() { 11 } else { 9 }, 0)?;
         let filter = mode & 15;
         // Unscaled blits keep the native clipping and overlap semantics.
         if dw == sw
@@ -190,7 +182,7 @@ impl Services {
                 && sy + sh <= src.height as i64,
             "stretchCopy source rectangle outside image"
         );
-        let (left, top, right, bottom) = (dx, dy, dx + dw, dy + dh);
+        let (left, top) = (dx as usize, dy as usize);
         let output = resize(
             src,
             [sx as f64, sy as f64, sw as f64, sh as f64],
@@ -208,28 +200,25 @@ impl Services {
         let hold_alpha = dst.hold_alpha;
         dst.prepare_image_write(available)?;
         let image = Arc::make_mut(dst.image.as_mut().unwrap());
+        let row_bytes = dw as usize * 4;
+        let stride = image.width as usize * 4;
         if let Some((mode, opacity)) = operation {
-            for (y, row) in output.chunks_exact(dw as usize * 4).enumerate() {
-                let start = ((top as usize + y) * image.width as usize + left as usize) * 4;
+            for (y, row) in output.chunks_exact(row_bytes).enumerate() {
+                let start = (top + y) * stride + left * 4;
                 blit::blend_row(
-                    &mut image.rgba[start..start + row.len()],
+                    &mut image.rgba[start..start + row_bytes],
                     row,
-                    left as usize,
+                    left,
                     face,
                     mode,
                     opacity,
                     hold_alpha,
                 );
             }
-            dst.image_modified = true;
-            return Ok(Value::Void);
-        }
-        let mut pixels = output.as_chunks::<4>().0.iter();
-        for y in top..bottom {
-            for x in left..right {
-                let i = (y as usize * image.width as usize + x as usize) * 4;
-                let count = if hold { 3 } else { 4 };
-                image.rgba[i..i + count].copy_from_slice(&pixels.next().unwrap()[..count]);
+        } else {
+            for (y, row) in output.chunks_exact(row_bytes).enumerate() {
+                let start = (top + y) * stride + left * 4;
+                image.rgba[start..start + row_bytes].copy_from_slice(row);
             }
         }
         dst.image_modified = true;

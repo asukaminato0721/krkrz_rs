@@ -20,38 +20,32 @@ pub(crate) fn declare_class(vm: &mut Vm, name: &str, domain: Option<NativeDomain
     let exports = exports
         .get(name)
         .context("missing native export declaration")?;
-    if let Some(domain) = domain {
-        let mut binding = vm.register_class(name, domain.tag())?;
-        for method in &exports.methods {
-            binding.method(method, method)?;
-        }
-        for property in &exports.properties {
-            binding.property(
-                property,
-                Some(&format!("get:{property}")),
-                Some(&format!("set:{property}")),
-            )?;
-        }
+    let prefix = if domain.is_some() {
+        String::new()
     } else {
-        let class = {
-            let mut binding = vm.new_class(
-                name,
-                HostTag::NONE,
-                &format!("{name}.@initialize"),
-                &format!("{name}.@invalidate"),
-            )?;
-            for method in &exports.methods {
-                binding.method(method, &format!("{name}.{method}"))?;
-            }
-            for property in &exports.properties {
-                binding.property(
-                    property,
-                    Some(&format!("{name}.get:{property}")),
-                    Some(&format!("{name}.set:{property}")),
-                )?;
-            }
-            binding.value()
-        };
+        format!("{name}.")
+    };
+    let mut binding = match domain {
+        Some(domain) => vm.register_class(name, domain.tag())?,
+        None => vm.new_class(
+            name,
+            HostTag::NONE,
+            &format!("{name}.@initialize"),
+            &format!("{name}.@invalidate"),
+        )?,
+    };
+    for method in &exports.methods {
+        binding.method(method, &format!("{prefix}{method}"))?;
+    }
+    for property in &exports.properties {
+        binding.property(
+            property,
+            Some(&format!("{prefix}get:{property}")),
+            Some(&format!("{prefix}set:{property}")),
+        )?;
+    }
+    if domain.is_none() {
+        let class = binding.value();
         vm.set_global(name, class);
     }
     Ok(())
@@ -218,6 +212,14 @@ pub(crate) fn packinone(vm: &mut Vm) -> Result<()> {
 }
 
 impl Services {
+    fn link_once(&mut self, name: &str, init: impl FnOnce() -> Result<()>) -> Result<Value> {
+        if !self.loaded_plugins.contains(name) {
+            init()?;
+            self.loaded_plugins.insert(name.into());
+        }
+        Ok(Value::Void)
+    }
+
     pub(crate) fn plugins_link(
         &mut self,
         vm: &mut Vm,
@@ -229,21 +231,13 @@ impl Services {
         }
         let path = spelling.replace('\\', "/");
         let file = path.rsplit('/').next().unwrap_or("");
-        let result = match file.to_ascii_lowercase().as_str() {
+        let lower = file.to_ascii_lowercase();
+        let result = match lower.as_str() {
             "packinone.dll" => {
                 if !self.loaded_plugins.contains("packinone.dll") {
-                    if !self.loaded_plugins.contains("scriptsex.dll") {
-                        vm.register_scripts_ex()?;
-                    }
-                    if !self.loaded_plugins.contains("savestruct.dll") {
-                        vm.register_save_struct()?;
-                    }
-                    if !self.loaded_plugins.contains("csvparser.dll") {
-                        csv::register(vm)?;
-                    }
-                    self.loaded_plugins.extend(
-                        ["scriptsex.dll", "savestruct.dll", "csvparser.dll"].map(String::from),
-                    );
+                    self.link_once("scriptsex.dll", || vm.register_scripts_ex())?;
+                    self.link_once("savestruct.dll", || vm.register_save_struct())?;
+                    self.link_once("csvparser.dll", || csv::register(vm))?;
                     packinone(vm)?;
                     self.loaded_plugins.insert("packinone.dll".into());
                 }
@@ -256,86 +250,48 @@ impl Services {
                 self.loaded_plugins.insert(name.into());
                 Ok(Value::Void)
             }
-            "layerexsave.dll" => {
-                if !self.loaded_plugins.contains("layerexsave.dll") {
-                    layer_save(vm)?;
-                    self.loaded_plugins.insert("layerexsave.dll".into());
-                }
-                Ok(Value::Void)
-            }
+            "layerexsave.dll" => self.link_once("layerexsave.dll", || layer_save(vm)),
             name @ ("layerexalpha.dll" | "layerexcolor.dll" | "layerexraster.dll"
-            | "layerexmosaic.dll") => {
-                if !self.loaded_plugins.contains(name) {
-                    layer_effect(vm, name)?;
-                    self.loaded_plugins.insert(name.into());
-                }
-                Ok(Value::Void)
-            }
-            "perspective.dll" => {
-                if !self.loaded_plugins.contains("perspective.dll") {
-                    let layer = vm.global("Layer").context("Layer class is missing")?;
-                    vm.bind_native(&layer, NativeDomain::Layer.tag())?
-                        .method("perspectiveCopy", "perspectiveCopy")?;
-                    self.loaded_plugins.insert("perspective.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "scriptsex.dll" => {
-                if !self.loaded_plugins.contains("scriptsex.dll") {
-                    vm.register_scripts_ex()?;
-                    self.loaded_plugins.insert("scriptsex.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "csvparser.dll" => {
-                if !self.loaded_plugins.contains("csvparser.dll") {
-                    csv::register(vm)?;
-                    self.loaded_plugins.insert("csvparser.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "savestruct.dll" => {
-                if !self.loaded_plugins.contains("savestruct.dll") {
-                    vm.register_save_struct()?;
-                    self.loaded_plugins.insert("savestruct.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "textrender.dll" => {
-                if !self.loaded_plugins.contains("textrender.dll") {
-                    text_render::register(vm)?;
-                    self.loaded_plugins.insert("textrender.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "win32dialog.dll" => {
-                self.dialogs.link(vm, file)?;
-                Ok(Value::Void)
-            }
-            "windowex.dll" => {
-                self.link_window_ex(vm, file, budget)?;
-                Ok(Value::Void)
-            }
-            "layeredwindow.dll" => {
-                if !self.loaded_plugins.contains("layeredwindow.dll") {
-                    vm.bind_global(NativeDomain::Global.tag())
-                        .method("layeredwindow", "layeredwindow")?;
-                    self.loaded_plugins.insert("layeredwindow.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "menu.dll" => {
-                self.menus.relink(vm, file)?;
-                Ok(Value::Void)
-            }
-            "menufocus.dll" => {
-                if !self.loaded_plugins.contains("menufocus.dll") {
-                    vm.bind_namespace("System", NativeDomain::System.tag())?
-                        .method("menuFocus", "menuFocus")?;
-                    self.loaded_plugins.insert("menufocus.dll".into());
-                }
-                Ok(Value::Void)
-            }
+            | "layerexmosaic.dll") => self.link_once(name, || layer_effect(vm, name)),
+            "perspective.dll" => self.link_once("perspective.dll", || {
+                let layer = vm.global("Layer").context("Layer class is missing")?;
+                vm.bind_native(&layer, NativeDomain::Layer.tag())?
+                    .method("perspectiveCopy", "perspectiveCopy")?;
+                Ok(())
+            }),
+            "scriptsex.dll" => self.link_once("scriptsex.dll", || vm.register_scripts_ex()),
+            "csvparser.dll" => self.link_once("csvparser.dll", || csv::register(vm)),
+            "savestruct.dll" => self.link_once("savestruct.dll", || vm.register_save_struct()),
+            "textrender.dll" => self.link_once("textrender.dll", || text_render::register(vm)),
+            "psbfile.dll" => self.link_once("psbfile.dll", || psb_file::register(vm)),
+            "motionplayer.dll" => self.link_once("motionplayer.dll", || motion::register(vm)),
+            "getsample.dll" => self.link_once("getsample.dll", || get_sample::register(vm)),
+            "layeredwindow.dll" => self.link_once("layeredwindow.dll", || {
+                vm.bind_global(NativeDomain::Global.tag())
+                    .method("layeredwindow", "layeredwindow")?;
+                Ok(())
+            }),
+            "menufocus.dll" => self.link_once("menufocus.dll", || {
+                vm.bind_namespace("System", NativeDomain::System.tag())?
+                    .method("menuFocus", "menuFocus")?;
+                Ok(())
+            }),
+            "fftgraph.dll" => self.link_once("fftgraph.dll", || {
+                vm.bind_global(NativeDomain::Global.tag())
+                    .method("drawFFTGraph", "drawFFTGraph")?;
+                Ok(())
+            }),
+            "ktsndopt.dll" => self.link_once("ktsndopt.dll", || {
+                vm.bind_global(NativeDomain::Global.tag()).methods(&[
+                    "ktSndOptDlg_Init",
+                    "ktSndOptDlg_GetState",
+                    "ktSndOptDlg_Final",
+                ])?;
+                Ok(())
+            }),
+            "win32dialog.dll" => self.dialogs.link(vm, file).map(|()| Value::Void),
+            "windowex.dll" => self.link_window_ex(vm, file, budget).map(|()| Value::Void),
+            "menu.dll" => self.menus.relink(vm, file).map(|()| Value::Void),
             "alphamovie.dll" => {
                 if !self.alpha_movie_links.contains(file) {
                     alpha_movie::register(vm)?;
@@ -352,46 +308,6 @@ impl Services {
                         self.layer_draw.link_name == file,
                         "GdiPlus class is already registered under another plugin-name spelling"
                     );
-                }
-                Ok(Value::Void)
-            }
-            "psbfile.dll" => {
-                if !self.loaded_plugins.contains("psbfile.dll") {
-                    psb_file::register(vm)?;
-                    self.loaded_plugins.insert("psbfile.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "motionplayer.dll" => {
-                if !self.loaded_plugins.contains("motionplayer.dll") {
-                    motion::register(vm)?;
-                    self.loaded_plugins.insert("motionplayer.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "fftgraph.dll" => {
-                if !self.loaded_plugins.contains("fftgraph.dll") {
-                    vm.bind_global(NativeDomain::Global.tag())
-                        .method("drawFFTGraph", "drawFFTGraph")?;
-                    self.loaded_plugins.insert("fftgraph.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "getsample.dll" => {
-                if !self.loaded_plugins.contains("getsample.dll") {
-                    get_sample::register(vm)?;
-                    self.loaded_plugins.insert("getsample.dll".into());
-                }
-                Ok(Value::Void)
-            }
-            "ktsndopt.dll" => {
-                if !self.loaded_plugins.contains("ktsndopt.dll") {
-                    vm.bind_global(NativeDomain::Global.tag()).methods(&[
-                        "ktSndOptDlg_Init",
-                        "ktSndOptDlg_GetState",
-                        "ktSndOptDlg_Final",
-                    ])?;
-                    self.loaded_plugins.insert("ktsndopt.dll".into());
                 }
                 Ok(Value::Void)
             }

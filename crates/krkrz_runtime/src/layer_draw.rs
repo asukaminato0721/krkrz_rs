@@ -18,11 +18,27 @@ struct Interface {
     classes: BTreeMap<String, Exports>,
     layer: Exports,
 }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum GdiClass {
+    PointF,
+    RectF,
+    Matrix,
+}
+impl GdiClass {
+    fn parse(kind: &str) -> Option<Self> {
+        match kind {
+            "PointF" => Some(Self::PointF),
+            "RectF" => Some(Self::RectF),
+            "Matrix" => Some(Self::Matrix),
+            _ => None,
+        }
+    }
+}
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) link_name: String,
     classes: BTreeMap<String, Value>,
-    objects: BTreeMap<(usize, String), Geometry>,
+    objects: BTreeMap<(usize, GdiClass), Geometry>,
 }
 #[derive(Clone)]
 enum Geometry {
@@ -42,10 +58,7 @@ fn number(v: &Value) -> Result<f32> {
     Ok(n)
 }
 fn id(v: &Value) -> Result<usize> {
-    match v {
-        Value::Object(r) => r.object().context("GdiPlus requires a non-null context"),
-        _ => bail!("GdiPlus requires an object context"),
-    }
+    crate::native_id(v, "GdiPlus")
 }
 pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
     let exports: Interface = serde_json::from_str(include_str!("../data/layer_draw.json"))?;
@@ -119,28 +132,28 @@ pub(crate) fn register(vm: &mut Vm, link_name: &str) -> Result<State> {
     Ok(state)
 }
 impl Services {
-    fn geometry(&self, id: usize, kind: &str) -> Result<&Geometry> {
+    fn geometry(&self, id: usize, class: GdiClass) -> Result<&Geometry> {
         self.layer_draw
             .objects
-            .get(&(id, kind.into()))
+            .get(&(id, class))
             .context("context has no matching GdiPlus native instance")
     }
     fn converted<const N: usize>(
         &mut self,
         vm: &mut Vm,
         v: &Value,
-        kind: &str,
+        class: GdiClass,
         fields: [&str; N],
         budget: &mut u64,
     ) -> Result<[f32; N]> {
-        if kind == "Matrix" && !matches!(v, Value::Object(r) if r.object().is_some()) {
+        if class == GdiClass::Matrix && !matches!(v, Value::Object(r) if r.object().is_some()) {
             bail!("GdiPlus matrix conversion requires a non-null object");
         }
         if matches!(v, Value::Object(r) if r.object().is_none()) {
             bail!("GdiPlus cannot convert a null object to geometry");
         }
         if let Ok(id) = id(v) {
-            if let Ok(object) = self.geometry(id, kind) {
+            if let Ok(object) = self.geometry(id, class) {
                 let matrix;
                 let data: &[f32] = match object {
                     Geometry::Point(p) => p,
@@ -205,9 +218,27 @@ impl Services {
             );
             // The native converter passes a temporary RectF for the output:
             // its changed coordinates are not copied back into the TJS object.
-            self.converted(vm, &args[0], "RectF", ["x", "y", "width", "height"], budget)?;
-            let a = self.converted(vm, &args[1], "RectF", ["x", "y", "width", "height"], budget)?;
-            let b = self.converted(vm, &args[2], "RectF", ["x", "y", "width", "height"], budget)?;
+            self.converted(
+                vm,
+                &args[0],
+                GdiClass::RectF,
+                ["x", "y", "width", "height"],
+                budget,
+            )?;
+            let a = self.converted(
+                vm,
+                &args[1],
+                GdiClass::RectF,
+                ["x", "y", "width", "height"],
+                budget,
+            )?;
+            let b = self.converted(
+                vm,
+                &args[2],
+                GdiClass::RectF,
+                ["x", "y", "width", "height"],
+                budget,
+            )?;
             return Ok(Value::Integer(
                 ((a[0] + a[2]).max(b[0] + b[2]) > a[0].min(b[0])
                     && (a[1] + a[3]).max(b[1] + b[3]) > a[1].min(b[1]))
@@ -215,25 +246,28 @@ impl Services {
             ));
         }
         let id = id(context)?;
+        let Some(class) = GdiClass::parse(kind) else {
+            if op == "@invalidate" {
+                return Ok(Value::Void);
+            }
+            return Err(unsupported(format!(
+                "GdiPlus.{kind} construction is not implemented"
+            )));
+        };
         if op == "@invalidate" {
-            self.layer_draw.objects.remove(&(id, kind.into()));
+            self.layer_draw.objects.remove(&(id, class));
             return Ok(Value::Void);
         }
         if op == "@initialize" {
-            let value = match kind {
-                "PointF" => Geometry::Point([0.; 2]),
-                "RectF" => Geometry::Rect([0.; 4]),
-                "Matrix" => Geometry::Matrix(Transform::identity(), 0),
-                _ => {
-                    return Err(unsupported(format!(
-                        "GdiPlus.{kind} construction is not implemented"
-                    )));
-                }
+            let value = match class {
+                GdiClass::PointF => Geometry::Point([0.; 2]),
+                GdiClass::RectF => Geometry::Rect([0.; 4]),
+                GdiClass::Matrix => Geometry::Matrix(Transform::identity(), 0),
             };
-            self.layer_draw.objects.insert((id, kind.into()), value);
+            self.layer_draw.objects.insert((id, class), value);
             return Ok(Value::Void);
         }
-        let mut object = self.geometry(id, kind)?.clone();
+        let mut object = self.geometry(id, class)?.clone();
         let arg = |i| {
             args.get(i)
                 .with_context(|| format!("GdiPlus.{kind}.{op} argument {} is required", i + 1))
@@ -249,8 +283,9 @@ impl Services {
                 "set:x" => p[0] = number(arg(0)?)?,
                 "set:y" => p[1] = number(arg(0)?)?,
                 "Equals" => {
-                    let other = self.converted(vm, arg(0)?, "PointF", ["x", "y"], budget)?;
-                    let Geometry::Point(current) = self.geometry(id, kind)? else {
+                    let other =
+                        self.converted(vm, arg(0)?, GdiClass::PointF, ["x", "y"], budget)?;
+                    let Geometry::Point(current) = self.geometry(id, class)? else {
                         unreachable!()
                     };
                     result = Value::Integer((*current == other).into());
@@ -284,11 +319,11 @@ impl Services {
                     let other = self.converted(
                         vm,
                         arg(0)?,
-                        "RectF",
+                        GdiClass::RectF,
                         ["x", "y", "width", "height"],
                         budget,
                     )?;
-                    let Geometry::Rect(current) = self.geometry(id, kind)? else {
+                    let Geometry::Rect(current) = self.geometry(id, class)? else {
                         unreachable!()
                     };
                     result = Value::Integer((*current == other).into());
@@ -298,11 +333,11 @@ impl Services {
                     let b = self.converted(
                         vm,
                         arg(0)?,
-                        "RectF",
+                        GdiClass::RectF,
                         ["x", "y", "width", "height"],
                         budget,
                     )?;
-                    let Geometry::Rect(r) = self.geometry(id, kind)? else {
+                    let Geometry::Rect(r) = self.geometry(id, class)? else {
                         unreachable!()
                     };
                     result = Value::Integer(
@@ -321,9 +356,9 @@ impl Services {
                     let p = if op == "Inflate" {
                         [number(arg(0)?)?, number(arg(1)?)?]
                     } else {
-                        self.converted(vm, arg(0)?, "PointF", ["x", "y"], budget)?
+                        self.converted(vm, arg(0)?, GdiClass::PointF, ["x", "y"], budget)?
                     };
-                    let Geometry::Rect(current) = self.geometry(id, kind)? else {
+                    let Geometry::Rect(current) = self.geometry(id, class)? else {
                         unreachable!()
                     };
                     *r = *current;
@@ -369,11 +404,11 @@ impl Services {
                         let other = self.converted(
                             vm,
                             arg(0)?,
-                            "Matrix",
+                            GdiClass::Matrix,
                             ["m11", "m12", "m21", "m22", "dx", "dy"],
                             budget,
                         )?;
-                        let Geometry::Matrix(current, _) = self.geometry(id, kind)? else {
+                        let Geometry::Matrix(current, _) = self.geometry(id, class)? else {
                             unreachable!()
                         };
                         result = Value::Integer((*current == transform(other)).into());
@@ -415,7 +450,7 @@ impl Services {
                                 transform(self.converted(
                                     vm,
                                     arg(0)?,
-                                    "Matrix",
+                                    GdiClass::Matrix,
                                     ["m11", "m12", "m21", "m22", "dx", "dy"],
                                     budget,
                                 )?),
@@ -436,15 +471,20 @@ impl Services {
                             _ => {
                                 let angle = number(arg(0)?)?;
                                 if op == "RotateAt" {
-                                    let [x, y] =
-                                        self.converted(vm, arg(1)?, "PointF", ["x", "y"], budget)?;
+                                    let [x, y] = self.converted(
+                                        vm,
+                                        arg(1)?,
+                                        GdiClass::PointF,
+                                        ["x", "y"],
+                                        budget,
+                                    )?;
                                     (Transform::from_rotate_at(angle, x, y), arg(2)?.integer()?)
                                 } else {
                                     (Transform::from_rotate(angle), arg(1)?.integer()?)
                                 }
                             }
                         };
-                        let Geometry::Matrix(current, current_status) = self.geometry(id, kind)?
+                        let Geometry::Matrix(current, current_status) = self.geometry(id, class)?
                         else {
                             unreachable!()
                         };
@@ -473,11 +513,11 @@ impl Services {
         }
         // A conversion can run script accessors which invalidate the receiver.
         ensure!(
-            self.layer_draw.objects.contains_key(&(id, kind.into())),
+            self.layer_draw.objects.contains_key(&(id, class)),
             "GdiPlus receiver was invalidated during conversion"
         );
         if !matches!(op, "Equals" | "IntersectsWith" | "finalize") {
-            self.layer_draw.objects.insert((id, kind.into()), object);
+            self.layer_draw.objects.insert((id, class), object);
         }
         Ok(result)
     }

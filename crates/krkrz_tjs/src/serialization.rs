@@ -223,38 +223,11 @@ impl Writer<'_> {
     fn text(&mut self, text: &str) {
         self.units.extend(text.encode_utf16());
     }
-    fn quote(&mut self, units: &[u16], escaped: bool) {
-        self.text("\"");
-        let mut hex = false;
-        for &unit in units.iter().take_while(|unit| **unit != 0) {
-            let escape = match unit {
-                34 => Some("\\\""),
-                92 => Some("\\\\"),
-                7 if escaped => Some("\\a"),
-                8 if escaped => Some("\\b"),
-                12 if escaped => Some("\\f"),
-                10 if escaped => Some("\\n"),
-                13 if escaped => Some("\\r"),
-                9 if escaped => Some("\\t"),
-                11 if escaped => Some("\\v"),
-                39 if escaped => Some("\\'"),
-                _ => None,
-            };
-            if let Some(escape) = escape {
-                self.text(escape);
-                hex = false;
-            } else if escaped
-                && (unit < 32
-                    || hex && char::from_u32(unit.into()).is_some_and(|v| v.is_ascii_hexdigit()))
-            {
-                self.text(&format!("\\x{unit:02x}"));
-                hex = true;
-            } else {
-                self.units.push(unit);
-                hex = false;
-            }
-        }
-        self.text("\"");
+    fn quote(&mut self, units: &[u16], escaped: bool) -> Result<()> {
+        self.units.push(b'"' as u16);
+        crate::string_escape::escape_into(units, escaped, &mut self.units, None)?;
+        self.units.push(b'"' as u16);
+        Ok(())
     }
     fn value(&mut self, vm: &mut Vm, value: &Value, indent: usize) -> Result<()> {
         self.charge()?;
@@ -283,19 +256,22 @@ impl Writer<'_> {
                 };
                 self.text(&format!("{hex} /* {text} */"));
             }
-            Value::String(units) => self.quote(units, self.core),
+            Value::String(units) => self.quote(units, self.core)?,
             Value::Octet(bytes) => {
+                const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+                const LOWER: &[u8; 16] = b"0123456789abcdef";
+                let digits = if self.core { UPPER } else { LOWER };
                 self.text("<% ");
-                for (i, byte) in bytes.iter().enumerate() {
+                for (i, &byte) in bytes.iter().enumerate() {
                     self.charge()?;
                     if self.core && i > 0 {
-                        self.text(" ");
+                        self.units.push(b' ' as u16);
                     }
-                    self.text(&if self.core {
-                        format!("{byte:02X}")
-                    } else {
-                        format!("{byte:02x} ")
-                    });
+                    self.units.push(digits[(byte >> 4) as usize] as u16);
+                    self.units.push(digits[(byte & 15) as usize] as u16);
+                    if !self.core {
+                        self.units.push(b' ' as u16);
+                    }
                 }
                 self.text(if self.core { " %>" } else { "%>" });
             }
@@ -379,10 +355,10 @@ impl Writer<'_> {
                 }
             }
             if self.core {
-                self.text(&" ".repeat(indent + 1));
+                self.units.resize(self.units.len() + indent + 1, b' ' as u16);
             }
             if let Some(key) = key {
-                self.quote(key, self.core);
+                self.quote(key, self.core)?;
                 self.text(if self.core { " => " } else { "=>" });
             }
             self.value(vm, value, indent + 1)?;
@@ -391,7 +367,7 @@ impl Writer<'_> {
             if !entries.is_empty() {
                 self.text(self.newline);
             }
-            self.text(&" ".repeat(indent));
+            self.units.resize(self.units.len() + indent, b' ' as u16);
         }
         self.text("]");
         self.stack.pop();
@@ -413,7 +389,7 @@ impl Writer<'_> {
                         self.text(",");
                         self.text(self.newline);
                     }
-                    self.quote(key, false);
+                    self.quote(key, false)?;
                     self.text("=>");
                     self.readonly(vm, value, indent + 1)?;
                 }

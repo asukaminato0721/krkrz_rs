@@ -1,7 +1,7 @@
 //! MenuItem model, following krkrz/menu (W.Dee and contributors, Kirikiri license).
 //! Native presentation and popup tracking are separate from the shared model.
 use crate::Services;
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use krkrz_assets::media::Image;
 use krkrz_tjs::{Value, Vm, unsupported};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -80,30 +80,39 @@ impl Default for Item {
         }
     }
 }
+impl crate::NativeClass for Item {
+    const CLASS: &'static str = "MenuItem";
+    fn constructed(&self) -> bool {
+        self.constructed
+    }
+}
 #[derive(Default)]
 pub(crate) struct State {
     pub(crate) links: BTreeSet<String>,
-    items: BTreeMap<usize, Item>,
+    items: crate::NativeStore<Item>,
     roots: BTreeMap<usize, Value>,
     root_class: Option<Value>,
     text_to_key: Option<Value>,
     key_to_text: Option<Value>,
     pub(crate) pending: VecDeque<usize>,
 }
+define_native_props!(menu_props for Item {
+    fields {
+        enabled,
+        visible,
+    }
+    custom {
+        caption: get(i) i.caption.clone(), set(i, v) i.caption = v.unary("string")?;
+        parent: get(i) i.parent.map_or(Value::NULL, Value::bound_object);
+        window: get(i) i.window.clone();
+    }
+});
+
 fn id(value: &Value) -> Result<usize> {
-    let Value::Object(r) = value else {
-        bail!("MenuItem requires an object context");
-    };
-    r.object().context("MenuItem requires a non-null context")
-}
-fn bound(id: usize) -> Value {
-    Value::bound_object(id)
+    crate::native_id(value, "MenuItem")
 }
 fn charge(budget: &mut u64) -> Result<()> {
-    *budget = budget
-        .checked_sub(1)
-        .ok_or_else(|| unsupported("MenuItem execution budget exceeded"))?;
-    Ok(())
+    crate::charge_budget(budget, 1, "MenuItem")
 }
 fn class(vm: &mut Vm) -> Result<Value> {
     let mut binding = vm.new_class(
@@ -123,10 +132,9 @@ fn class(vm: &mut Vm) -> Result<Value> {
             "onClick",
             "fireClick",
         ])?
-        .rw_properties(&[
-            "caption", "checked", "enabled", "group", "radio", "shortcut", "visible", "index",
-        ])?
-        .ro_properties(&["parent", "children", "root", "window", "HMENU"])?;
+        .rw_properties(&["checked", "group", "radio", "shortcut", "index"])?
+        .ro_properties(&["children", "root", "HMENU"])?;
+    menu_props::register(&mut binding)?;
     for key in ["textToKeycode", "keycodeToText"] {
         binding.static_property(key, Some(&format!("get:{key}")), None)?;
     }
@@ -222,12 +230,7 @@ impl State {
         self.items.contains_key(&id)
     }
     fn item(&self, id: usize) -> Result<&Item> {
-        let item = self
-            .items
-            .get(&id)
-            .context("context has no MenuItem native instance")?;
-        ensure!(item.constructed, "MenuItem constructor has not run");
-        Ok(item)
+        self.items.require_ready(id)
     }
     fn index(&self, id: usize) -> i64 {
         self.items
@@ -481,11 +484,18 @@ impl Services {
     pub(crate) fn menu_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         operation: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
+        if op_id != 0 {
+            let id = id(context)?;
+            if let Some(value) = self.menus.items.dispatch_props(id, op_id, args, menu_props::dispatch)? {
+                return Ok(value);
+            }
+        }
         if operation == "get:textToKeycode" {
             return Ok(self.menus.text_to_key.clone().unwrap());
         }
@@ -585,7 +595,7 @@ impl Services {
                     constructed: true,
                     action_owner: owner,
                     window: if root.is_some() {
-                        bound(window_id.unwrap())
+                        Value::bound_object(window_id.unwrap())
                     } else {
                         Value::NULL
                     },
@@ -604,16 +614,11 @@ impl Services {
         let item = self.menus.item(id)?;
         match operation {
             "finalize" => return Ok(Value::Void),
-            "get:caption" => return Ok(item.caption.clone()),
             "get:checked" => return Ok(Value::Integer(item.checked.into())),
-            "get:enabled" => return Ok(Value::Integer(item.enabled.into())),
-            "get:visible" => return Ok(Value::Integer(item.visible.into())),
             "get:radio" => return Ok(Value::Integer(item.radio.into())),
             "get:group" => return Ok(Value::Integer(item.group.into())),
             "get:index" => return Ok(Value::Integer(self.menus.index(id))),
-            "get:parent" => return Ok(item.parent.map_or(Value::NULL, bound)),
-            "get:window" => return Ok(item.window.clone()),
-            "get:root" => return Ok(bound(self.menus.root(id, budget)?)),
+            "get:root" => return Ok(Value::bound_object(self.menus.root(id, budget)?)),
             "get:shortcut" => return self.menu_shortcut_text(vm, item.shortcut, budget),
             "get:children" => {
                 let array = match item.array.clone() {
@@ -627,7 +632,11 @@ impl Services {
                     vm.clear_array(&array)?;
                     for (index, child) in children.iter().enumerate() {
                         charge(budget)?;
-                        vm.set_member(&array, &Value::Integer(index as i64), bound(*child))?;
+                        vm.set_member(
+                            &array,
+                            &Value::Integer(index as i64),
+                            Value::bound_object(*child),
+                        )?;
                     }
                 }
                 let item = self.menus.items.get_mut(&id).unwrap();
@@ -635,11 +644,6 @@ impl Services {
                 item.array_dirty = false;
                 return Ok(array);
             }
-            "set:caption" => {
-                self.menus.items.get_mut(&id).unwrap().caption = arg(0)?.unary("string")?
-            }
-            "set:enabled" => self.menus.items.get_mut(&id).unwrap().enabled = arg(0)?.truth()?,
-            "set:visible" => self.menus.items.get_mut(&id).unwrap().visible = arg(0)?.truth()?,
             "set:checked" => {
                 let checked = arg(0)?.truth()?;
                 if checked && item.radio {
@@ -740,22 +744,8 @@ impl Services {
             }
             "onClick" => {
                 let owner = item.action_owner.clone();
-                if owner != Value::NULL {
-                    let action = vm.get_property(
-                        &owner,
-                        &Value::string("action"),
-                        true,
-                        false,
-                        self,
-                        budget,
-                    )?;
-                    if !matches!(action, Value::Void) {
-                        let event = vm.new_dictionary()?;
-                        vm.set_member(&event, &Value::string("type"), Value::string("onClick"))?;
-                        vm.set_member(&event, &Value::string("target"), bound(id))?;
-                        return vm.call_function(&action, &owner, &[event], self, budget);
-                    }
-                }
+                return self
+                    .dispatch_action_event(vm, &owner, None, "onClick", id, &[], true, budget);
             }
             "fireClick" => {
                 let mut ancestor = Some(id);

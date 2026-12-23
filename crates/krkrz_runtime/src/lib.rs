@@ -1,12 +1,316 @@
 //! Shared deterministic session services. Presentation and full Kirikiri objects remain unimplemented.
+
+/// Extract a non-null native object id from a host call context.
+pub(crate) fn native_id(context: &Value, class: &str) -> Result<usize> {
+    let Value::Object(r) = context else {
+        anyhow::bail!("{class} requires an object context");
+    };
+    r.object()
+        .with_context(|| format!("{class} requires a non-null context"))
+}
+
+/// Compile-time metadata and lifecycle contract for a native TJS class instance.
+pub trait NativeClass {
+    const CLASS: &'static str;
+    fn constructed(&self) -> bool {
+        true
+    }
+    fn gc_trace(&self, _out: &mut Vec<Value>) {}
+}
+
+/// Type-safe store of native TJS instances keyed by object id, enforcing consistent
+/// `@initialize`, `@invalidate`, lookup, construction, and GC-trace invariants.
+pub struct NativeStore<T>(BTreeMap<usize, T>);
+
+impl<T> Default for NativeStore<T> {
+    fn default() -> Self {
+        Self(BTreeMap::new())
+    }
+}
+impl<T> std::ops::Deref for NativeStore<T> {
+    type Target = BTreeMap<usize, T>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl<T> std::ops::DerefMut for NativeStore<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl<'a, T> IntoIterator for &'a NativeStore<T> {
+    type Item = (&'a usize, &'a T);
+    type IntoIter = std::collections::btree_map::Iter<'a, usize, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+impl<'a, T> IntoIterator for &'a mut NativeStore<T> {
+    type Item = (&'a usize, &'a mut T);
+    type IntoIter = std::collections::btree_map::IterMut<'a, usize, T>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter_mut()
+    }
+}
+
+#[allow(dead_code)]
+impl<T: NativeClass> NativeStore<T> {
+    #[inline]
+    pub(crate) fn id(context: &Value) -> Result<usize> {
+        native_id(context, T::CLASS)
+    }
+    #[inline]
+    pub(crate) fn require(&self, id: usize) -> Result<&T> {
+        self.0
+            .get(&id)
+            .with_context(|| format!("context has no {} native instance", T::CLASS))
+    }
+    #[inline]
+    pub(crate) fn require_mut(&mut self, id: usize) -> Result<&mut T> {
+        self.0
+            .get_mut(&id)
+            .with_context(|| format!("context has no {} native instance", T::CLASS))
+    }
+    #[inline]
+    pub(crate) fn require_ready(&self, id: usize) -> Result<&T> {
+        let item = self.require(id)?;
+        ensure!(item.constructed(), "{} constructor has not run", T::CLASS);
+        Ok(item)
+    }
+    #[inline]
+    pub(crate) fn require_ready_mut(&mut self, id: usize) -> Result<&mut T> {
+        let item = self.require_mut(id)?;
+        ensure!(item.constructed(), "{} constructor has not run", T::CLASS);
+        Ok(item)
+    }
+    #[inline]
+    pub(crate) fn lifecycle(&mut self, id: usize, op: &str) -> Option<Value>
+    where
+        T: Default,
+    {
+        match op {
+            "@initialize" => {
+                self.0.entry(id).or_default();
+                Some(Value::Void)
+            }
+            "@invalidate" => {
+                self.0.remove(&id);
+                Some(Value::Void)
+            }
+            _ => None,
+        }
+    }
+    #[inline]
+    pub(crate) fn dispatch_props(
+        &mut self,
+        id: usize,
+        op_id: u16,
+        args: &[Value],
+        dispatch: impl FnOnce(&mut T, u16, &[Value]) -> Result<Option<Value>>,
+    ) -> Result<Option<Value>> {
+        if op_id == 0 {
+            return Ok(None);
+        }
+        dispatch(self.require_ready_mut(id)?, op_id, args)
+    }
+    #[inline]
+    pub(crate) fn trace(&self, id: usize, out: &mut Vec<Value>) {
+        if let Some(item) = self.0.get(&id) {
+            item.gc_trace(out);
+        }
+    }
+}
+
+/// Deduct `amount` from the shared deterministic VM execution budget.
+#[inline]
+pub(crate) fn charge_budget(budget: &mut u64, amount: u64, label: &str) -> Result<()> {
+    *budget = budget
+        .checked_sub(amount)
+        .ok_or_else(|| unsupported(format!("{label} execution budget exceeded")))?;
+    Ok(())
+}
+
+/// Typed argument extractor for native host operations.
+#[derive(Clone, Copy)]
+pub(crate) struct CallArgs<'a> {
+    args: &'a [Value],
+    op: &'a str,
+}
+
+#[allow(dead_code)]
+impl<'a> CallArgs<'a> {
+    #[inline]
+    pub(crate) fn new(args: &'a [Value], op: &'a str) -> Self {
+        Self { args, op }
+    }
+    #[inline]
+    pub(crate) fn get(&self, index: usize) -> Result<&'a Value> {
+        self.args
+            .get(index)
+            .with_context(|| format!("{}: missing argument {index}", self.op))
+    }
+    #[inline]
+    pub(crate) fn int(&self, index: usize) -> Result<i32> {
+        Ok(self.get(index)?.integer()? as i32)
+    }
+    #[inline]
+    pub(crate) fn opt_int(&self, index: usize, default: i32) -> Result<i32> {
+        match self.args.get(index) {
+            None | Some(Value::Void) => Ok(default),
+            Some(v) => Ok(v.integer()? as i32),
+        }
+    }
+    #[inline]
+    pub(crate) fn truth(&self, index: usize) -> Result<bool> {
+        self.get(index)?.truth()
+    }
+    #[inline]
+    pub(crate) fn real(&self, index: usize) -> Result<f64> {
+        self.get(index)?.real()
+    }
+    #[inline]
+    pub(crate) fn text(&self, index: usize) -> Result<String> {
+        Ok(self.get(index)?.text())
+    }
+}
+
+/// Bidirectional TJS conversion for plain native struct fields.
+pub(crate) trait NativePropCodec: Sized {
+    fn to_tjs(&self) -> Value;
+    fn from_tjs(value: &Value) -> Result<Self>;
+}
+impl NativePropCodec for i32 {
+    fn to_tjs(&self) -> Value { Value::Integer((*self).into()) }
+    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.integer()? as i32) }
+}
+impl NativePropCodec for i64 {
+    fn to_tjs(&self) -> Value { Value::Integer(*self) }
+    fn from_tjs(v: &Value) -> Result<Self> { v.integer() }
+}
+impl NativePropCodec for bool {
+    fn to_tjs(&self) -> Value { Value::Integer(i64::from(*self)) }
+    fn from_tjs(v: &Value) -> Result<Self> { v.truth() }
+}
+impl NativePropCodec for String {
+    fn to_tjs(&self) -> Value { Value::string(self) }
+    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.text()) }
+}
+impl NativePropCodec for f32 {
+    fn to_tjs(&self) -> Value { Value::Real((*self).into()) }
+    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.real()? as f32) }
+}
+impl NativePropCodec for f64 {
+    fn to_tjs(&self) -> Value { Value::Real(*self) }
+    fn from_tjs(v: &Value) -> Result<Self> { v.real() }
+}
+
+/// Single-source-of-truth declaration for native object properties.
+/// Generates both `NativeBinding::tagged_property` registration and an O(1)
+/// dense `u16` `op_id` jump table (plain fields via `NativePropCodec`, plus custom hooks).
+macro_rules! define_native_props {
+    (
+        $mod_name:ident for $ty:ty $(, with ($ctx:ident : $ctx_ty:ty))? {
+            $(fields { $( $f_id:ident $(=> $field:ident $([$idx:literal])?)? ),* $(,)? })?
+            $(custom {
+                $(
+                    $c_id:ident $(($c_name:literal))? :
+                        get($get_self:ident) $get_body:expr
+                        $(, set($set_self:ident, $val:ident) $set_body:expr)?;
+                )*
+            })?
+        }
+    ) => {
+        pub(crate) mod $mod_name {
+            use super::*;
+            #[allow(unused_imports)]
+            use crate::NativePropCodec as _;
+
+            #[repr(u16)]
+            #[allow(non_camel_case_types)]
+            enum PropId {
+                $($($f_id,)*)?
+                $($($c_id,)*)?
+            }
+
+            #[allow(non_upper_case_globals, dead_code)]
+            pub(crate) mod get_id {
+                $($(pub const $f_id: u16 = (super::PropId::$f_id as u16) * 2 + 1;)*)?
+                $($(pub const $c_id: u16 = (super::PropId::$c_id as u16) * 2 + 1;)*)?
+            }
+
+            #[allow(non_upper_case_globals, dead_code)]
+            pub(crate) mod set_id {
+                $($(pub const $f_id: u16 = (super::PropId::$f_id as u16) * 2 + 2;)*)?
+                $($(pub const $c_id: u16 = (super::PropId::$c_id as u16) * 2 + 2;)*)?
+            }
+
+            pub(crate) fn register(binding: &mut krkrz_tjs::NativeBinding<'_>) -> Result<()> {
+                $($(
+                    binding.tagged_property(stringify!($f_id), Some(get_id::$f_id), Some(set_id::$f_id))?;
+                )*)?
+                $($(
+                    let name = define_native_props!(@name $c_id $(, $c_name)?);
+                    let set_op = define_native_props!(@opt_set set_id::$c_id $(, $set_body)?);
+                    binding.tagged_property(name, Some(get_id::$c_id), set_op)?;
+                )*)?
+                Ok(())
+            }
+
+            pub(super) fn dispatch(
+                target: &mut $ty,
+                op_id: u16,
+                $($ctx: $ctx_ty,)?
+                args: &[Value],
+            ) -> Result<Option<Value>> {
+                match op_id {
+                    $($(
+                        get_id::$f_id => Ok(Some(define_native_props!(@get_field target, $f_id $(, $field $(, $idx)?)?))),
+                        set_id::$f_id => {
+                            let v = args.first().with_context(|| concat!(stringify!($f_id), ": missing argument 0"))?;
+                            define_native_props!(@set_field target, v, $f_id $(, $field $(, $idx)?)?);
+                            Ok(Some(Value::Void))
+                        }
+                    )*)?
+                    $($(
+                        get_id::$c_id => {
+                            let $get_self = &*target;
+                            let v: Value = $get_body;
+                            Ok(Some(v))
+                        }
+                        $(
+                            set_id::$c_id => {
+                                let $set_self = target;
+                                let $val = args.first().with_context(|| {
+                                    concat!(stringify!($c_id), ": missing argument 0")
+                                })?;
+                                let (): () = $set_body;
+                                Ok(Some(Value::Void))
+                            }
+                        )?
+                    )*)?
+                    _ => Ok(None),
+                }
+            }
+        }
+    };
+    (@name $id:ident) => { stringify!($id) };
+    (@name $id:ident, $lit:literal) => { $lit };
+    (@opt_set $id:expr) => { None };
+    (@opt_set $id:expr, $e:expr) => { Some($id) };
+    (@get_field $t:ident, $id:ident) => { crate::NativePropCodec::to_tjs(&$t.$id) };
+    (@get_field $t:ident, $id:ident, $f:ident) => { crate::NativePropCodec::to_tjs(&$t.$f) };
+    (@get_field $t:ident, $id:ident, $f:ident, $i:literal) => { crate::NativePropCodec::to_tjs(&$t.$f[$i]) };
+    (@set_field $t:ident, $v:ident, $id:ident) => { $t.$id = crate::NativePropCodec::from_tjs($v)?; };
+    (@set_field $t:ident, $v:ident, $id:ident, $f:ident) => { $t.$f = crate::NativePropCodec::from_tjs($v)?; };
+    (@set_field $t:ident, $v:ident, $id:ident, $f:ident, $i:literal) => { $t.$f[$i] = crate::NativePropCodec::from_tjs($v)?; };
+}
+
 mod alpha_movie;
 mod app_lock;
 mod async_trigger;
 pub mod audio;
 mod audio_mixer;
-pub mod compositor;
 mod continuous;
-pub mod coroutine;
 mod csv;
 mod cursor;
 pub mod dialog;
@@ -58,78 +362,39 @@ use std::{
 };
 pub use window_ex::SystemMenuItem;
 
-/// Exhaustive native host domain tag for O(1) method dispatch and targeted GC tracing.
-#[repr(u32)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeDomain {
-    Global = 1,
-    Debug = 2,
-    Console = 3,
-    System = 4,
-    Scripts = 5,
-    Storages = 6,
-    Plugins = 7,
-    Window = 8,
-    Layer = 9,
-    Font = 10,
-    Timer = 11,
-    AsyncTrigger = 12,
-    KagParser = 13,
-    WaveSoundBuffer = 14,
-    WaveFlags = 15,
-    PhaseVocoder = 16,
-    VideoOverlay = 17,
-    BasicDrawDevice = 18,
-    MenuItem = 19,
-    WindowEx = 20,
-    AlphaMovie = 21,
-    GdiPlus = 22,
-    TextRenderBase = 23,
-    Dialog = 24,
-    PsbFile = 25,
-    Motion = 26,
-    CsvParser = 27,
+macro_rules! native_domains {
+    ($($variant:ident = $id:literal),* $(,)?) => {
+        /// Exhaustive native host domain tag for O(1) method dispatch and targeted GC tracing.
+        #[repr(u8)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum NativeDomain {
+            $($variant = $id,)*
+        }
+
+        impl NativeDomain {
+            #[inline]
+            pub(crate) const fn tag(self) -> HostTag {
+                HostTag::pack(self as u8, 0)
+            }
+
+            #[inline]
+            pub(crate) fn from_tag(tag: HostTag) -> Option<Self> {
+                match tag.domain() {
+                    $($id => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
+        }
+    };
 }
 
-impl NativeDomain {
-    #[inline]
-    pub(crate) const fn tag(self) -> HostTag {
-        HostTag(self as u32)
-    }
-
-    #[inline]
-    pub(crate) fn from_tag(tag: HostTag) -> Option<Self> {
-        Some(match tag.0 {
-            1 => Self::Global,
-            2 => Self::Debug,
-            3 => Self::Console,
-            4 => Self::System,
-            5 => Self::Scripts,
-            6 => Self::Storages,
-            7 => Self::Plugins,
-            8 => Self::Window,
-            9 => Self::Layer,
-            10 => Self::Font,
-            11 => Self::Timer,
-            12 => Self::AsyncTrigger,
-            13 => Self::KagParser,
-            14 => Self::WaveSoundBuffer,
-            15 => Self::WaveFlags,
-            16 => Self::PhaseVocoder,
-            17 => Self::VideoOverlay,
-            18 => Self::BasicDrawDevice,
-            19 => Self::MenuItem,
-            20 => Self::WindowEx,
-            21 => Self::AlphaMovie,
-            22 => Self::GdiPlus,
-            23 => Self::TextRenderBase,
-            24 => Self::Dialog,
-            25 => Self::PsbFile,
-            26 => Self::Motion,
-            27 => Self::CsvParser,
-            _ => return None,
-        })
-    }
+native_domains! {
+    Global = 1, Debug = 2, Console = 3, System = 4, Scripts = 5, Storages = 6,
+    Plugins = 7, Window = 8, Layer = 9, Font = 10, Timer = 11, AsyncTrigger = 12,
+    KagParser = 13, WaveSoundBuffer = 14, WaveFlags = 15, PhaseVocoder = 16,
+    VideoOverlay = 17, BasicDrawDevice = 18, MenuItem = 19, WindowEx = 20,
+    AlphaMovie = 21, GdiPlus = 22, TextRenderBase = 23, Dialog = 24,
+    PsbFile = 25, Motion = 26, CsvParser = 27,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct TraceEvent {
@@ -150,7 +415,7 @@ pub struct Services {
     pub trace_enabled: bool,
     /// A synchronous script exit request. Hosts return this process status.
     pub exit_code: Option<i32>,
-    pub windows: BTreeMap<usize, window::WindowState>,
+    pub windows: NativeStore<window::WindowState>,
     main_window: Option<usize>,
     input_dispatch_depth: u32,
     draw_devices: draw_device::Devices,
@@ -167,24 +432,20 @@ pub struct Services {
     async_triggers: async_trigger::State,
     continuous_handlers: Vec<Option<Value>>,
     events: scheduler::EventQueue,
-    timers: BTreeMap<usize, timer::Timer>,
-    timer_tasks: coroutine::CoroutineScheduler<usize>,
-    layers: BTreeMap<usize, layer::Layer>,
-    transition_tasks: coroutine::CoroutineScheduler<usize>,
+    timers: NativeStore<timer::Timer>,
+    layers: NativeStore<layer::Layer>,
     layer_managers: BTreeMap<usize, layer::Manager>,
-    font_objects: BTreeMap<usize, font::Font>,
+    font_objects: NativeStore<font::Font>,
     cursors: cursor::Cursors,
-    kag_parsers: BTreeMap<usize, std::rc::Rc<std::cell::RefCell<kag_parser::Parser>>>,
-    csv_parsers: BTreeMap<usize, csv::Parser>,
-    sounds: BTreeMap<usize, sound::Sound>,
-    fade_tasks: coroutine::CoroutineScheduler<sound::FadeStep>,
+    kag_parsers: NativeStore<std::rc::Rc<std::cell::RefCell<kag_parser::Parser>>>,
+    csv_parsers: NativeStore<csv::Parser>,
+    sounds: NativeStore<sound::Sound>,
     wave_flags_class: Value,
-    wave_flags: BTreeMap<usize, Option<usize>>,
-    vocoders: BTreeMap<usize, phase_vocoder::Settings>,
-    videos: BTreeMap<usize, video_overlay::Video>,
-    video_tasks: coroutine::CoroutineScheduler<usize>,
-    psb_files: BTreeMap<usize, Option<psb_file::File>>,
-    text_renderers: BTreeMap<usize, text_render::Renderer>,
+    wave_flags: NativeStore<sound_flags::WaveFlags>,
+    vocoders: NativeStore<phase_vocoder::Settings>,
+    videos: NativeStore<video_overlay::Video>,
+    psb_files: NativeStore<Option<psb_file::File>>,
+    text_renderers: NativeStore<text_render::Renderer>,
     layer_draw: layer_draw::State,
     menus: menu::State,
     motion: motion::State,
@@ -192,7 +453,7 @@ pub struct Services {
     sound_options: Option<Vec<u8>>,
     window_ex: window_ex::State,
     modal_windows: window_modal::State,
-    alpha_movies: BTreeMap<usize, alpha_movie::Player>,
+    alpha_movies: NativeStore<alpha_movie::Player>,
     alpha_movie_links: BTreeSet<String>,
     sound_global_volume: i32,
     sound_focus_mode: i32,
@@ -203,26 +464,85 @@ pub struct Services {
     plugin_names: Vec<String>,
     depth: usize,
 }
+pub(crate) enum StorageLocation<'a> {
+    Selected(&'a Path),
+    Save(PathBuf),
+    Project,
+}
+
 impl Services {
-    fn read_storage(&mut self, name: &str) -> Result<Vec<u8>> {
+    pub(crate) fn locate_storage(&self, name: &str) -> StorageLocation<'_> {
         if let Some(path) = self.selected_file(name) {
-            ensure!(path.canonicalize()? == path, "selected file path changed");
-            ensure!(
-                path.metadata()?.len() <= 512 << 20,
-                "selected file exceeds size limit"
-            );
-            return Ok(std::fs::read(path)?);
+            return StorageLocation::Selected(path);
         }
         if let Ok(path) = save_storage::path(&self.storage.project, &self.save_dir, name)
             && path.is_file()
         {
-            ensure!(
-                path.metadata()?.len() <= 512 << 20,
-                "save resource exceeds size limit"
-            );
-            return Ok(std::fs::read(path)?);
+            return StorageLocation::Save(path);
         }
-        Ok(self.storage.read(name)?.to_vec())
+        StorageLocation::Project
+    }
+
+    pub(crate) fn dispatch_action_event(
+        &mut self,
+        vm: &mut Vm,
+        owner: &Value,
+        action_name: Option<&Value>,
+        event_type: &str,
+        target_id: usize,
+        extra: &[(&str, Value)],
+        use_property: bool,
+        budget: &mut u64,
+    ) -> Result<Value> {
+        if !matches!(owner, Value::Object(r) if r.object().is_some()) {
+            return Ok(Value::Void);
+        }
+        let callback = match action_name {
+            Some(Value::String(s)) if s.is_empty() => owner.clone(),
+            name => {
+                let key = name.cloned().unwrap_or_else(|| Value::string("action"));
+                if use_property {
+                    vm.get_property(owner, &key, true, false, self, budget)?
+                } else {
+                    vm.get_member(owner, &key, true)?
+                }
+            }
+        };
+        if matches!(callback, Value::Void) {
+            return Ok(Value::Void);
+        }
+        let event = vm.new_dictionary()?;
+        vm.set_member(&event, &Value::string("type"), Value::string(event_type))?;
+        vm.set_member(
+            &event,
+            &Value::string("target"),
+            Value::bound_object(target_id),
+        )?;
+        for (k, v) in extra {
+            vm.set_member(&event, &Value::string(k), v.clone())?;
+        }
+        vm.call_function(&callback, owner, &[event], self, budget)
+    }
+
+    fn read_storage(&mut self, name: &str) -> Result<Vec<u8>> {
+        match self.locate_storage(name) {
+            StorageLocation::Selected(path) => {
+                ensure!(path.canonicalize()? == path, "selected file path changed");
+                ensure!(
+                    path.metadata()?.len() <= 512 << 20,
+                    "selected file exceeds size limit"
+                );
+                Ok(std::fs::read(path)?)
+            }
+            StorageLocation::Save(path) => {
+                ensure!(
+                    path.metadata()?.len() <= 512 << 20,
+                    "save resource exceeds size limit"
+                );
+                Ok(std::fs::read(path)?)
+            }
+            StorageLocation::Project => Ok(self.storage.read(name)?.to_vec()),
+        }
     }
     fn script(
         &mut self,
@@ -273,49 +593,25 @@ impl Host for Services {
     fn gc_trace(&self, id: usize, tag: HostTag, edges: &mut Vec<Value>) {
         match NativeDomain::from_tag(tag) {
             Some(NativeDomain::Window) => {
-                if let Some(window) = self.windows.get(&id) {
-                    window.gc_trace(edges);
+                if self.windows.contains_key(&id) {
+                    self.windows.trace(id, edges);
                     self.layer_manager_gc_trace(id, edges);
                 }
                 self.window_ex.gc_trace(id, edges);
                 self.menus.gc_trace_window(id, edges);
             }
             Some(NativeDomain::Layer) => {
-                if let Some(layer) = self.layers.get(&id) {
-                    layer.gc_trace(edges);
+                if self.layers.contains_key(&id) {
+                    self.layers.trace(id, edges);
                     self.layer_shared_manager_gc_trace(id, edges);
                 }
             }
-            Some(NativeDomain::Timer) => {
-                if let Some(timer) = self.timers.get(&id) {
-                    timer.gc_trace(edges);
-                }
-            }
-            Some(NativeDomain::KagParser) => {
-                if let Some(parser) = self.kag_parsers.get(&id) {
-                    parser.borrow().gc_trace(edges);
-                }
-            }
-            Some(NativeDomain::WaveSoundBuffer) => {
-                if let Some(sound) = self.sounds.get(&id) {
-                    sound.gc_trace(edges);
-                }
-            }
-            Some(NativeDomain::VideoOverlay) => {
-                if let Some(video) = self.videos.get(&id) {
-                    video.gc_trace(edges);
-                }
-            }
-            Some(NativeDomain::TextRenderBase) => {
-                if let Some(renderer) = self.text_renderers.get(&id) {
-                    renderer.gc_trace(edges);
-                }
-            }
-            Some(NativeDomain::WaveFlags) => {
-                if let Some(Some(sound)) = self.wave_flags.get(&id) {
-                    edges.push(Value::object(*sound));
-                }
-            }
+            Some(NativeDomain::Timer) => self.timers.trace(id, edges),
+            Some(NativeDomain::KagParser) => self.kag_parsers.trace(id, edges),
+            Some(NativeDomain::WaveSoundBuffer) => self.sounds.trace(id, edges),
+            Some(NativeDomain::VideoOverlay) => self.videos.trace(id, edges),
+            Some(NativeDomain::TextRenderBase) => self.text_renderers.trace(id, edges),
+            Some(NativeDomain::WaveFlags) => self.wave_flags.trace(id, edges),
             Some(NativeDomain::AsyncTrigger) => self.async_triggers.gc_trace(id, edges),
             Some(NativeDomain::MenuItem) => self.menus.gc_trace_item(id, edges),
             Some(NativeDomain::Dialog) => self.dialogs.gc_trace(id, edges),
@@ -341,34 +637,39 @@ impl Host for Services {
             args,
             result_needed,
         } = call;
+        let op_id = tag.op();
         match NativeDomain::from_tag(tag) {
-            Some(NativeDomain::Layer) => self.layer_call(vm, name, context, args, budget),
-            Some(NativeDomain::Window) => self.window_call(vm, name, context, args, budget),
-            Some(NativeDomain::Font) => self.font_call(name, context, args, budget),
+            Some(NativeDomain::Layer) => self.layer_call(vm, op_id, name, context, args, budget),
+            Some(NativeDomain::Window) => self.window_call(vm, op_id, name, context, args, budget),
+            Some(NativeDomain::Font) => self.font_call(op_id, name, context, args, budget),
             Some(NativeDomain::Timer) => self.timer_call(vm, name, context, args, budget),
             Some(NativeDomain::AsyncTrigger) => self.async_call(vm, name, context, args, budget),
-            Some(NativeDomain::KagParser) => self.kag_call(vm, name, context, args, budget),
+            Some(NativeDomain::KagParser) => {
+                self.kag_call(vm, op_id, name, context, args, budget)
+            }
             Some(NativeDomain::WaveSoundBuffer) => {
-                if name == "getSample" {
+                if op_id == 0 && name == "getSample" {
                     self.sample_call(vm, name, context, args, budget, result_needed)
                 } else {
-                    self.sound_call(vm, name, context, args, budget)
+                    self.sound_call(vm, op_id, name, context, args, budget)
                 }
             }
             Some(NativeDomain::WaveFlags) => self.wave_flags_call(name, context, args),
-            Some(NativeDomain::PhaseVocoder) => self.vocoder_call(name, context, args),
+            Some(NativeDomain::PhaseVocoder) => self.vocoder_call(op_id, name, context, args),
             Some(NativeDomain::VideoOverlay) => self.video_call(vm, name, context, args, budget),
             Some(NativeDomain::BasicDrawDevice) => self.draw_device_call(name, context, args),
-            Some(NativeDomain::MenuItem) => self.menu_call(vm, name, context, args, budget),
+            Some(NativeDomain::MenuItem) => self.menu_call(vm, op_id, name, context, args, budget),
             Some(NativeDomain::WindowEx) => self.window_ex_call(vm, name, context, args, budget),
-            Some(NativeDomain::AlphaMovie) => self.alpha_movie_call(name, context, args, budget),
+            Some(NativeDomain::AlphaMovie) => {
+                self.alpha_movie_call(op_id, name, context, args, budget)
+            }
             Some(NativeDomain::GdiPlus) => self.layer_draw_call(vm, name, context, args, budget),
             Some(NativeDomain::TextRenderBase) => {
                 self.text_render_call(vm, name, context, args, budget)
             }
             Some(NativeDomain::Dialog) => self.dialog_call(vm, name, context, args, budget),
             Some(NativeDomain::PsbFile) => self.psb_call(vm, name, context, args, budget),
-            Some(NativeDomain::Motion) => self.motion_call(vm, name, context, args, budget),
+            Some(NativeDomain::Motion) => self.motion_call(vm, op_id, name, context, args, budget),
             Some(NativeDomain::CsvParser) => self.csv_call(vm, name, context, args, budget),
             Some(NativeDomain::System) => self.system_call(vm, name, args, budget),
             Some(NativeDomain::Scripts) => self.scripts_call(vm, name, args, result_needed, budget),
@@ -746,13 +1047,15 @@ impl Services {
                 self.storage.add_search_path(&arg(0)?.text())?;
                 Ok(Value::Void)
             }
-            "isExistentStorage" => Ok(Value::Integer(i64::from(
-                self.selected_file(&arg(0)?.text())
-                    .is_some_and(Path::is_file)
-                    || save_storage::path(&self.storage.project, &self.save_dir, &arg(0)?.text())
-                        .is_ok_and(|p| p.is_file())
-                    || self.storage.resolve(&arg(0)?.text()).is_ok(),
-            ))),
+            "isExistentStorage" => {
+                let name = arg(0)?.text();
+                let exists = match self.locate_storage(&name) {
+                    StorageLocation::Selected(path) => path.is_file(),
+                    StorageLocation::Save(_) => true,
+                    StorageLocation::Project => self.storage.resolve(&name).is_ok(),
+                };
+                Ok(Value::Integer(i64::from(exists)))
+            }
             "extractStorageName" | "extractStoragePath" | "extractStorageExt"
             | "chopStorageExt" => {
                 let path = arg(0)?.text().replace('\\', "/");
@@ -768,18 +1071,12 @@ impl Services {
             }
             "getPlacedPath" => {
                 let name = arg(0)?.text();
-                if let Some(path) = self.selected_file(&name) {
-                    return Ok(Value::string(&format!("file://.{}", path.display())));
-                }
-                if let Ok(path) = save_storage::path(&self.storage.project, &self.save_dir, &name)
-                    && path.is_file()
-                {
-                    return Ok(Value::string(&path.to_string_lossy()));
-                }
-                match self.storage.placed_path(&name) {
-                    Ok(path) => Ok(Value::string(&path)),
-                    Err(_) => Ok(Value::string("")),
-                }
+                let placed = match self.locate_storage(&name) {
+                    StorageLocation::Selected(path) => format!("file://.{}", path.display()),
+                    StorageLocation::Save(path) => path.to_string_lossy().into_owned(),
+                    StorageLocation::Project => self.storage.placed_path(&name).unwrap_or_default(),
+                };
+                Ok(Value::string(&placed))
             }
             "getFullPath" => Ok(Value::string(&self.storage.full_path(&arg(0)?.text())?)),
             "getLocalName" => Ok(Value::string(&self.storage.local_name(&arg(0)?.text())?)),
@@ -956,7 +1253,7 @@ impl Session {
                 messages: vec![],
                 trace_enabled: false,
                 exit_code: None,
-                windows: BTreeMap::new(),
+                windows: NativeStore::default(),
                 main_window: None,
                 input_dispatch_depth: 0,
                 draw_devices: draw_device::Devices::new(draw_device_class),
@@ -971,25 +1268,21 @@ impl Session {
                 async_triggers: async_trigger::State::default(),
                 continuous_handlers: Vec::new(),
                 events: scheduler::EventQueue::default(),
-                timers: BTreeMap::new(),
-                timer_tasks: coroutine::CoroutineScheduler::default(),
-                layers: BTreeMap::new(),
-                transition_tasks: coroutine::CoroutineScheduler::default(),
+                timers: NativeStore::default(),
+                layers: NativeStore::default(),
                 layer_managers: BTreeMap::new(),
-                font_objects: BTreeMap::new(),
+                font_objects: NativeStore::default(),
                 cursors: cursor::Cursors::default(),
-                kag_parsers: BTreeMap::new(),
+                kag_parsers: NativeStore::default(),
                 fonts: fonts::FontBook::with_system_fallback(),
-                csv_parsers: BTreeMap::new(),
-                sounds: BTreeMap::new(),
-                fade_tasks: coroutine::CoroutineScheduler::default(),
+                csv_parsers: NativeStore::default(),
+                sounds: NativeStore::default(),
                 wave_flags_class,
-                wave_flags: BTreeMap::new(),
-                vocoders: BTreeMap::new(),
-                videos: BTreeMap::new(),
-                video_tasks: coroutine::CoroutineScheduler::default(),
-                psb_files: BTreeMap::new(),
-                text_renderers: BTreeMap::new(),
+                wave_flags: NativeStore::default(),
+                vocoders: NativeStore::default(),
+                videos: NativeStore::default(),
+                psb_files: NativeStore::default(),
+                text_renderers: NativeStore::default(),
                 layer_draw: layer_draw::State::default(),
                 motion: motion::State::default(),
                 menus,
@@ -997,7 +1290,7 @@ impl Session {
                 sound_options: None,
                 window_ex: window_ex::State::default(),
                 modal_windows: window_modal::State::default(),
-                alpha_movies: BTreeMap::new(),
+                alpha_movies: NativeStore::default(),
                 alpha_movie_links: BTreeSet::new(),
                 sound_global_volume: 100_000,
                 sound_focus_mode: 0,

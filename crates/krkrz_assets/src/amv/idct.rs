@@ -1,32 +1,12 @@
 //! Integer IDCT from jpeg-decoder 0.3.2 (MIT), based on stb_image.
 #![allow(clippy::excessive_precision)]
 use core::num::Wrapping;
+// This is based on stb_image's 'stbi__idct_block'.
 pub fn dequantize_and_idct_block_8x8(
     coefficients: &[i16; 64],
-    quantization_table: &[u16; 64],
-    output_linestride: usize,
-    output: &mut [u8],
+    quantization_table: &[u8; 64],
+    output: &mut [u8; 64],
 ) {
-    let output = output.chunks_mut(output_linestride);
-    dequantize_and_idct_block_8x8_inner(coefficients, quantization_table, output)
-}
-
-// This is based on stb_image's 'stbi__idct_block'.
-fn dequantize_and_idct_block_8x8_inner<'a, I>(
-    coefficients: &[i16; 64],
-    quantization_table: &[u16; 64],
-    output: I,
-) where
-    I: IntoIterator<Item = &'a mut [u8]>,
-    I::IntoIter: ExactSizeIterator<Item = &'a mut [u8]>,
-{
-    let output = output.into_iter();
-    debug_assert!(
-        output.len() >= 8,
-        "Output iterator has the wrong length: {}",
-        output.len()
-    );
-
     let mut temp = [Wrapping(0); 64];
 
     // columns
@@ -79,7 +59,12 @@ fn dequantize_and_idct_block_8x8_inner<'a, I>(
         }
     }
 
-    for (chunk, output_chunk) in temp.as_chunks::<8>().0.iter().zip(output) {
+    for (chunk, output_chunk) in temp
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .zip(output.as_chunks_mut::<8>().0)
+    {
         // constants scaled things up by 1<<12, plus we had 1<<2 from first
         // loop, plus horizontal and vertical each scale by sqrt(8) so together
         // we've got an extra 1<<3, so 1<<17 total we need to remove.
@@ -87,9 +72,6 @@ fn dequantize_and_idct_block_8x8_inner<'a, I>(
         // aka 65536. Also, we'll end up with -128 to 127 that we want
         // to encode as 0..255 by adding 128, so we'll add that before the shift
         const X_SCALE: i32 = 65536 + (128 << 17);
-
-        // eliminate downstream bounds checks
-        let output_chunk = &mut output_chunk[..8];
 
         let [s0, rest @ ..] = chunk;
         if *rest == [Wrapping(0); 7] {
@@ -198,7 +180,7 @@ fn kernel([s0, s1, s2, s3, s4, s5, s6, s7]: [Wrapping<i32>; 8], x_scale: i32) ->
 }
 
 #[inline(always)]
-fn dequantize(c: i16, q: u16) -> Wrapping<i32> {
+fn dequantize(c: i16, q: u8) -> Wrapping<i32> {
     Wrapping(i32::from(c) * i32::from(q))
 }
 

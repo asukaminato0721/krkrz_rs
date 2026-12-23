@@ -288,10 +288,11 @@ fn run() -> Result<()> {
             for name in storage.catalog.keys() {
                 let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
                 *extensions.entry(ext.to_owned()).or_default() += 1;
-                total_bytes += storage.entry(name)?.1.size;
+                let size = storage.entry(name)?.1.size;
+                total_bytes += size;
                 if ext == "tjs" {
                     scripts.push(name.clone());
-                    script_bytes += storage.entry(name)?.1.size;
+                    script_bytes += size;
                 }
             }
             for name in &scripts {

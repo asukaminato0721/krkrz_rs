@@ -45,51 +45,35 @@ impl Services {
                 }
             }
         }
-        let layer = &self.layers[&id];
-        let image = layer.bitmap()?;
-        let additive = layer.draw_face() == 4;
-        let left = layer.clip[0].max(0) as usize;
-        let top = layer.clip[1].max(0) as usize;
-        let right = layer.clip[2].max(0).min(image.width as i32) as usize;
-        let bottom = layer.clip[3].max(0).min(image.height as i32) as usize;
-        if parameters != [(1.0, 0, 255); 3] && right > left && bottom > top {
-            *budget = budget
-                .checked_sub(((right - left) * (bottom - top) + 768) as u64)
-                .ok_or_else(|| unsupported("Layer.adjustGamma execution budget exceeded"))?;
-            let tables = parameters.map(|(g, f, c)| gamma_table(g, f, c));
-            let available = image_available(&self.layers, id);
-            let layer = self.layers.get_mut(&id).unwrap();
-            layer.prepare_image_write(available)?;
-            let image = Arc::make_mut(layer.image.as_mut().unwrap());
-            for y in top..bottom {
-                let start = (y * image.width as usize + left) * 4;
-                for pixel in image.rgba[start..start + (right - left) * 4]
-                    .as_chunks_mut::<4>()
-                    .0
-                {
-                    let alpha = pixel[3] as u32;
-                    if additive && alpha < 255 {
-                        let adjusted = alpha + (alpha >> 7);
-                        let reciprocal = 65536_u32.checked_div(alpha).unwrap_or(32767).min(32767);
-                        for c in 0..3 {
-                            let color = pixel[c] as u32;
-                            pixel[c] = if color > alpha {
-                                (((tables[c][255] as u32 * adjusted) >> 8) + color - alpha) as u8
-                            } else {
-                                ((tables[c][((reciprocal * color) >> 8) as usize] as u32
-                                    * adjusted)
-                                    >> 8) as u8
-                            };
-                        }
-                    } else if alpha != 0 {
-                        for c in 0..3 {
-                            pixel[c] = tables[c][pixel[c] as usize];
-                        }
+        let additive = self.layers[&id].draw_face() == 4;
+        if parameters == [(1.0, 0, 255); 3] {
+            self.layers[&id].bitmap()?;
+            self.layers.get_mut(&id).unwrap().image_modified = true;
+            return Ok(Value::Void);
+        }
+        let tables = parameters.map(|(g, f, c)| gamma_table(g, f, c));
+        self.mutate_clipped_pixels(id, budget, "Layer.adjustGamma", None, 768, |row| {
+            for pixel in row {
+                let alpha = pixel[3] as u32;
+                if additive && alpha < 255 {
+                    let adjusted = alpha + (alpha >> 7);
+                    let reciprocal = 65536_u32.checked_div(alpha).unwrap_or(32767).min(32767);
+                    for c in 0..3 {
+                        let color = pixel[c] as u32;
+                        pixel[c] = if color > alpha {
+                            (((tables[c][255] as u32 * adjusted) >> 8) + color - alpha) as u8
+                        } else {
+                            ((tables[c][((reciprocal * color) >> 8) as usize] as u32 * adjusted)
+                                >> 8) as u8
+                        };
+                    }
+                } else if alpha != 0 {
+                    for c in 0..3 {
+                        pixel[c] = tables[c][pixel[c] as usize];
                     }
                 }
             }
-        }
-        self.layers.get_mut(&id).unwrap().image_modified = true;
+        })?;
         Ok(Value::Void)
     }
 }

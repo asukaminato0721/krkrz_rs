@@ -81,15 +81,10 @@ impl Vm {
             // exceptions actually raised by a script finalizer propagate.
             if let Value::Object(reference) = &finalize
                 && let Some(function) = reference.object()
-                && self.objects.get(function).is_some_and(|object| {
-                    object.valid
-                        && matches!(
-                            object.kind,
-                            ObjectKind::Function(_)
-                                | ObjectKind::Native(_)
-                                | ObjectKind::Method { .. }
-                        )
-                })
+                && self
+                    .objects
+                    .get(function)
+                    .is_some_and(|object| object.valid && object.is_callable())
             {
                 self.invoke(&finalize, &receiver, &[], host, budget)?;
             }
@@ -109,9 +104,7 @@ impl Vm {
             )?;
         }
         let object = &mut self.objects[id];
-        object.members = None;
-        object.template = None;
-        object.class_template_cache = None;
+        object.clear_members();
         if let ObjectKind::Array(items) = &mut object.kind {
             items.clear();
         }

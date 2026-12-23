@@ -14,7 +14,7 @@ impl IndexedImage {
         if bytes.starts_with(b"BM") {
             let mut decoder = image::codecs::bmp::BmpDecoder::new(Cursor::new(bytes))?;
             let (width, height) = decoder.dimensions();
-            check_dimensions(width, height)?;
+            check_dimensions(width, height, "indexed image")?;
             let palette = decoder.get_palette().map(|p| p.to_vec());
             ensure!(palette.is_some(), "province BMP must be palettized");
             decoder.set_indexed_color(true);
@@ -37,7 +37,7 @@ impl IndexedImage {
         let mut reader = decoder.read_info()?;
         let info = reader.info();
         let (width, height) = (info.width, info.height);
-        check_dimensions(width, height)?;
+        check_dimensions(width, height, "indexed image")?;
         ensure!(
             matches!(
                 info.color_type,
@@ -54,18 +54,24 @@ impl IndexedImage {
         ensure!(size <= MAX_PIXELS, "province PNG exceeds limit");
         let mut raw = vec![0; size];
         let frame = reader.next_frame(&mut raw)?;
-        let mut pixels = Vec::with_capacity(width as usize * height as usize);
-        let max = (1usize << depth) - 1;
-        for row in raw[..frame.buffer_size()].chunks_exact(frame.line_size) {
-            for x in 0..width as usize {
-                let value = (row[x * depth / 8] as usize >> (8 - depth - x * depth % 8)) & max;
-                pixels.push(if palette.is_some() {
-                    value as u8
-                } else {
-                    (value * 255 / max) as u8
-                });
+        let pixels = if depth == 8 && frame.line_size == width as usize {
+            raw.truncate(frame.buffer_size());
+            raw
+        } else {
+            let mut pixels = Vec::with_capacity(width as usize * height as usize);
+            let max = (1usize << depth) - 1;
+            for row in raw[..frame.buffer_size()].chunks_exact(frame.line_size) {
+                for x in 0..width as usize {
+                    let value = (row[x * depth / 8] as usize >> (8 - depth - x * depth % 8)) & max;
+                    pixels.push(if palette.is_some() {
+                        value as u8
+                    } else {
+                        (value * 255 / max) as u8
+                    });
+                }
             }
-        }
+            pixels
+        };
         Ok(Self {
             width,
             height,
@@ -73,12 +79,4 @@ impl IndexedImage {
             palette,
         })
     }
-}
-
-fn check_dimensions(w: u32, h: u32) -> Result<()> {
-    ensure!(
-        w > 0 && h > 0 && w <= 16384 && h <= 16384 && w as usize * h as usize <= MAX_PIXELS,
-        "invalid indexed image dimensions"
-    );
-    Ok(())
 }

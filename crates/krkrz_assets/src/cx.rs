@@ -178,14 +178,21 @@ impl CxEncryption {
     }
     fn execute(&self, seed: usize, arg: u32) -> u32 {
         let (mut a, mut b) = (0u32, 0u32);
-        let mut stack = Vec::new();
+        let mut stack = [0u32; 4];
+        let mut sp = 0usize;
         for op in &self.programs[seed] {
             match *op {
                 Op::Arg => a = arg,
                 Op::Imm(n) => a = n,
                 Op::Lookup => a = !self.profile.control[a as usize],
-                Op::Push => stack.push(b),
-                Op::Pop => b = stack.pop().expect("generated balanced Cx stack"),
+                Op::Push => {
+                    stack[sp] = b;
+                    sp += 1;
+                }
+                Op::Pop => {
+                    sp -= 1;
+                    b = stack[sp];
+                }
                 Op::Save => b = a,
                 Op::Odd(n) => {
                     a = match n {

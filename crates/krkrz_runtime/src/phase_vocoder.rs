@@ -1,7 +1,7 @@
 //! Kirikiri's nested PhaseVocoder class and filter-chain connections.
 //! Adapted from sound/PhaseVocoderFilter.{cpp,h}; see THIRD_PARTY_NOTICES.md.
 mod dsp;
-use crate::Services;
+use crate::{NativeClass, NativeStore, Services};
 use anyhow::{Context, Result, ensure};
 pub(crate) use dsp::Pipeline;
 use krkrz_tjs::{Value, Vm};
@@ -25,6 +25,31 @@ impl Default for Config {
     }
 }
 pub(crate) type Settings = Rc<Cell<Config>>;
+impl NativeClass for Settings {
+    const CLASS: &'static str = "PhaseVocoder";
+}
+
+define_native_props!(vocoder_props for Config {
+    fields { pitch, time }
+    custom {
+        window: get(c) Value::Integer(c.window as i64), set(c, v) {
+            let size = v.integer()? as i32;
+            ensure!(
+                (64..=32768).contains(&size) && (size as u32).is_power_of_two(),
+                "invalid vocoder window: expected a power of two from 64 to 32768"
+            );
+            c.window = size as usize;
+        };
+        overlap: get(c) Value::Integer(c.overlap as i64), set(c, v) {
+            let overlap = v.integer()? as i32;
+            ensure!(
+                matches!(overlap, 0 | 2 | 4 | 8 | 16 | 32),
+                "invalid vocoder overlap: expected 0, 2, 4, 8, 16 or 32"
+            );
+            c.overlap = overlap as usize;
+        };
+    }
+});
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     let class = {
@@ -36,8 +61,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
         )?;
         binding
             .methods(&["PhaseVocoder", "finalize"])?
-            .rw_properties(&["window", "overlap", "pitch", "time"])?
             .ro_properties(&["interface"])?;
+        vocoder_props::register(&mut binding)?;
         binding.value()
     };
     let sound = vm
@@ -64,62 +89,30 @@ impl Services {
     }
     pub(crate) fn vocoder_call(
         &mut self,
+        op_id: u16,
         op: &str,
         context: &Value,
         args: &[Value],
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("PhaseVocoder requires an object context")
-        };
-        let id = reference
-            .object()
-            .context("PhaseVocoder requires a non-null context")?;
-        if op == "@initialize" {
-            self.vocoders
-                .entry(id)
-                .or_insert_with(|| Rc::new(Cell::new(Config::default())));
-            return Ok(Value::Void);
+        let id = NativeStore::<Settings>::id(context)?;
+        if op_id != 0 {
+            let settings = self.vocoders.require(id)?;
+            let mut config = settings.get();
+            if let Some(value) = vocoder_props::dispatch(&mut config, op_id, args)? {
+                settings.set(config);
+                return Ok(value);
+            }
         }
-        if op == "@invalidate" {
-            self.vocoders.remove(&id);
-            return Ok(Value::Void);
+        if let Some(value) = self.vocoders.lifecycle(id, op) {
+            return Ok(value);
         }
-        let settings = self
-            .vocoders
-            .get(&id)
-            .context("context has no PhaseVocoder native instance")?;
-        let mut config = settings.get();
-        let arg = || args.first().context("PhaseVocoder setter requires a value");
+        self.vocoders.require(id)?;
         match op {
-            "PhaseVocoder" | "finalize" => return Ok(Value::Void),
+            "PhaseVocoder" | "finalize" => Ok(Value::Void),
             // A session-local handle, never a machine address.
-            "get:interface" => return Ok(Value::Integer(id as i64 + 1)),
-            "get:window" => return Ok(Value::Integer(config.window as i64)),
-            "get:overlap" => return Ok(Value::Integer(config.overlap as i64)),
-            "get:pitch" => return Ok(Value::Real(config.pitch as f64)),
-            "get:time" => return Ok(Value::Real(config.time as f64)),
-            "set:window" => {
-                let size = arg()?.integer()? as i32;
-                ensure!(
-                    (64..=32768).contains(&size) && (size as u32).is_power_of_two(),
-                    "invalid vocoder window: expected a power of two from 64 to 32768"
-                );
-                config.window = size as usize;
-            }
-            "set:overlap" => {
-                let overlap = arg()?.integer()? as i32;
-                ensure!(
-                    matches!(overlap, 0 | 2 | 4 | 8 | 16 | 32),
-                    "invalid vocoder overlap: expected 0, 2, 4, 8, 16 or 32"
-                );
-                config.overlap = overlap as usize;
-            }
-            "set:pitch" => config.pitch = arg()?.real()? as f32,
-            "set:time" => config.time = arg()?.real()? as f32,
+            "get:interface" => Ok(Value::Integer(id as i64 + 1)),
             _ => anyhow::bail!("unknown PhaseVocoder operation: {op}"),
         }
-        settings.set(config);
-        Ok(Value::Void)
     }
 
     pub(crate) fn connect_sound_filters(

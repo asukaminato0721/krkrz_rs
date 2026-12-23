@@ -1,9 +1,7 @@
 //! AsyncTrigger and deferred event priority, following Kirikiri EventIntf.cpp.
-use crate::Services;
-use crate::scheduler::EventKind;
+use crate::{NativeClass, NativeStore, Services, scheduler::EventKind};
 use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
-use std::collections::BTreeMap;
 
 struct Trigger {
     constructed: bool,
@@ -11,6 +9,15 @@ struct Trigger {
     action: Value,
     cached: bool,
     mode: i32,
+}
+impl NativeClass for Trigger {
+    const CLASS: &'static str = "AsyncTrigger";
+    fn constructed(&self) -> bool {
+        self.constructed
+    }
+    fn gc_trace(&self, out: &mut Vec<Value>) {
+        out.extend([self.owner.clone(), self.action.clone()]);
+    }
 }
 impl Default for Trigger {
     fn default() -> Self {
@@ -25,21 +32,13 @@ impl Default for Trigger {
 }
 #[derive(Default)]
 pub(crate) struct State {
-    triggers: BTreeMap<usize, Trigger>,
+    triggers: NativeStore<Trigger>,
 }
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     vm.register_class("AsyncTrigger", crate::NativeDomain::AsyncTrigger.tag())?
         .methods(&["AsyncTrigger", "finalize", "trigger", "cancel", "onFire"])?
         .rw_properties(&["cached", "mode"])?;
     Ok(())
-}
-fn id(value: &Value) -> Result<usize> {
-    if let Value::Object(r) = value {
-        return r
-            .object()
-            .context("AsyncTrigger requires a non-null context");
-    }
-    anyhow::bail!("AsyncTrigger requires an object context")
 }
 impl Services {
     pub(crate) fn async_call(
@@ -50,25 +49,18 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let id = id(context)?;
+        let id = NativeStore::<Trigger>::id(context)?;
         let arg = |i: usize| {
             args.get(i)
                 .with_context(|| format!("AsyncTrigger.{operation}: missing argument {i}"))
         };
-        if operation == "@initialize" {
-            self.async_triggers.triggers.entry(id).or_default();
-            return Ok(Value::Void);
-        }
         if operation == "@invalidate" {
             self.events.cancel(id, EventKind::Trigger);
-            self.async_triggers.triggers.remove(&id);
-            return Ok(Value::Void);
         }
-        let trigger = self
-            .async_triggers
-            .triggers
-            .get_mut(&id)
-            .context("context has no AsyncTrigger native instance")?;
+        if let Some(value) = self.async_triggers.triggers.lifecycle(id, operation) {
+            return Ok(value);
+        }
+        let trigger = self.async_triggers.triggers.require_mut(id)?;
         if operation == "AsyncTrigger" {
             if !trigger.constructed {
                 let owner = arg(0)?;
@@ -118,24 +110,17 @@ impl Services {
             }
             "onFire" => {
                 let owner = trigger.owner.clone();
-                let action_name = trigger.action.clone();
-                if owner == Value::NULL {
-                    return Ok(Value::Void);
-                }
-                let event = vm.new_dictionary()?;
-                vm.set_member(&event, &Value::string("type"), Value::string("onFire"))?;
-                vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
-                let callback = if action_name == Value::string("") {
-                    owner.clone()
-                } else {
-                    // Missing action methods are ignored by native FuncCall.
-                    let callback = vm.get_member(&owner, &action_name, true)?;
-                    if callback == Value::Void {
-                        return Ok(Value::Void);
-                    }
-                    callback
-                };
-                return vm.call_function(&callback, &owner, &[event], self, budget);
+                let action = trigger.action.clone();
+                return self.dispatch_action_event(
+                    vm,
+                    &owner,
+                    Some(&action),
+                    "onFire",
+                    id,
+                    &[],
+                    false,
+                    budget,
+                );
             }
             _ => return Err(unsupported(format!("AsyncTrigger.{operation}"))),
         }
@@ -150,9 +135,7 @@ impl Services {
     ) -> Result<()> {
         while let Some(event) = self.events.pop(through, priority) {
             let id = event.target;
-            *budget = budget
-                .checked_sub(1)
-                .ok_or_else(|| unsupported("posted event execution budget exceeded"))?;
+            crate::charge_budget(budget, 1, "posted event")?;
             let target = Value::object(id);
             match event.kind {
                 EventKind::Input(input) => {
@@ -186,8 +169,6 @@ impl Services {
 
 impl State {
     pub(crate) fn gc_trace(&self, id: usize, out: &mut Vec<Value>) {
-        if let Some(trigger) = self.triggers.get(&id) {
-            out.extend([trigger.owner.clone(), trigger.action.clone()]);
-        }
+        self.triggers.trace(id, out);
     }
 }

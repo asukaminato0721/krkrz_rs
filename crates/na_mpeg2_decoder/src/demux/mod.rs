@@ -119,144 +119,99 @@ impl Demuxer {
 
     fn push_ts_into(&mut self, out: &mut Vec<Packet>) {
         const TS_SIZE: usize = 188;
-
-        // Try to resync to TS packet boundary.
-        while self.buf.len() >= TS_SIZE {
-            if self.buf[0] != 0x47 {
-                if let Some(pos) = self.buf.iter().position(|&b| b == 0x47) {
-                    self.buf.drain(0..pos);
+        let mut pos = 0usize;
+        let mut done = false;
+        while self.buf.len().saturating_sub(pos) >= TS_SIZE && !done {
+            if self.buf[pos] != 0x47 {
+                if let Some(rel) = self.buf[pos..].iter().position(|&b| b == 0x47) {
+                    pos += rel;
                 } else {
-                    self.buf.clear();
-                    break;
+                    pos = self.buf.len();
+                    done = true;
                 }
-                if self.buf.len() < TS_SIZE {
-                    break;
-                }
-            }
+            } else {
+                let pkt = &self.buf[pos..pos + TS_SIZE];
+                pos += TS_SIZE;
+                let pusi = (pkt[1] & 0x40) != 0;
+                let pid: u16 = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
+                let afc = (pkt[3] >> 4) & 0x3;
 
-            // Parse directly from the buffered TS packet without allocating.
-            // Important: always consume exactly one TS packet per iteration.
-            if self.buf[0] != 0x47 {
-                self.buf.drain(0..1);
-                continue;
-            }
+                let idx = if afc == 2 || afc == 3 {
+                    5 + pkt[4] as usize
+                } else {
+                    4
+                };
+                if (afc == 1 || afc == 3) && idx < TS_SIZE {
+                    let payload = &pkt[idx..TS_SIZE];
+                    // Auto-sniff video/audio PID from PES headers.
+                    if pusi
+                        && (self.ts_video_pid.is_none()
+                            || self.ts_audio_pid.is_none()
+                            || self.ts_private_audio_pid.is_none())
+                        && payload.len() >= 4
+                        && payload[0] == 0
+                        && payload[1] == 0
+                        && payload[2] == 1
+                    {
+                        let sid = payload[3];
+                        if self.ts_video_pid.is_none() && (0xE0..=0xEF).contains(&sid) {
+                            self.ts_video_pid = Some(pid);
+                        }
+                        if self.ts_audio_pid.is_none() && (0xC0..=0xDF).contains(&sid) {
+                            self.ts_audio_pid = Some(pid);
+                        }
+                        if self.ts_private_audio_pid.is_none() && sid == 0xBD {
+                            self.ts_private_audio_pid = Some(pid);
+                        }
+                    }
 
-            let pkt = &self.buf[..TS_SIZE];
+                    let stream_type = if self.ts_private_audio_pid == Some(pid) {
+                        Some(StreamType::DvdLpcmAudio)
+                    } else if self.ts_audio_pid == Some(pid) {
+                        Some(StreamType::MpegAudio)
+                    } else if self.ts_video_pid == Some(pid) {
+                        Some(StreamType::MpegVideo)
+                    } else {
+                        None
+                    };
 
-            let pusi = (pkt[1] & 0x40) != 0;
-            let pid: u16 = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
-            let afc = (pkt[3] >> 4) & 0x3;
-
-            let mut idx = 4usize;
-            if afc == 2 || afc == 3 {
-                if idx >= TS_SIZE {
-                    self.buf.drain(0..TS_SIZE);
-                    continue;
-                }
-                let afl = pkt[idx] as usize;
-                idx += 1 + afl;
-                if idx > TS_SIZE {
-                    self.buf.drain(0..TS_SIZE);
-                    continue;
-                }
-            }
-
-            if afc == 0 || afc == 2 {
-                self.buf.drain(0..TS_SIZE);
-                continue; // no payload
-            }
-            if idx >= TS_SIZE {
-                self.buf.drain(0..TS_SIZE);
-                continue;
-            }
-            let payload = &pkt[idx..TS_SIZE];
-            if payload.is_empty() {
-                self.buf.drain(0..TS_SIZE);
-                continue;
-            }
-
-            // Auto-sniff video/audio PID from PES headers.
-            if pusi
-                && (self.ts_video_pid.is_none()
-                    || self.ts_audio_pid.is_none()
-                    || self.ts_private_audio_pid.is_none())
-                && payload.len() >= 4
-                && payload[0] == 0
-                && payload[1] == 0
-                && payload[2] == 1
-            {
-                let sid = payload[3];
-                if self.ts_video_pid.is_none() && (0xE0..=0xEF).contains(&sid) {
-                    self.ts_video_pid = Some(pid);
-                }
-                if self.ts_audio_pid.is_none() && (0xC0..=0xDF).contains(&sid) {
-                    self.ts_audio_pid = Some(pid);
-                }
-                if self.ts_private_audio_pid.is_none() && sid == 0xBD {
-                    self.ts_private_audio_pid = Some(pid);
-                }
-            }
-
-            let mut st: Option<StreamType> = None;
-            if let Some(vpid) = self.ts_video_pid
-                && pid == vpid
-            {
-                st = Some(StreamType::MpegVideo);
-            }
-            if let Some(apid) = self.ts_audio_pid
-                && pid == apid
-            {
-                st = Some(StreamType::MpegAudio);
-            }
-            if let Some(ppid) = self.ts_private_audio_pid
-                && pid == ppid
-            {
-                st = Some(StreamType::DvdLpcmAudio);
-            }
-            let Some(stream_type) = st else {
-                self.buf.drain(0..TS_SIZE);
-                continue;
-            };
-
-            if pusi {
-                // PES start.
-                if let Some((pts, off)) = parse_pes_header(payload) {
-                    if off <= payload.len() {
-                        let es = &payload[off..];
-                        if !es.is_empty() {
+                    if let Some(stream_type) = stream_type {
+                        if pusi {
+                            if let Some((pts, off)) = parse_pes_header(payload) {
+                                if off < payload.len() {
+                                    out.push(Packet {
+                                        stream_type,
+                                        pts_90k: pts,
+                                        data: payload[off..].to_vec(),
+                                    });
+                                }
+                            } else {
+                                out.push(Packet {
+                                    stream_type,
+                                    pts_90k: None,
+                                    data: payload.to_vec(),
+                                });
+                            }
+                        } else {
                             out.push(Packet {
                                 stream_type,
-                                pts_90k: pts,
-                                data: es.to_vec(),
+                                pts_90k: None,
+                                data: payload.to_vec(),
                             });
                         }
                     }
-                } else {
-                    // No PES header; forward payload.
-                    out.push(Packet {
-                        stream_type,
-                        pts_90k: None,
-                        data: payload.to_vec(),
-                    });
                 }
-            } else {
-                // PES continuation: payload is pure ES bytes.
-                out.push(Packet {
-                    stream_type,
-                    pts_90k: None,
-                    data: payload.to_vec(),
-                });
             }
-
-            // Drop processed TS packet bytes.
-            self.buf.drain(0..TS_SIZE);
+        }
+        if pos > 0 {
+            self.buf.drain(0..pos);
         }
     }
 
     fn push_ps_into(&mut self, out: &mut Vec<Packet>) {
         // Scan for PES start codes; keep the last partial chunk.
         let mut pos = 0usize;
-        while let Some((sc_pos, sid)) = find_start_code(&self.buf, pos) {
+        while let Some((sc_pos, sid)) = crate::find_start_code(&self.buf, pos) {
             if sc_pos + 4 > self.buf.len() {
                 break;
             }
@@ -283,7 +238,7 @@ impl Demuxer {
                 // (e.g., 0x00, 0xB3, 0xB5, 0x01..0xAF). We must not cut on those.
                 let mut search = sc_pos + 6;
                 let mut end_opt: Option<usize> = None;
-                while let Some((next_sc, next_id)) = find_start_code(&self.buf, search) {
+                while let Some((next_sc, next_id)) = crate::find_start_code(&self.buf, search) {
                     // System / PES start codes are >= 0xB9 in program streams.
                     if next_id >= 0xB9 {
                         end_opt = Some(next_sc);
@@ -342,20 +297,6 @@ fn detect_kind(buf: &[u8]) -> ContainerKind {
         return ContainerKind::MpegPs;
     }
     ContainerKind::Es
-}
-
-fn find_start_code(buf: &[u8], from: usize) -> Option<(usize, u8)> {
-    if buf.len() < 4 {
-        return None;
-    }
-    let mut i = from;
-    while i + 3 < buf.len() {
-        if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            return Some((i, buf[i + 3]));
-        }
-        i += 1;
-    }
-    None
 }
 
 /// Parse PES header and return (PTS, payload_offset).

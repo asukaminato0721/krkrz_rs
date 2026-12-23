@@ -18,14 +18,8 @@ impl Services {
             .layers
             .get(&source)
             .context("operateAffine source is not a Layer")?;
-        let optional_int = |index, default| {
-            args.get(index)
-                .filter(|v| !matches!(v, Value::Void))
-                .map(int)
-                .transpose()
-                .map(|v| v.unwrap_or(default))
-        };
-        let mode = match optional_int(12, 128)? {
+        let call = crate::CallArgs::new(args, "Layer.operateAffine");
+        let mode = match call.opt_int(12, 128)? {
             128 => match source.kind {
                 2..=5 | 8..=28 => source.kind,
                 _ => 1,
@@ -37,12 +31,12 @@ impl Services {
                 "Layer.operateAffine blend mode {mode}"
             )));
         }
-        let opacity = optional_int(13, 255)?.clamp(0, 255);
+        let opacity = call.opt_int(13, 255)?.clamp(0, 255);
         if opacity == 0 {
             return Ok(Value::Void);
         }
         let mut affine = args[..12].to_vec();
-        affine.push(Value::Integer(optional_int(14, 0)?.into()));
+        affine.push(Value::Integer(call.opt_int(14, 0)?.into()));
         self.layer_affine(id, &affine, Some((mode, opacity)), budget)
     }
 
@@ -138,12 +132,10 @@ impl Services {
             (pixels * 2 + source_pixels) * 4 <= MAX_LAYER_IMAGE_BYTES as u64,
             "affineCopy temporary memory limit exceeded"
         );
-        *budget = budget
-            .checked_sub(pixels * 4 + source_pixels * 2)
-            .ok_or_else(|| unsupported("affineCopy execution budget exceeded"))?;
+        crate::charge_budget(budget, pixels * 4 + source_pixels * 2, "affineCopy")?;
+        let available = image_available(&self.layers, id);
         ensure!(
-            image.rgba.len() + dst.province.as_ref().map_or(0, |p| p.pixels.len())
-                <= image_available(&self.layers, id),
+            image.rgba.len() + dst.province.as_ref().map_or(0, |p| p.pixels.len()) <= available,
             "session layer image memory limit exceeded"
         );
         let xx = (b[0] - a[0]) / sw as f64;
@@ -193,23 +185,28 @@ impl Services {
         let mut alphas = colors.clone();
         // Two opaque planes avoid a premultiply/unpremultiply round trip. copyRect
         // semantics preserve hidden RGB and additive-alpha channels independently.
+        let bw = bounds[2] as usize;
+        let bh = bounds[3] as usize;
+        let bx0 = bounds[0] as usize;
+        let by0 = bounds[1] as usize;
+        let src_stride = src.width as usize;
         for (alpha, target) in [(false, &mut colors), (true, &mut alphas)] {
-            for (i, pixel) in input
-                .data_mut()
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .enumerate()
-            {
-                let x = bounds[0] as usize + i % bounds[2] as usize;
-                let y = bounds[1] as usize + i / bounds[2] as usize;
-                let source = &src.rgba[(y * src.width as usize + x) * 4..][..4];
-                let value = if alpha {
-                    [source[3], source[3], source[3], 255]
+            let dst_px = input.data_mut().as_chunks_mut::<4>().0;
+            for y in 0..bh {
+                let s_row = src.rgba[((by0 + y) * src_stride + bx0) * 4
+                    ..((by0 + y) * src_stride + bx0 + bw) * 4]
+                    .as_chunks::<4>()
+                    .0;
+                let d_row = &mut dst_px[y * bw..(y + 1) * bw];
+                if alpha {
+                    for (d, s) in d_row.iter_mut().zip(s_row) {
+                        *d = [s[3], s[3], s[3], 255];
+                    }
                 } else {
-                    [source[0], source[1], source[2], 255]
-                };
-                pixel.copy_from_slice(&value);
+                    for (d, s) in d_row.iter_mut().zip(s_row) {
+                        *d = [s[0], s[1], s[2], 255];
+                    }
+                }
             }
             if determinant != 0.0 {
                 let paint = Paint {
@@ -227,61 +224,65 @@ impl Services {
                 target.fill_path(&path, &paint, FillRule::Winding, transform, None);
             }
         }
-        let mut output = image.clone();
+        let dst = self.layers.get_mut(&id).unwrap();
+        let hold_alpha = dst.hold_alpha;
+        let neutral = dst.neutral;
+        dst.prepare_image_write(available)?;
+        let output = Arc::make_mut(dst.image.as_mut().unwrap());
+        let w = width as usize;
+        let out_stride = output.width as usize;
+        let clip_x = clip[0] as usize;
+        let clip_y = clip[1] as usize;
         for y in 0..height as usize {
+            let row_start = y * w * 4;
             if let Some((mode, opacity)) = operation {
                 // Blend contiguous covered spans so native row rounding and
                 // destination alpha rules match operateRect after sampling.
-                let row_start = y * width as usize * 4;
                 let mut x = 0;
-                while x < width as usize {
+                while x < w {
                     if colors.data()[row_start + x * 4 + 3] == 0 {
                         x += 1;
-                        continue;
+                    } else {
+                        let start = x;
+                        while x < w && colors.data()[row_start + x * 4 + 3] != 0 {
+                            let i = row_start + x * 4;
+                            colors.data_mut()[i + 3] = alphas.data()[i];
+                            x += 1;
+                        }
+                        let target = ((y + clip_y) * out_stride + start + clip_x) * 4;
+                        blit::blend_row(
+                            &mut output.rgba[target..target + (x - start) * 4],
+                            &colors.data()[row_start + start * 4..row_start + x * 4],
+                            start + clip_x,
+                            face,
+                            mode,
+                            opacity,
+                            hold_alpha,
+                        );
                     }
-                    let start = x;
-                    while x < width as usize && colors.data()[row_start + x * 4 + 3] != 0 {
-                        let i = row_start + x * 4;
-                        colors.data_mut()[i + 3] = alphas.data()[i];
-                        x += 1;
-                    }
-                    let target =
-                        ((y + clip[1] as usize) * output.width as usize + start + clip[0] as usize)
-                            * 4;
-                    blit::blend_row(
-                        &mut output.rgba[target..target + (x - start) * 4],
-                        &colors.data()[row_start + start * 4..row_start + x * 4],
-                        start + clip[0] as usize,
-                        face,
-                        mode,
-                        opacity,
-                        dst.hold_alpha,
-                    );
                 }
-                continue;
-            }
-            for x in 0..width as usize {
-                let i = (y * width as usize + x) * 4;
-                let target =
-                    ((y + clip[1] as usize) * output.width as usize + x + clip[0] as usize) * 4;
-                let pixel = if colors.data()[i + 3] != 0 {
-                    [
-                        colors.data()[i],
-                        colors.data()[i + 1],
-                        colors.data()[i + 2],
-                        alphas.data()[i],
-                    ]
-                } else if clear {
-                    dst.neutral
-                } else {
-                    continue;
-                };
+            } else {
+                let c_row = colors.data()[row_start..row_start + w * 4]
+                    .as_chunks::<4>()
+                    .0;
+                let a_row = alphas.data()[row_start..row_start + w * 4]
+                    .as_chunks::<4>()
+                    .0;
+                let out_start = ((y + clip_y) * out_stride + clip_x) * 4;
+                let d_row = output.rgba[out_start..out_start + w * 4]
+                    .as_chunks_mut::<4>()
+                    .0;
                 let count = if hold { 3 } else { 4 };
-                output.rgba[target..target + count].copy_from_slice(&pixel[..count]);
+                for ((d, c), a) in d_row.iter_mut().zip(c_row).zip(a_row) {
+                    if c[3] != 0 {
+                        let px = [c[0], c[1], c[2], a[0]];
+                        d[..count].copy_from_slice(&px[..count]);
+                    } else if clear {
+                        d[..count].copy_from_slice(&neutral[..count]);
+                    }
+                }
             }
         }
-        let dst = self.layers.get_mut(&id).unwrap();
-        dst.image = Some(Arc::new(output));
         dst.image_modified = true;
         Ok(Value::Void)
     }

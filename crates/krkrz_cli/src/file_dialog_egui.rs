@@ -7,23 +7,16 @@ use std::{cell::RefCell, path::PathBuf, rc::Rc};
 pub fn show(request: FileDialog) -> Result<Option<FileSelection>> {
     let result = Rc::new(RefCell::new(None));
     let output = result.clone();
-    let options = eframe::NativeOptions {
-        renderer: eframe::Renderer::Wgpu,
-        viewport: egui::ViewportBuilder::default()
-            .with_title(&request.title)
-            .with_inner_size([720.0, 520.0])
-            .with_min_inner_size([440.0, 300.0]),
-        ..Default::default()
-    };
-    eframe::run_native(
+    let viewport = egui::ViewportBuilder::default()
+        .with_title(&request.title)
+        .with_inner_size([720.0, 520.0])
+        .with_min_inner_size([440.0, 300.0]);
+    crate::input_dialog::run_egui_app(
         "krkrz-file-dialog",
-        options,
-        Box::new(move |cc| {
-            crate::input_dialog::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(FileApp::new(request, output)))
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("egui file dialog: {e}"))?;
+        viewport,
+        true,
+        move |_| Box::new(FileApp::new(request, output)),
+    )?;
     Ok(result.take())
 }
 
@@ -34,6 +27,8 @@ struct FileApp {
     filters: Vec<String>,
     filter: usize,
     entries: Vec<(String, bool)>,
+    filtered: Vec<usize>,
+    filtered_for: usize,
     error: String,
     save: bool,
     default_ext: String,
@@ -76,6 +71,8 @@ impl FileApp {
             filters,
             filter,
             entries: Vec::new(),
+            filtered: Vec::new(),
+            filtered_for: usize::MAX,
             error: String::new(),
             result,
             save: request.save,
@@ -85,31 +82,42 @@ impl FileApp {
         app.refresh();
         app
     }
+    fn rebuild_filtered(&mut self) {
+        let patterns = self.filters[self.filter]
+            .split_once('|')
+            .map_or(self.filters[self.filter].as_str(), |(_, p)| p);
+        self.filtered.clear();
+        for (idx, (name, directory)) in self.entries.iter().enumerate() {
+            if *directory || matches_filter(name, patterns) {
+                self.filtered.push(idx);
+            }
+        }
+        self.filtered_for = self.filter;
+    }
     fn refresh(&mut self) {
         self.entries.clear();
         self.error.clear();
         let result = (|| -> std::io::Result<()> {
-            for entry in std::fs::read_dir(&self.directory)?.take(20_001) {
+            let mut iter = std::fs::read_dir(&self.directory)?;
+            for entry in (&mut iter).take(20_000) {
                 let entry = entry?;
-                if self.entries.len() >= 20_000 {
-                    self.error =
-                        "This directory has too many entries; enter a filename directly.".into();
-                    break;
-                }
                 self.entries.push((
                     entry.file_name().to_string_lossy().into_owned(),
                     entry.path().is_dir(),
                 ));
+            }
+            if iter.next().is_some() {
+                self.error =
+                    "This directory has too many entries; enter a filename directly.".into();
             }
             Ok(())
         })();
         if let Err(e) = result {
             self.error = e.to_string();
         }
-        self.entries.sort_by(|a, b| {
-            b.1.cmp(&a.1)
-                .then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
-        });
+        self.entries
+            .sort_by_cached_key(|(name, dir)| (!*dir, name.to_lowercase()));
+        self.rebuild_filtered();
     }
     fn navigate(&mut self, path: PathBuf) {
         match path.canonicalize() {
@@ -190,19 +198,17 @@ impl eframe::App for FileApp {
                 }
             });
             ui.separator();
-            let patterns = self.filters[self.filter]
-                .split_once('|')
-                .map_or(self.filters[self.filter].as_str(), |(_, p)| p);
+            if self.filtered_for != self.filter {
+                self.rebuild_filtered();
+            }
             let mut open = false;
             let mut enter = None;
             egui::ScrollArea::vertical()
                 .max_height((ui.available_height() - 115.0).max(60.0))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    for (name, directory) in &self.entries {
-                        if !directory && !matches_filter(name, patterns) {
-                            continue;
-                        }
+                    for &idx in &self.filtered {
+                        let (name, directory) = &self.entries[idx];
                         let label = if *directory {
                             format!("{name}/")
                         } else {
@@ -297,28 +303,42 @@ pub(super) fn with_default_extension(mut path: PathBuf, filter: &str, default: &
     path
 }
 
+fn wildcard_match(text: &[char], pattern: &[char]) -> bool {
+    let (mut ti, mut pi) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < text.len() {
+        if pi < pattern.len() && (pattern[pi] == '?' || pattern[pi] == text[ti]) {
+            ti += 1;
+            pi += 1;
+        } else if pi < pattern.len() && pattern[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == '*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 pub(super) fn matches_filter(name: &str, patterns: &str) -> bool {
+    let mut lowered_name: Option<Vec<char>> = None;
     patterns.split(';').any(|pattern| {
-        let pattern = pattern.trim().to_lowercase();
+        let pattern = pattern.trim();
         if pattern == "*.*" || pattern == "*" || pattern.is_empty() {
             return true;
         }
-        let name: Vec<_> = name.to_lowercase().chars().collect();
-        let mut matches = vec![false; name.len() + 1];
-        matches[0] = true;
-        for c in pattern.chars() {
-            if c == '*' {
-                for i in 1..matches.len() {
-                    matches[i] |= matches[i - 1];
-                }
-            } else {
-                for i in (1..matches.len()).rev() {
-                    matches[i] = matches[i - 1] && (c == '?' || c == name[i - 1]);
-                }
-                matches[0] = false;
-            }
-        }
-        matches[name.len()]
+        let text = lowered_name.get_or_insert_with(|| name.to_lowercase().chars().collect());
+        let pat: Vec<char> = pattern.to_lowercase().chars().collect();
+        wildcard_match(text, &pat)
     })
 }
 

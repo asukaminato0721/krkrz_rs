@@ -1,13 +1,9 @@
 //! A separate egui process presents modal `System.inform` dialogs independently
 //! of the game event loop.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use eframe::egui;
 use krkrz_runtime::inform::InformDialog;
-use std::{
-    cell::Cell,
-    io::{Read, Write},
-    rc::Rc,
-};
+use std::{cell::Cell, rc::Rc};
 
 const MAX_JSON_BYTES: usize = 16 << 20;
 
@@ -16,16 +12,8 @@ pub fn show(request: &InformDialog) -> Result<usize> {
 }
 
 pub fn run_child() -> Result<()> {
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .take(MAX_JSON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_JSON_BYTES,
-        "inform dialog request exceeds 16 MiB"
-    );
     let request: InformDialog =
-        serde_json::from_slice(&bytes).context("decode inform dialog request")?;
+        crate::input_dialog::read_stdin_json(MAX_JSON_BYTES, "inform dialog")?;
     ensure!(
         !request.buttons.is_empty() && request.buttons.len() <= 16,
         "inform dialog requires 1..=16 buttons"
@@ -38,26 +26,13 @@ pub fn run_child() -> Result<()> {
         .with_title(&request.title)
         .with_inner_size([460.0, height])
         .with_min_inner_size([320.0, 140.0]);
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "krkrz-inform",
-        options,
-        Box::new(move |cc| {
-            crate::input_dialog::install_fonts(&cc.egui_ctx);
-            Ok(Box::new(InformApp {
-                request,
-                selected: output,
-            }))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!("egui inform dialog: {error}"))?;
-    let response = serde_json::to_vec(&selected.get())?;
-    std::io::stdout().write_all(&response)?;
-    Ok(())
+    crate::input_dialog::run_egui_app("krkrz-inform", viewport, true, move |_| {
+        Box::new(InformApp {
+            request,
+            selected: output,
+        })
+    })?;
+    crate::input_dialog::write_stdout_json(&selected.get(), MAX_JSON_BYTES, "inform dialog")
 }
 
 struct InformApp {

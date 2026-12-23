@@ -182,7 +182,7 @@ impl Services {
     }
 
     fn modal(&self, object_id: usize) -> Result<&Dialog> {
-        match self.dialogs.objects.get(&(object_id, "WIN32Dialog".into())) {
+        match self.dialogs.objects.get(&(object_id, DialogClass::Dialog)) {
             Some(Object::Dialog(dialog)) => Ok(dialog),
             _ => bail!("WIN32Dialog invalidated during callback"),
         }
@@ -191,7 +191,7 @@ impl Services {
         match self
             .dialogs
             .objects
-            .get_mut(&(object_id, "WIN32Dialog".into()))
+            .get_mut(&(object_id, DialogClass::Dialog))
         {
             Some(Object::Dialog(dialog)) => Ok(dialog),
             _ => bail!("WIN32Dialog invalidated during callback"),

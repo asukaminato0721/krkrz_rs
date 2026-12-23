@@ -18,7 +18,6 @@ png.workspace = true
 lewton.workspace = true
 pelite.workspace = true
 lru.workspace = true
-bitstream-io.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

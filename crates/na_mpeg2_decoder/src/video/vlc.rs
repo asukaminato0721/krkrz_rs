@@ -171,7 +171,7 @@ impl Vlc {
     }
 }
 
-/// Equivalent to `get_vlc2()`.
+/// Equivalent to `get_vlc2()` (max depth 2).
 #[inline]
 pub fn get_vlc2(gb: &mut GetBits<'_>, table: &[VlcElem], bits: i32, max_depth: i32) -> i32 {
     let mut index = gb.show_bits(bits as usize) as usize;
@@ -180,17 +180,9 @@ pub fn get_vlc2(gb: &mut GetBits<'_>, table: &[VlcElem], bits: i32, max_depth: i
 
     if max_depth > 1 && n < 0 {
         gb.skip_bits(bits as usize);
-        let mut nb_bits = -n;
-        index = gb.show_bits(nb_bits as usize) as usize + (code as usize);
+        index = gb.show_bits((-n) as usize) as usize + (code as usize);
         code = table[index].sym as i32;
         n = table[index].len as i32;
-        if max_depth > 2 && n < 0 {
-            gb.skip_bits(nb_bits as usize);
-            nb_bits = -n;
-            index = gb.show_bits(nb_bits as usize) as usize + (code as usize);
-            code = table[index].sym as i32;
-            n = table[index].len as i32;
-        }
     }
 
     if n > 0 {
@@ -199,7 +191,7 @@ pub fn get_vlc2(gb: &mut GetBits<'_>, table: &[VlcElem], bits: i32, max_depth: i
     code
 }
 
-/// Equivalent to `GET_RL_VLC` macro for run/level VLC tables.
+/// Equivalent to `GET_RL_VLC` macro for run/level VLC tables (max depth 2).
 #[inline]
 pub fn get_rl_vlc(
     gb: &mut GetBits<'_>,
@@ -213,17 +205,9 @@ pub fn get_rl_vlc(
 
     if max_depth > 1 && n < 0 {
         gb.skip_bits(bits as usize);
-        let mut nb_bits = -n;
-        index = gb.show_bits(nb_bits as usize) as usize + (level as usize);
+        index = gb.show_bits((-n) as usize) as usize + (level as usize);
         level = table[index].level;
         n = table[index].len8 as i32;
-        if max_depth > 2 && n < 0 {
-            gb.skip_bits(nb_bits as usize);
-            nb_bits = -n;
-            index = gb.show_bits(nb_bits as usize) as usize + (level as usize);
-            level = table[index].level;
-            n = table[index].len8 as i32;
-        }
     }
 
     let run = table[index].run;

@@ -118,10 +118,10 @@ impl ObjectArena {
         }
     }
 
-    pub fn live_ids(&self) -> Vec<usize> {
-        let mut ids = Vec::with_capacity(self.live);
+    pub fn unmarked_ids(&self, marked: &[bool]) -> Vec<usize> {
+        let mut ids = Vec::new();
         for (index, slot) in self.slots.iter().enumerate() {
-            if slot.object.is_some() {
+            if slot.object.is_some() && !marked.get(index).copied().unwrap_or(false) {
                 ids.push(Self::encode(index, slot.generation));
             }
         }
@@ -240,19 +240,19 @@ impl Vm {
                         pending.push(*context);
                     }
                     ObjectKind::ReadOnly(view) => {
-                        trees.push(view.data.clone());
+                        trees.push(view.data.as_ref());
                         while let Some(tree) = trees.pop() {
-                            if readonly_seen.insert(Arc::as_ptr(&tree) as usize) {
+                            if readonly_seen.insert(std::ptr::from_ref(tree) as usize) {
                                 *budget = budget.checked_sub(1).ok_or_else(|| {
                                     crate::unsupported("TJS collection budget exceeded")
                                 })?;
-                                match tree.as_ref() {
+                                match tree {
                                     ReadOnlyData::Scalar(value) => references(value, &mut pending),
                                     ReadOnlyData::Array(items) => {
-                                        trees.extend(items.iter().cloned())
+                                        trees.extend(items.iter().map(Arc::as_ref))
                                     }
                                     ReadOnlyData::Dictionary(items) => {
-                                        trees.extend(items.values().cloned())
+                                        trees.extend(items.values().map(Arc::as_ref))
                                     }
                                 }
                             }
@@ -310,15 +310,7 @@ impl Vm {
         budget: &mut u64,
     ) -> Result<usize> {
         let marked = self.mark_objects(host, roots, budget)?;
-        let dead: Vec<usize> = self
-            .objects
-            .live_ids()
-            .into_iter()
-            .filter(|&id| {
-                let (slot_index, _) = ObjectArena::decode(id);
-                !marked.get(slot_index).copied().unwrap_or(false)
-            })
-            .collect();
+        let dead = self.objects.unmarked_ids(&marked);
         // Keep the whole unreachable graph allocated throughout finalization:
         // a finalizer may call another object which is also unreachable.
         let mut finalized_any = false;

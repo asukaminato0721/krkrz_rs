@@ -123,33 +123,86 @@ impl State {
 }
 
 fn object(value: &Value) -> Result<usize> {
-    if let Value::Object(reference) = value
-        && let Some(id) = reference.object()
-    {
-        Ok(id)
-    } else {
-        anyhow::bail!("Motion requires a non-null object")
-    }
+    crate::native_id(value, "Motion")
 }
 fn number(value: &Value) -> Result<f64> {
     let value = value.real()?;
     ensure!(value.is_finite(), "Motion requires a finite number");
     Ok(value)
 }
+fn seek_tick(player: &mut Player, value: &Value, scale: f64) -> Result<()> {
+    let tick = number(value)? / scale;
+    ensure!(tick >= 0.0 && tick.is_finite(), "invalid Motion seek position");
+    if let Some(current) = &mut player.current {
+        current.tick = tick;
+        current.first_progress = false;
+    }
+    Ok(())
+}
+
+define_native_props!(player_props for Player {
+    custom {
+        resourceManager: get(p) p.manager.clone();
+        chara: get(p) Value::string(&p.character), set(p, v) {
+            p.character = v.text();
+            p.motion.clear();
+            p.current = None;
+        };
+        stealthChara: get(p) Value::string(&p.character), set(p, v) {
+            p.character = v.text();
+            p.motion.clear();
+            p.current = None;
+        };
+        stealthMotion: get(p) Value::string(&p.motion), set(_p, _v) {
+            Err::<(), _>(unsupported("Motion.Player.set:stealthMotion is not implemented"))?;
+        };
+        tickCount: get(p) Value::Real(p.current.as_ref().map_or(0.0, |c| c.tick)),
+            set(p, v) seek_tick(p, v, 1.0)?;
+        frameTickCount: get(p) Value::Real(p.current.as_ref().map_or(0.0, |c| c.tick * 0.06)),
+            set(p, v) seek_tick(p, v, 0.06)?;
+        frameLastTime: get(p) Value::Real(p.current.as_ref().map_or(0.0, |c| c.clip.end));
+        frameLoopTime: get(p) Value::Real(p.current.as_ref().map_or(0.0, |c| c.clip.loop_begin.unwrap_or(-1.0)));
+        playing: get(p) Value::Integer(p.current.as_ref().is_some_and(|c| c.playing).into());
+        allplaying: get(p) Value::Integer(p.current.as_ref().is_some_and(|c| c.playing).into());
+        hasCamera: get(_p) Value::Integer(0);
+        syncWaiting: get(_p) Value::Integer(0);
+        speed: get(p) Value::Real(p.speed), set(p, v) {
+            let speed = number(v)?;
+            ensure!(speed >= 0.0, "Motion reverse playback is not implemented");
+            p.speed = speed;
+        };
+        x: get(p) Value::Real(p.pose.position[0]), set(p, v) p.pose.position[0] = number(v)?;
+        y: get(p) Value::Real(p.pose.position[1]), set(p, v) p.pose.position[1] = number(v)?;
+        left: get(p) Value::Real(p.pose.position[0]), set(p, v) p.pose.position[0] = number(v)?;
+        top: get(p) Value::Real(p.pose.position[1]), set(p, v) p.pose.position[1] = number(v)?;
+        zoomX: get(p) Value::Real(p.pose.zoom[0]), set(p, v) p.pose.zoom[0] = number(v)?;
+        zoomY: get(p) Value::Real(p.pose.zoom[1]), set(p, v) p.pose.zoom[1] = number(v)?;
+        angleDeg: get(p) Value::Real(p.pose.angle), set(p, v) p.pose.angle = number(v)?;
+        angleRad: get(p) Value::Real(p.pose.angle.to_radians()), set(p, v) p.pose.angle = number(v)?.to_degrees();
+        opacity: get(p) Value::Integer(p.pose.opacity as i64), set(p, v) p.pose.opacity = number(v)?.clamp(0.0, 255.0);
+    }
+});
 
 impl Services {
     pub(crate) fn motion_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         operation: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
+        let id = object(context)?;
+        if op_id != 0 {
+            let player = self.motion.player_mut(PlayerId(id))?;
+            if let Some(value) = player_props::dispatch(player, op_id, args)? {
+                return Ok(value);
+            }
+        }
         let (class, operation) = operation
             .split_once('.')
             .context("invalid Motion native operation")?;
-        let id = object(context)?;
         let arg = |i| args.get(i).context("missing Motion argument");
         if class == "ResourceManager" {
             let id = ManagerId(id);
@@ -200,9 +253,7 @@ impl Services {
                             model
                         } else {
                             let bytes = self.read_storage(&name)?;
-                            *budget = budget.checked_sub(bytes.len() as u64 / 64 + 1).ok_or_else(
-                                || unsupported("Motion PSB load execution budget exceeded"),
-                            )?;
+                            crate::charge_budget(budget, bytes.len() as u64 / 64 + 1, "Motion PSB load")?;
                             let model = Arc::new(Model::parse(&bytes, budget)?);
                             ensure!(
                                 model.bytes
@@ -335,9 +386,7 @@ impl Services {
                     .context("Motion draw target is not a Layer")?
                     .motion_surface()?;
                 let nodes = player.current.as_ref().map_or(0, |p| p.clip.nodes.len());
-                *budget = budget
-                    .checked_sub(nodes as u64 * 64)
-                    .ok_or_else(|| unsupported("Motion timeline execution budget exceeded"))?;
+                crate::charge_budget(budget, nodes as u64 * 64, "Motion timeline")?;
                 let commands = player.current.as_ref().map_or_else(Vec::new, |p| {
                     p.clip.commands(&p.model, p.tick * 0.06, player.pose)
                 });
@@ -379,7 +428,7 @@ impl Services {
                     Value::Integer((clip[3] - clip[1]).into()),
                     color,
                 ];
-                return self.layer_call(vm, "fillRect", &target, &args, budget);
+                return self.layer_call(vm, 0, "fillRect", &target, &args, budget);
             }
             "getLayerNames" => {
                 let player = self.motion.player(id)?;
@@ -397,69 +446,8 @@ impl Services {
             _ => {}
         }
         let player = self.motion.player_mut(id)?;
-        let current = player.current.as_ref();
         let result = match operation {
-            "get:resourceManager" => player.manager.clone(),
-            "get:chara" | "get:stealthChara" => Value::string(&player.character),
-            "get:motion" | "get:stealthMotion" => Value::string(&player.motion),
-            "set:chara" | "set:stealthChara" => {
-                player.character = arg(0)?.text();
-                player.motion.clear();
-                player.current = None;
-                Value::Void
-            }
-            "get:tickCount" => Value::Real(current.map_or(0.0, |p| p.tick)),
-            "get:frameTickCount" => Value::Real(current.map_or(0.0, |p| p.tick * 0.06)),
-            "get:frameLastTime" => Value::Real(current.map_or(0.0, |p| p.clip.end)),
-            "get:frameLoopTime" => {
-                Value::Real(current.map_or(0.0, |p| p.clip.loop_begin.unwrap_or(-1.0)))
-            }
-            "get:playing" | "get:allplaying" => {
-                Value::Integer(current.is_some_and(|p| p.playing).into())
-            }
-            "get:hasCamera" | "get:syncWaiting" => Value::Integer(0),
-            "get:speed" => Value::Real(player.speed),
-            "set:speed" => {
-                let speed = number(arg(0)?)?;
-                ensure!(speed >= 0.0, "Motion reverse playback is not implemented");
-                player.speed = speed;
-                Value::Void
-            }
-            "get:x" | "get:left" => Value::Real(player.pose.position[0]),
-            "get:y" | "get:top" => Value::Real(player.pose.position[1]),
-            "set:x" | "set:left" => {
-                player.pose.position[0] = number(arg(0)?)?;
-                Value::Void
-            }
-            "set:y" | "set:top" => {
-                player.pose.position[1] = number(arg(0)?)?;
-                Value::Void
-            }
-            "get:zoomX" => Value::Real(player.pose.zoom[0]),
-            "get:zoomY" => Value::Real(player.pose.zoom[1]),
-            "set:zoomX" => {
-                player.pose.zoom[0] = number(arg(0)?)?;
-                Value::Void
-            }
-            "set:zoomY" => {
-                player.pose.zoom[1] = number(arg(0)?)?;
-                Value::Void
-            }
-            "get:angleDeg" => Value::Real(player.pose.angle),
-            "get:angleRad" => Value::Real(player.pose.angle.to_radians()),
-            "set:angleDeg" => {
-                player.pose.angle = number(arg(0)?)?;
-                Value::Void
-            }
-            "set:angleRad" => {
-                player.pose.angle = number(arg(0)?)?.to_degrees();
-                Value::Void
-            }
-            "get:opacity" => Value::Integer(player.pose.opacity as i64),
-            "set:opacity" => {
-                player.pose.opacity = number(arg(0)?)?.clamp(0.0, 255.0);
-                Value::Void
-            }
+            "get:motion" => Value::string(&player.motion),
             "setCoord" => {
                 player.pose.position = [number(arg(0)?)?, number(arg(1)?)?];
                 Value::Void
@@ -497,23 +485,6 @@ impl Services {
                             }
                         }
                     }
-                }
-                Value::Void
-            }
-            "set:tickCount" | "set:frameTickCount" => {
-                let tick = number(arg(0)?)?
-                    / if operation == "set:frameTickCount" {
-                        0.06
-                    } else {
-                        1.0
-                    };
-                ensure!(
-                    tick >= 0.0 && tick.is_finite(),
-                    "invalid Motion seek position"
-                );
-                if let Some(current) = &mut player.current {
-                    current.tick = tick;
-                    current.first_progress = false;
                 }
                 Value::Void
             }

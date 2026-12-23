@@ -7,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use krkrz_core::{Limits, storage_name};
 use lru::LruCache;
 use std::{
+    borrow::Cow,
     cell::RefCell,
     collections::BTreeMap,
     fs,
@@ -18,6 +19,7 @@ use std::{
 /// All reads are from the original archives; mounting never extracts files.
 pub struct Storage {
     pub project: PathBuf,
+    project_prefix: String,
     pub archives: Vec<Archive>,
     pub catalog: BTreeMap<String, usize>,
     cipher: Option<Cipher>,
@@ -25,6 +27,12 @@ pub struct Storage {
     limits: Limits,
     loose_directories: RefCell<BTreeMap<PathBuf, DirectoryIndex>>,
     resolutions: RefCell<LruCache<String, CachedResolution>>,
+}
+
+#[derive(Clone)]
+enum ResolvedTarget {
+    Loose(PathBuf),
+    Archive { index: usize, member: String },
 }
 
 // Filesystem facts consulted during one resolution, including absent paths.
@@ -36,7 +44,7 @@ struct ResolutionProbe {
 }
 
 struct CachedResolution {
-    resolved: Option<String>,
+    resolved: Option<(String, ResolvedTarget)>,
     probe: ResolutionProbe,
 }
 
@@ -114,8 +122,10 @@ impl Storage {
         }
         files.sort_by_key(|p| archive_priority(p));
         executables.sort();
+        let project_prefix = format!("{}/", project.display());
         let mut storage = Self {
             project,
+            project_prefix,
             archives: vec![],
             catalog: BTreeMap::new(),
             cipher,
@@ -290,14 +300,17 @@ impl Storage {
         Ok(result)
     }
     fn normalize(&self, name: &str, directory: bool) -> Result<String> {
-        let name = name.replace('\\', "/");
-        let name = krkrz_core::local_storage_path(&name);
-        let prefix = format!("{}/", self.project.display());
-        let name = if name
-            .to_ascii_lowercase()
-            .starts_with(&prefix.to_ascii_lowercase())
+        let owned: Cow<'_, str> = if name.contains('\\') {
+            Cow::Owned(name.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(name)
+        };
+        let name = krkrz_core::local_storage_path(&owned);
+        let prefix_len = self.project_prefix.len();
+        let name = if name.is_char_boundary(prefix_len)
+            && name[..prefix_len].eq_ignore_ascii_case(&self.project_prefix)
         {
-            &name[prefix.len()..]
+            &name[prefix_len..]
         } else {
             name
         };
@@ -313,12 +326,10 @@ impl Storage {
                 storage_name(member)?
             };
             Ok(format!("{archive}>{member}"))
+        } else if directory && (name.is_empty() || name == "." || name == "./") {
+            Ok(String::new())
         } else {
-            if directory && (name.is_empty() || name == "." || name == "./") {
-                Ok(String::new())
-            } else {
-                storage_name(name)
-            }
+            storage_name(name)
         }
     }
     fn archive_location<'a>(&self, name: &'a str) -> Option<(usize, &'a str)> {
@@ -336,11 +347,18 @@ impl Storage {
             self.catalog.get(name).map(|i| (*i, name))
         }
     }
-    fn contains(&self, name: &str, probe: &mut ResolutionProbe) -> Result<bool> {
-        Ok(self.loose_path_with_metadata(name, probe)?.is_some()
-            || self.archive_location(name).is_some())
+    fn locate(&self, name: &str, probe: &mut ResolutionProbe) -> Result<Option<ResolvedTarget>> {
+        if let Some(path) = self.loose_path_with_metadata(name, probe)? {
+            return Ok(Some(ResolvedTarget::Loose(path)));
+        }
+        Ok(self
+            .archive_location(name)
+            .map(|(index, member)| ResolvedTarget::Archive {
+                index,
+                member: member.to_owned(),
+            }))
     }
-    pub fn resolve(&self, name: &str) -> Result<String> {
+    fn resolve_target(&self, name: &str) -> Result<(String, ResolvedTarget)> {
         let name = self.normalize(name, false)?;
         if let Some(cached) = self.resolutions.borrow_mut().get(&name)
             && cached.probe.unchanged()
@@ -366,12 +384,19 @@ impl Storage {
         }
         resolved.with_context(|| format!("storage not found: {name}"))
     }
+    pub fn resolve(&self, name: &str) -> Result<String> {
+        Ok(self.resolve_target(name)?.0)
+    }
 
-    fn resolve_probed(&self, name: &str, probe: &mut ResolutionProbe) -> Result<Option<String>> {
+    fn resolve_probed(
+        &self,
+        name: &str,
+        probe: &mut ResolutionProbe,
+    ) -> Result<Option<(String, ResolvedTarget)>> {
         // Auto paths often share the same missing loose directory. Validate
         // each directory once during this lookup, not once per candidate.
-        if self.contains(name, probe)? {
-            return Ok(Some(name.to_owned()));
+        if let Some(target) = self.locate(name, probe)? {
+            return Ok(Some((name.to_owned(), target)));
         }
         if !name.contains('>') {
             // TVPGetPlacedPath searches the auto-path table by storage basename
@@ -384,8 +409,8 @@ impl Storage {
                     "/"
                 };
                 let candidate = format!("{path}{separator}{basename}");
-                if self.contains(&candidate, probe)? {
-                    return Ok(Some(candidate));
+                if let Some(target) = self.locate(&candidate, probe)? {
+                    return Ok(Some((candidate, target)));
                 }
             }
         }
@@ -394,29 +419,26 @@ impl Storage {
         Ok(None)
     }
     pub fn read(&mut self, name: &str) -> Result<Vec<u8>> {
-        let name = self.resolve(name)?;
-        if let Some(path) = self.loose_path(&name)? {
-            use std::io::Read;
-            let file = fs::File::open(path)?;
-            ensure!(
-                file.metadata()?.len() <= self.limits.file_bytes,
-                "loose storage exceeds limit"
-            );
-            let mut bytes = Vec::new();
-            file.take(self.limits.file_bytes.saturating_add(1))
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= self.limits.file_bytes,
-                "loose storage exceeds limit"
-            );
-            return Ok(bytes);
+        let (name, target) = self.resolve_target(name)?;
+        match target {
+            ResolvedTarget::Loose(path) => {
+                use std::io::Read;
+                let file = fs::File::open(path)?;
+                let len = file.metadata()?.len();
+                ensure!(len <= self.limits.file_bytes, "loose storage exceeds limit");
+                let mut bytes = Vec::with_capacity((len as usize).min(16 << 20));
+                file.take(self.limits.file_bytes.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() as u64 <= self.limits.file_bytes,
+                    "loose storage exceeds limit"
+                );
+                Ok(bytes)
+            }
+            ResolvedTarget::Archive { index, member } => self.archives[index]
+                .read_normalized(&member, self.cipher.as_ref())
+                .with_context(|| format!("read {name}")),
         }
-        let (index, member) = self
-            .archive_location(&name)
-            .context("archive entry disappeared")?;
-        self.archives[index]
-            .read(member, self.cipher.as_ref())
-            .with_context(|| format!("read {name}"))
     }
     fn loose_path(&self, name: &str) -> Result<Option<PathBuf>> {
         self.loose_path_with_metadata(name, &mut ResolutionProbe::default())
@@ -481,7 +503,12 @@ impl Storage {
                     },
                 );
             }
-            let Some(next) = cache[&path].entries.get(&component.to_ascii_lowercase()) else {
+            let key: Cow<'_, str> = if component.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(component.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(component)
+            };
+            let Some(next) = cache[&path].entries.get(key.as_ref()) else {
                 return Ok(None);
             };
             let next = next
@@ -504,31 +531,39 @@ impl Storage {
         Ok(is_file.then_some(path))
     }
     pub fn placed_path(&self, name: &str) -> Result<String> {
-        let name = self.resolve(name)?;
-        if let Some(path) = self.loose_path(&name)? {
-            return Ok(path.to_string_lossy().into_owned());
+        match self.resolve_target(name)?.1 {
+            ResolvedTarget::Loose(path) => Ok(path.to_string_lossy().into_owned()),
+            ResolvedTarget::Archive { index, member } => {
+                let archive = &self.archives[index];
+                Ok(format!(
+                    "{}>{}",
+                    archive.path.display(),
+                    archive.entries[&member].name
+                ))
+            }
         }
-        let (path, entry) = self.entry(&name)?;
-        Ok(format!("{}>{}", path.display(), entry.name))
     }
     pub fn entry(&self, name: &str) -> Result<(&Path, &Entry)> {
-        let name = self.resolve(name)?;
-        let (index, member) = self
-            .archive_location(&name)
-            .context("storage is a loose file, not an archive entry")?;
+        let (resolved, target) = self.resolve_target(name)?;
+        let (index, member) = match &target {
+            ResolvedTarget::Archive { index, member } => (*index, member.as_str()),
+            ResolvedTarget::Loose(_) => self
+                .archive_location(&resolved)
+                .context("storage is a loose file, not an archive entry")?,
+        };
         let archive = &self.archives[index];
         Ok((&archive.path, &archive.entries[member]))
     }
     pub fn verify(&mut self, name: &str) -> Result<()> {
-        let name = self.resolve(name)?;
-        ensure!(
-            self.loose_path(&name)?.is_none(),
-            "loose file has no XP3 checksum: {name}"
-        );
-        let (index, member) = self
-            .archive_location(&name)
-            .context("archive entry disappeared")?;
-        self.archives[index].verify(member, self.cipher.as_ref())
+        let (resolved, target) = self.resolve_target(name)?;
+        match target {
+            ResolvedTarget::Loose(_) => {
+                anyhow::bail!("loose file has no XP3 checksum: {resolved}")
+            }
+            ResolvedTarget::Archive { index, member } => {
+                self.archives[index].verify_normalized(&member, self.cipher.as_ref())
+            }
+        }
     }
     /// Extract a single explicitly named storage. Never overwrite an existing file.
     pub fn extract(&mut self, name: &str, destination: &Path) -> Result<()> {

@@ -39,15 +39,12 @@ impl Ac3AudioDecoder {
         self.buf.extend_from_slice(data);
 
         let mut pos = 0usize;
-        while pos + 5 <= self.buf.len() {
+        let mut done = false;
+        while pos + 5 <= self.buf.len() && !done {
             let Some(sync_pos) = find_syncword(&self.buf, pos) else {
                 // Keep at most one trailing byte in case it is the first half of 0x0B77.
                 if !self.buf.is_empty() {
-                    let keep = if *self.buf.last().unwrap() == 0x0B {
-                        1
-                    } else {
-                        0
-                    };
+                    let keep = usize::from(*self.buf.last().unwrap() == 0x0B);
                     let drain_to = self.buf.len().saturating_sub(keep);
                     if drain_to > 0 {
                         self.buf.drain(0..drain_to);
@@ -56,90 +53,75 @@ impl Ac3AudioDecoder {
                 return Ok(());
             };
 
-            if sync_pos > pos
-                && (std::env::var_os("SG_MOVIE_TRACE").is_some()
-                    || std::env::var_os("SG_DEBUG").is_some())
-            {
+            if sync_pos > pos && crate::debug_trace_enabled() {
                 eprintln!("[SG_DEBUG][MOV] ac3.resync.drop bytes={}", sync_pos - pos);
             }
             pos = sync_pos;
 
-            let si = match oxideav_ac3::syncinfo::parse(&self.buf[pos..]) {
-                Ok(si) => si,
+            match oxideav_ac3::syncinfo::parse(&self.buf[pos..]) {
                 Err(err) => {
-                    if std::env::var_os("SG_MOVIE_TRACE").is_some()
-                        || std::env::var_os("SG_DEBUG").is_some()
-                    {
+                    if crate::debug_trace_enabled() {
                         eprintln!("[SG_DEBUG][MOV] ac3.syncinfo.drop: {err}");
                     }
                     pos += 1;
-                    continue;
                 }
-            };
+                Ok(si) => {
+                    let frame_len = si.frame_length as usize;
+                    if frame_len == 0 {
+                        pos += 1;
+                    } else if pos + frame_len > self.buf.len() {
+                        done = true;
+                    } else {
+                        let frame = &self.buf[pos..pos + frame_len];
+                        pos += frame_len;
+                        let pts0 = self.next_pts_ms.unwrap_or(0);
+                        let frame_ms = ((oxideav_ac3::audblk::BLOCKS_PER_FRAME
+                            * oxideav_ac3::audblk::SAMPLES_PER_BLOCK)
+                            as i64
+                            * 1000
+                            + (si.sample_rate as i64 / 2))
+                            / si.sample_rate.max(1) as i64;
+                        self.next_pts_ms = Some(pts0.saturating_add(frame_ms.max(1)));
 
-            let frame_len = si.frame_length as usize;
-            if frame_len == 0 {
-                pos += 1;
-                continue;
-            }
-            if pos + frame_len > self.buf.len() {
-                break;
-            }
-
-            let frame = self.buf[pos..pos + frame_len].to_vec();
-            pos += frame_len;
-
-            let pts0 = self.next_pts_ms.unwrap_or(0);
-            let frame_ms = ((oxideav_ac3::audblk::BLOCKS_PER_FRAME
-                * oxideav_ac3::audblk::SAMPLES_PER_BLOCK) as i64
-                * 1000
-                + (si.sample_rate as i64 / 2))
-                / si.sample_rate.max(1) as i64;
-
-            let bsi = match oxideav_ac3::bsi::parse(&frame[5..]) {
-                Ok(bsi) => bsi,
-                Err(err) => {
-                    if std::env::var_os("SG_MOVIE_TRACE").is_some()
-                        || std::env::var_os("SG_DEBUG").is_some()
-                    {
-                        eprintln!("[SG_DEBUG][MOV] ac3.bsi.drop: {err}");
+                        match oxideav_ac3::bsi::parse(&frame[5..]) {
+                            Err(err) => {
+                                if crate::debug_trace_enabled() {
+                                    eprintln!("[SG_DEBUG][MOV] ac3.bsi.drop: {err}");
+                                }
+                            }
+                            Ok(bsi) => {
+                                let channels = bsi.nchans as u16;
+                                let sample_rate = si.sample_rate;
+                                if channels != 0 && sample_rate != 0 {
+                                    let sample_count = oxideav_ac3::audblk::BLOCKS_PER_FRAME
+                                        * oxideav_ac3::audblk::SAMPLES_PER_BLOCK
+                                        * channels as usize;
+                                    let mut samples = vec![0.0f32; sample_count];
+                                    match oxideav_ac3::audblk::decode_frame(
+                                        &mut self.state,
+                                        &si,
+                                        &bsi,
+                                        frame,
+                                        &mut samples,
+                                    ) {
+                                        Ok(()) => on_chunk(Ac3AudioChunk {
+                                            pts_ms: pts0,
+                                            sample_rate,
+                                            channels,
+                                            samples,
+                                        }),
+                                        Err(err) => {
+                                            if crate::debug_trace_enabled() {
+                                                eprintln!("[SG_DEBUG][MOV] ac3.decode.drop: {err}");
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
-                    self.next_pts_ms = Some(pts0.saturating_add(frame_ms.max(1)));
-                    continue;
                 }
-            };
-
-            let channels = bsi.nchans as u16;
-            let sample_rate = si.sample_rate;
-            if channels == 0 || sample_rate == 0 {
-                self.next_pts_ms = Some(pts0.saturating_add(frame_ms.max(1)));
-                continue;
             }
-
-            let sample_count = oxideav_ac3::audblk::BLOCKS_PER_FRAME
-                * oxideav_ac3::audblk::SAMPLES_PER_BLOCK
-                * channels as usize;
-            let mut samples = vec![0.0f32; sample_count];
-            if let Err(err) =
-                oxideav_ac3::audblk::decode_frame(&mut self.state, &si, &bsi, &frame, &mut samples)
-            {
-                if std::env::var_os("SG_MOVIE_TRACE").is_some()
-                    || std::env::var_os("SG_DEBUG").is_some()
-                {
-                    eprintln!("[SG_DEBUG][MOV] ac3.decode.drop: {err}");
-                }
-                self.next_pts_ms = Some(pts0.saturating_add(frame_ms.max(1)));
-                continue;
-            }
-
-            on_chunk(Ac3AudioChunk {
-                pts_ms: pts0,
-                sample_rate,
-                channels,
-                samples,
-            });
-
-            self.next_pts_ms = Some(pts0.saturating_add(frame_ms.max(1)));
         }
 
         if pos > 0 {

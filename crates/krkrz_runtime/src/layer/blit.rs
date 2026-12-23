@@ -9,10 +9,10 @@ impl Services {
         budget: &mut u64,
     ) -> Result<Value> {
         ensure!(args.len() >= 7, "Layer.{op}: missing arguments");
-        let source = object(&args[2])?.context("copy source is null")?;
+        let source_id = object(&args[2])?.context("copy source is null")?;
         let source = self
             .layers
-            .get(&source)
+            .get(&source_id)
             .context("copy source is not a Layer")?;
         let src = source.bitmap()?;
         let dst = &self.layers[&id];
@@ -72,28 +72,54 @@ impl Services {
         } else {
             ensure!(matches!(face, 0..=4), "invalid copyRect draw face");
         }
-        let n = ((right - left) * (bottom - top)) as usize;
-        *budget = budget
-            .checked_sub(n as u64)
-            .ok_or_else(|| unsupported("Layer blit execution budget exceeded"))?;
-        // Snapshot only the clipped source; self-copy preserves overlapping data.
-        let mut pixels = Vec::with_capacity(n * 4);
-        let mut provinces = Vec::new();
-        if op == "copyRect" && face == 3 {
-            provinces.reserve(n);
-        }
-        for y in top..bottom {
-            for x in left..right {
-                let i = ((sy + y) * src.width as i64 + sx + x) as usize;
-                pixels.extend_from_slice(&src.rgba[i * 4..i * 4 + 4]);
-                if op == "copyRect" && face == 3 {
-                    provinces.push(source.province.as_ref().map_or(0, |p| {
-                        p.pixels[(sy + y) as usize * p.width + (sx + x) as usize]
-                    }));
-                }
-            }
+        let count = (right - left) as usize;
+        let n = count * (bottom - top) as usize;
+        crate::charge_budget(budget, n as u64, "Layer blit")?;
+
+        // Zero-copy source borrow for cross-layer blits (99%+ of calls);
+        // snapshot only the clipped rectangle when blitting a layer onto itself.
+        enum SourcePixels {
+            Shared(Arc<Image>),
+            Snapshot(Vec<u8>),
         }
         let has_province = source.province.is_some();
+        let (src_pixels, provinces) = if source_id != id {
+            let shared = Arc::clone(source.image.as_ref().unwrap());
+            let provinces = if op == "copyRect" && face == 3 {
+                let mut buf = Vec::with_capacity(n);
+                for y in top..bottom {
+                    if let Some(p) = &source.province {
+                        let start = (sy + y) as usize * p.width + (sx + left) as usize;
+                        buf.extend_from_slice(&p.pixels[start..start + count]);
+                    } else {
+                        buf.resize(buf.len() + count, 0);
+                    }
+                }
+                buf
+            } else {
+                Vec::new()
+            };
+            (SourcePixels::Shared(shared), provinces)
+        } else {
+            let mut pixels = Vec::with_capacity(n * 4);
+            let mut provinces = Vec::new();
+            if op == "copyRect" && face == 3 {
+                provinces.reserve(n);
+            }
+            for y in top..bottom {
+                let row_start = ((sy + y) * src.width as i64 + sx + left) as usize * 4;
+                pixels.extend_from_slice(&src.rgba[row_start..row_start + count * 4]);
+                if op == "copyRect" && face == 3 {
+                    if let Some(p) = &source.province {
+                        let start = (sy + y) as usize * p.width + (sx + left) as usize;
+                        provinces.extend_from_slice(&p.pixels[start..start + count]);
+                    } else {
+                        provinces.resize(provinces.len() + count, 0);
+                    }
+                }
+            }
+            (SourcePixels::Snapshot(pixels), provinces)
+        };
         let used = image_bytes(&self.layers, Some(id));
         let dst = self.layers.get_mut(&id).unwrap();
         if op == "copyRect" && face == 3 && has_province {
@@ -102,33 +128,40 @@ impl Services {
         let hold = dst.hold_alpha;
         dst.prepare_image_write(MAX_LAYER_IMAGE_BYTES.saturating_sub(used))?;
         let image = Arc::make_mut(dst.image.as_mut().unwrap());
+        let direct_copy = op == "copyRect" && (face == 0 || face == 4 || (face == 1 && !hold));
         let mut sample = 0;
         for y in top..bottom {
             let start = ((dy + y) * image.width as i64 + dx + left) as usize * 4;
-            let count = (right - left) as usize;
             let row = &mut image.rgba[start..start + count * 4];
-            let source = &pixels[sample * 4..(sample + count) * 4];
+            let source_row = match &src_pixels {
+                SourcePixels::Shared(img) => {
+                    let s_start = ((sy + y) * img.width as i64 + sx + left) as usize * 4;
+                    &img.rgba[s_start..s_start + count * 4]
+                }
+                SourcePixels::Snapshot(buf) => &buf[sample * 4..(sample + count) * 4],
+            };
             if op == "operateRect" {
-                blend_row(row, source, (dx + left) as usize, face, mode, opacity, hold);
+                blend_row(row, source_row, (dx + left) as usize, face, mode, opacity, hold);
+            } else if direct_copy {
+                row.copy_from_slice(source_row);
+            } else if face == 3 {
+                if let Some(province) = &mut dst.province {
+                    let p_start = start / 4;
+                    province.pixels[p_start..p_start + count]
+                        .copy_from_slice(&provinces[sample..sample + count]);
+                }
             } else {
-                for (x, (p, s)) in row
+                for (p, s) in row
                     .as_chunks_mut::<4>()
                     .0
                     .iter_mut()
-                    .zip(source.as_chunks::<4>().0.iter())
-                    .enumerate()
+                    .zip(source_row.as_chunks::<4>().0.iter())
                 {
-                    if face == 3 {
-                        if let Some(province) = &mut dst.province {
-                            province.pixels[start / 4 + x] = provinces[sample + x];
-                        }
-                    } else {
-                        if face != 2 {
-                            p[..3].copy_from_slice(&s[..3]);
-                        }
-                        if face != 1 || !hold {
-                            p[3] = s[3];
-                        }
+                    if face != 2 {
+                        p[..3].copy_from_slice(&s[..3]);
+                    }
+                    if face != 1 || !hold {
+                        p[3] = s[3];
                     }
                 }
             }
@@ -137,6 +170,27 @@ impl Services {
         dst.image_modified = true;
         Ok(Value::Void)
     }
+}
+
+/// Bit-exact SWAR 4-channel linear blend: `d + (((s - d) * alpha) >> 8)`
+/// rewritten as `(d * (256 - alpha) + s * alpha) >> 8` in four 16-bit lanes.
+#[inline(always)]
+pub(super) fn swar_lerp_rgba(d: [u8; 4], s: [u8; 4], alpha: u64) -> [u8; 4] {
+    let dl = (d[0] as u64)
+        | ((d[1] as u64) << 16)
+        | ((d[2] as u64) << 32)
+        | ((d[3] as u64) << 48);
+    let sl = (s[0] as u64)
+        | ((s[1] as u64) << 16)
+        | ((s[2] as u64) << 32)
+        | ((s[3] as u64) << 48);
+    let res = (dl * (256 - alpha) + sl * alpha) >> 8;
+    [
+        res as u8,
+        (res >> 16) as u8,
+        (res >> 32) as u8,
+        (res >> 48) as u8,
+    ]
 }
 
 // The original IA32 routines process pairs differently from scalar tails.
@@ -154,27 +208,42 @@ pub(super) fn blend_row(
     // operation once per row instead of branching over every blend mode for
     // every pixel. Keep the native alpha/pair rounding paths below unchanged.
     if face == 1 && !hold {
-        if mode == 1 && opacity == 255 {
-            dst.copy_from_slice(src);
+        if mode == 1 {
+            if opacity == 255 {
+                dst.copy_from_slice(src);
+            } else {
+                let alpha = opacity as u64;
+                for (d, s) in dst
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(src.as_chunks::<4>().0)
+                {
+                    *d = swar_lerp_rgba(*d, *s, alpha);
+                }
+            }
             return;
         }
         if mode == 2 {
-            for (d, s) in dst
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src.as_chunks::<4>().0)
-            {
-                let alpha = if opacity == 255 {
-                    s[3] as i32
-                } else {
-                    (s[3] as i32 * opacity) >> 8
-                };
-                if alpha == 255 {
-                    *d = *s;
-                } else if alpha != 0 {
-                    for c in 0..4 {
-                        d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * alpha) >> 8)) as u8;
+            let dst_px = dst.as_chunks_mut::<4>().0;
+            let src_px = src.as_chunks::<4>().0;
+            if opacity == 255 {
+                for (d, s) in dst_px.iter_mut().zip(src_px) {
+                    let alpha = s[3] as u64;
+                    if alpha == 255 {
+                        *d = *s;
+                    } else if alpha != 0 {
+                        *d = swar_lerp_rgba(*d, *s, alpha);
+                    }
+                }
+            } else {
+                let opacity = opacity as u64;
+                for (d, s) in dst_px.iter_mut().zip(src_px) {
+                    let alpha = (s[3] as u64 * opacity) >> 8;
+                    if alpha == 255 {
+                        *d = *s;
+                    } else if alpha != 0 {
+                        *d = swar_lerp_rgba(*d, *s, alpha);
                     }
                 }
             }

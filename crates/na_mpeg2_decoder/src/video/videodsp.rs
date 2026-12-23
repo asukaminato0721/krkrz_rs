@@ -30,32 +30,15 @@ pub fn emulated_edge_mc(
         src_x = 1 - block_w as isize;
     }
 
-    let start_y = 0.max(-src_y) as usize;
-    let start_x = 0.max(-src_x) as usize;
-    let end_y = (block_h as isize).min(h - src_y) as usize;
-    let end_x = (block_w as isize).min(w - src_x) as usize;
-
-    let copy_w = end_x - start_x;
-
-    // Helper to read a pixel from src with absolute coordinates.
-    let src_at = |x: isize, y: isize| -> u8 {
-        let x = x.clamp(0, w - 1) as usize;
-        let y = y.clamp(0, h - 1) as usize;
-        src[y * (src_linesize as usize) + x]
-    };
-
-    // Fill rows.
+    let buf_stride = buf_linesize.unsigned_abs();
+    let src_stride = src_linesize as usize;
     for by in 0..block_h {
-        let yy = src_y + by as isize;
-        for bx in 0..block_w {
-            let xx = src_x + bx as isize;
-            let v = src_at(xx, yy);
-            let dst_index = by * buf_linesize.unsigned_abs() + bx;
-            buf[dst_index] = v;
+        let yy = (src_y + by as isize).clamp(0, h - 1) as usize;
+        let src_row = &src[yy * src_stride..];
+        let dst_row = &mut buf[by * buf_stride..by * buf_stride + block_w];
+        for (bx, dst) in dst_row.iter_mut().enumerate() {
+            let xx = (src_x + bx as isize).clamp(0, w - 1) as usize;
+            *dst = src_row[xx];
         }
     }
-
-    // The upstream implementation first copies valid interior region then extends
-    // left/right. The above direct clamp per-pixel yields identical results.
-    let _ = (start_y, start_x, end_y, end_x, copy_w); // keep variables referenced
 }

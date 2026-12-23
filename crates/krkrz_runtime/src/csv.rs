@@ -1,5 +1,5 @@
 //! CSVParser plugin behavior from the historical Go Watanabe implementation.
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use krkrz_tjs::{Value, Vm, unsupported};
 
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
@@ -23,6 +23,9 @@ pub(crate) struct Parser {
     input: Option<Input>,
     pos: usize,
     pub line_number: i64,
+}
+impl crate::NativeClass for Parser {
+    const CLASS: &'static str = "CSVParser";
 }
 enum Input {
     Text(Vec<u16>),
@@ -216,24 +219,11 @@ impl crate::Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("CSVParser requires an object context");
-        };
-        let id = reference
-            .object()
-            .context("CSVParser requires a non-null context")?;
-        if name == "@initialize" {
-            self.csv_parsers.entry(id).or_default();
-            return Ok(Value::Void);
+        let id = crate::NativeStore::<Parser>::id(context)?;
+        if let Some(value) = self.csv_parsers.lifecycle(id, name) {
+            return Ok(value);
         }
-        if name == "@invalidate" {
-            self.csv_parsers.remove(&id);
-            return Ok(Value::Void);
-        }
-        let parser = self
-            .csv_parsers
-            .get_mut(&id)
-            .context("context has no CSVParser native instance")?;
+        let parser = self.csv_parsers.require_mut(id)?;
         match name {
             "CSVParser" => {
                 parser.construct(args)?;

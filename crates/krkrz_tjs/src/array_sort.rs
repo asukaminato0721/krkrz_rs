@@ -34,10 +34,15 @@ impl Vm {
         if let Some(stable) = args.get(1).filter(|v| !matches!(v, Value::Void)) {
             stable.truth()?;
         }
-        let mut scratch = sorted.clone();
         let n = sorted.len();
+        let mut scratch = vec![Value::Void; n];
         // Fallible, bounded merge sort. Inconsistent script comparators cannot
         // panic the Rust sorter or cause an unbounded partition loop.
+        let op = if matches!(order, b'-' | b'9' | b'z') {
+            BinaryOp::Gt
+        } else {
+            BinaryOp::Lt
+        };
         let mut width = 1;
         while width < n {
             for begin in (0..n).step_by(width * 2) {
@@ -64,27 +69,17 @@ impl Vm {
                             )?
                             .truth()?
                         } else {
-                            let (a, b) = match order {
+                            match order {
                                 b'0' | b'9'
                                     if matches!((a, b), (Value::String(_), Value::String(_))) =>
                                 {
-                                    (a.number()?, b.number()?)
+                                    a.number()?.binary_op(op, &b.number()?)?.truth()?
                                 }
-                                b'a' | b'z' => (
-                                    Value::String(a.to_tjs_string()?),
-                                    Value::String(b.to_tjs_string()?),
-                                ),
-                                _ => (a.clone(), b.clone()),
-                            };
-                            a.binary_op(
-                                if matches!(order, b'-' | b'9' | b'z') {
-                                    BinaryOp::Gt
-                                } else {
-                                    BinaryOp::Lt
-                                },
-                                &b,
-                            )?
-                            .truth()?
+                                b'a' | b'z' => Value::String(a.to_tjs_string()?)
+                                    .binary_op(op, &Value::String(b.to_tjs_string()?))?
+                                    .truth()?,
+                                _ => a.binary_op(op, b)?.truth()?,
+                            }
                         }
                     };
                     let index = if take_right {
@@ -96,7 +91,7 @@ impl Vm {
                         left += 1;
                         i
                     };
-                    *output = sorted[index].clone();
+                    *output = std::mem::replace(&mut sorted[index], Value::Void);
                 }
             }
             std::mem::swap(&mut sorted, &mut scratch);

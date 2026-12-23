@@ -2,7 +2,7 @@
 //! installed DLL with synthetic AJPM resources.
 //! Pixel reconstruction uses the checked assets decoder. Queued movies remain
 //! explicit unsupported calls; frame decoding is synchronous.
-use crate::Services;
+use crate::{NativeClass, NativeStore, Services};
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::amv::Movie;
 use krkrz_tjs::{Value, Vm, unsupported};
@@ -17,6 +17,9 @@ pub(crate) struct Player {
     displayed: u32,
     ready: bool,
     position: (i32, i32),
+}
+impl NativeClass for Player {
+    const CLASS: &'static str = "AlphaMovie";
 }
 impl Default for Player {
     fn default() -> Self {
@@ -33,6 +36,24 @@ impl Default for Player {
         }
     }
 }
+define_native_props!(alpha_props for Player {
+    custom {
+        screenWidth: get(p) Value::Integer(p.movie.as_ref().map_or(0, |m| m.header.width as i64));
+        screenHeight: get(p) Value::Integer(p.movie.as_ref().map_or(0, |m| m.header.height as i64));
+        numOfFrame: get(p) Value::Integer(p.movie.as_ref().map_or(0, |m| m.header.frame_count as i64));
+        FPSRate: get(p) Value::Integer(p.movie.as_ref().map_or(0, |m| m.header.fps_rate as i64));
+        FPSScale: get(p) Value::Integer(p.movie.as_ref().map_or(0, |m| m.header.fps_scale as i64));
+        Loop("loop"): get(p) p.looping.to_tjs(), set(p, v) p.looping = v.integer()? as i32 != 0;
+        nextLoop: get(p) p.next_loop.to_tjs(), set(p, v) p.next_loop = v.integer()? as i32 != 0;
+        preloadSamples: get(p) p.preload.to_tjs(), set(p, v) {
+            let n = v.integer()? as i32;
+            if (1..=30).contains(&n) {
+                p.preload = n;
+            }
+        };
+    }
+});
+
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
     let class = {
         let mut binding = vm.new_class(
@@ -54,14 +75,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
                 "setPosition",
                 "setNextMovieFile",
             ])?
-            .rw_properties(&["frame", "loop", "nextLoop", "preloadSamples"])?
-            .ro_properties(&[
-                "numOfFrame",
-                "screenWidth",
-                "screenHeight",
-                "FPSScale",
-                "FPSRate",
-            ])?;
+            .rw_properties(&["frame"])?;
+        alpha_props::register(&mut binding)?;
         binding.value()
     };
     vm.set_global("AlphaMovie", class);
@@ -70,29 +85,20 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
 impl Services {
     pub(crate) fn alpha_movie_call(
         &mut self,
+        op_id: u16,
         operation: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
-        let Value::Object(reference) = context else {
-            anyhow::bail!("AlphaMovie requires an object context");
-        };
-        let id = reference
-            .object()
-            .context("AlphaMovie requires a non-null context")?;
-        if operation == "@initialize" {
-            self.alpha_movies.entry(id).or_default();
-            return Ok(Value::Void);
+        let id = NativeStore::<Player>::id(context)?;
+        if let Some(value) = self.alpha_movies.dispatch_props(id, op_id, args, alpha_props::dispatch)? {
+            return Ok(value);
         }
-        if operation == "@invalidate" {
-            self.alpha_movies.remove(&id);
-            return Ok(Value::Void);
+        if let Some(value) = self.alpha_movies.lifecycle(id, operation) {
+            return Ok(value);
         }
-        ensure!(
-            self.alpha_movies.contains_key(&id),
-            "context has no AlphaMovie native instance"
-        );
+        self.alpha_movies.require(id)?;
         if operation == "open" {
             let name = args
                 .first()
@@ -153,7 +159,7 @@ impl Services {
             if let Some(image) = movie.decode_packet(player.packet)? {
                 let available = crate::layer::image_available(&self.layers, target);
                 self.layers.get_mut(&target).unwrap().present_alpha_movie(
-                    &image,
+                    image,
                     player.position.0.saturating_add(packet.left as i32),
                     player.position.1.saturating_add(packet.top as i32),
                     available,
@@ -164,32 +170,10 @@ impl Services {
             return Ok(Value::Integer(player.displayed as i64));
         }
         let player = self.alpha_movies.get_mut(&id).unwrap();
-        let header = player.movie.as_ref().map(|movie| &movie.header);
         let integer = match operation {
             "AlphaMovie" | "finalize" => return Ok(Value::Void),
-            "get:screenWidth" => header.map_or(0, |h| h.width as i64),
-            "get:screenHeight" => header.map_or(0, |h| h.height as i64),
-            "get:numOfFrame" => header.map_or(0, |h| h.frame_count as i64),
-            "get:FPSRate" => header.map_or(0, |h| h.fps_rate as i64),
-            "get:FPSScale" => header.map_or(0, |h| h.fps_scale as i64),
             "get:frame" => player.displayed as i64,
-            "get:loop" => player.looping.into(),
-            "get:nextLoop" => player.next_loop.into(),
-            "get:preloadSamples" => player.preload.into(),
             "isPlaying" => player.playing.into(),
-            "set:loop" | "set:nextLoop" | "set:preloadSamples" => {
-                let n = args
-                    .first()
-                    .context("AlphaMovie property requires a value")?
-                    .integer()? as i32;
-                match operation {
-                    "set:loop" => player.looping = n != 0,
-                    "set:nextLoop" => player.next_loop = n != 0,
-                    _ if (1..=30).contains(&n) => player.preload = n,
-                    _ => {}
-                }
-                return Ok(Value::Void);
-            }
             "play" => {
                 ensure!(player.movie.is_some(), "AlphaMovie has no open movie");
                 player.playing = true;
@@ -210,7 +194,12 @@ impl Services {
                     .first()
                     .context("AlphaMovie.frame requires a value")?
                     .integer()? as i32;
-                if frame < 0 || header.is_none_or(|h| frame as u32 >= h.frame_count) {
+                if frame < 0
+                    || player
+                        .movie
+                        .as_ref()
+                        .is_none_or(|m| frame as u32 >= m.header.frame_count)
+                {
                     return Ok(Value::Void);
                 }
                 let movie = player.movie.as_ref().unwrap();

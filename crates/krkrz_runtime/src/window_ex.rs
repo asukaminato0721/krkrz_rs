@@ -230,10 +230,7 @@ impl Services {
     }
 }
 fn id(value: &Value) -> Result<usize> {
-    if let Value::Object(r) = value {
-        return r.object().context("WindowEx requires a non-null context");
-    }
-    anyhow::bail!("WindowEx requires an object context")
+    crate::native_id(value, "WindowEx")
 }
 fn charge(budget: &mut u64) -> Result<()> {
     *budget = budget

@@ -29,6 +29,14 @@ impl ReadOnlyView {
         );
         Ok(())
     }
+    pub fn len(&self) -> Result<usize> {
+        self.check()?;
+        Ok(match self.data.as_ref() {
+            ReadOnlyData::Array(items) => items.len(),
+            ReadOnlyData::Dictionary(items) => items.len(),
+            ReadOnlyData::Scalar(_) => unreachable!(),
+        })
+    }
     pub fn keys(&self) -> Result<Vec<Value>> {
         self.check()?;
         Ok(match self.data.as_ref() {
@@ -45,20 +53,28 @@ impl ReadOnlyView {
     pub(crate) fn lookup(&self, key: &Value) -> Result<Option<Arc<ReadOnlyData>>> {
         self.check()?;
         Ok(match self.data.as_ref() {
-            ReadOnlyData::Array(items) => {
-                let name = key.unary("string")?.text();
-                if name == "count" {
-                    Some(Arc::new(ReadOnlyData::Scalar(Value::Integer(
-                        items.len() as i64
-                    ))))
-                } else {
-                    let index = name.parse::<i64>().ok();
-                    if index.is_some_and(|i| i < 0) {
+            ReadOnlyData::Array(items) => match key {
+                Value::Integer(i) => {
+                    if *i < 0 {
                         bail!("negative native array index");
                     }
-                    index.and_then(|i| items.get(i as usize)).cloned()
+                    items.get(*i as usize).cloned()
                 }
-            }
+                _ => {
+                    let name = key.to_tjs_string()?.to_utf8_lossy();
+                    if name == "count" {
+                        Some(Arc::new(ReadOnlyData::Scalar(Value::Integer(
+                            items.len() as i64
+                        ))))
+                    } else {
+                        let index = name.parse::<i64>().ok();
+                        if index.is_some_and(|i| i < 0) {
+                            bail!("negative native array index");
+                        }
+                        index.and_then(|i| items.get(i as usize)).cloned()
+                    }
+                }
+            },
             ReadOnlyData::Dictionary(items) => {
                 let key = key.to_tjs_string()?;
                 items.get(key.as_slice()).cloned()

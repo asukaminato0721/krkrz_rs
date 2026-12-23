@@ -249,9 +249,7 @@ impl Services {
         args: &[Value],
         budget: &mut u64,
     ) -> Result<()> {
-        *budget = budget
-            .checked_sub(1)
-            .ok_or_else(|| unsupported("Layer event execution budget exhausted"))?;
+        crate::charge_budget(budget, 1, "Layer event")?;
         if !self
             .layers
             .get(&id)
@@ -644,23 +642,14 @@ impl Services {
                         args.len() >= keys.len(),
                         "Layer.{op}: missing event arguments"
                     );
-                    let action = vm.get_property(
-                        &owner,
-                        &Value::string("action"),
-                        true,
-                        false,
-                        self,
-                        budget,
+                    let extra: Vec<_> = keys
+                        .iter()
+                        .copied()
+                        .zip(args.iter().cloned())
+                        .collect();
+                    result = self.dispatch_action_event(
+                        vm, &owner, None, op, id, &extra, true, budget,
                     )?;
-                    if !matches!(action, Value::Void) {
-                        let event = vm.new_dictionary()?;
-                        vm.set_member(&event, &Value::string("type"), Value::string(op))?;
-                        vm.set_member(&event, &Value::string("target"), bound(id))?;
-                        for (key, v) in keys.iter().zip(args) {
-                            vm.set_member(&event, &Value::string(key), v.clone())?;
-                        }
-                        result = vm.call_function(&action, &owner, &[event], self, budget)?;
-                    }
                 }
                 if matches!(
                     op,

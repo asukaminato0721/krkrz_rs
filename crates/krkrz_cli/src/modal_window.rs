@@ -101,22 +101,19 @@ fn validate(frame: &ModalFrame) -> Result<()> {
 fn color_image(frame: &ModalFrame) -> egui::ColorImage {
     // Unmasked window surfaces retain RGB where the primary Layer does not use
     // alpha; masked windows preserve per-pixel transparency from setMaskRegion.
-    egui::ColorImage::new(
-        [frame.width as usize, frame.height as usize],
-        frame
-            .rgba
-            .as_chunks::<4>()
-            .0
+    let chunks = frame.rgba.as_chunks::<4>().0;
+    let pixels = if frame.masked {
+        chunks
             .iter()
-            .map(|[r, g, b, a]| {
-                if frame.masked {
-                    egui::Color32::from_rgba_unmultiplied(*r, *g, *b, *a)
-                } else {
-                    egui::Color32::from_rgb(*r, *g, *b)
-                }
-            })
-            .collect(),
-    )
+            .map(|&[r, g, b, a]| egui::Color32::from_rgba_unmultiplied(r, g, b, a))
+            .collect()
+    } else {
+        chunks
+            .iter()
+            .map(|&[r, g, b, _]| egui::Color32::from_rgb(r, g, b))
+            .collect()
+    };
+    egui::ColorImage::new([frame.width as usize, frame.height as usize], pixels)
 }
 
 fn hit_visible(frame: &ModalFrame, x: i32, y: i32) -> bool {
@@ -165,25 +162,15 @@ pub fn run_child() -> Result<()> {
         .with_decorations(frame.decorated)
         .with_transparent(frame.masked)
         .with_resizable(false);
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "krkrz-modal-window",
-        options,
-        Box::new(move |_| {
-            Ok(Box::new(App {
-                frame,
-                input,
-                texture: None,
-                finished: false,
-                pixels_per_point: None,
-            }))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!("modal window: {error}"))
+    crate::input_dialog::run_egui_app("krkrz-modal-window", viewport, false, move |_| {
+        Box::new(App {
+            frame,
+            input,
+            texture: None,
+            finished: false,
+            pixels_per_point: None,
+        })
+    })
 }
 
 struct App {

@@ -1,6 +1,5 @@
 //! Sound control and fade timing from Kirikiri SoundBufferBaseIntf.cpp.
 //! Decoding and source-rate pulls share the headless session; device mixing is separate.
-use crate::coroutine::TaskId;
 use crate::{Services, audio::SoundStream};
 use anyhow::{Context, Result, ensure};
 use krkrz_assets::media::Audio;
@@ -11,15 +10,9 @@ const BEAT_MS: u64 = 60;
 
 struct Fade {
     target: i32,
-    task: Option<TaskId>,
-}
-
-pub(crate) struct FadeStep {
-    id: usize,
-    target: i32,
     delta: i32,
-    beats: u64,
-    completed: bool,
+    remaining: u64,
+    last: u64,
 }
 
 pub(crate) struct Loaded {
@@ -79,42 +72,98 @@ impl Default for Sound {
     }
 }
 
+impl Sound {
+    fn current_position(&self, ms: bool) -> i64 {
+        let pos = if self.output_rate == 0 {
+            0
+        } else {
+            self.loaded
+                .as_ref()
+                .map_or(0, |s| s.pipeline.position(&s.stream))
+        };
+        if ms && self.output_rate != 0 {
+            (pos * 1000 / self.output_rate as u64) as i64
+        } else {
+            pos as i64
+        }
+    }
+
+    fn seek_to(&mut self, mut pos: u64, ms: bool) -> Result<()> {
+        if ms {
+            pos = pos.wrapping_mul(self.output_rate as u64) / 1000;
+        }
+        let loaded = self
+            .loaded
+            .as_mut()
+            .context("cannot seek an unloaded sound")?;
+        if pos < loaded.audio.frames() as u64 {
+            loaded.stream.seek(pos)?;
+            loaded.pipeline.reset();
+            loaded.mixer = Default::default();
+            loaded.ended = false;
+            self.generation += 1;
+            self.events.clear();
+        }
+        Ok(())
+    }
+}
+
+define_native_props!(sound_props for Sound {
+    fields { paused, useVisBuffer => use_vis_buffer }
+    custom {
+        filters: get(s) s.filters.clone();
+        status: get(s) Value::string(s.status);
+        bits: get(s) Value::Integer(if s.output_rate == 0 { 0 } else { 16 });
+        channels: get(s) Value::Integer(s.output_channels.into());
+        volume: get(s) s.volume.to_tjs(), set(s, v) s.volume = (v.integer()? as i32).clamp(0, 100_000);
+        volume2: get(s) s.volume2.to_tjs(), set(s, v) s.volume2 = (v.integer()? as i32).clamp(0, 100_000);
+        pan: get(s) s.pan.to_tjs(), set(s, v) s.pan = (v.integer()? as i32).clamp(-100_000, 100_000);
+        looping: get(s) s.looping.to_tjs(), set(s, v) {
+            s.looping = v.truth()?;
+            if let Some(loaded) = &mut s.loaded {
+                loaded.stream.loop_at_end = s.looping;
+            }
+        };
+        frequency: get(s) s.frequency.to_tjs(), set(s, v) {
+            let frequency = v.integer()? as i32;
+            ensure!(frequency > 0 && frequency <= 768_000, "sound frequency exceeds supported range");
+            s.frequency = frequency;
+        };
+        position: get(s) Value::Integer(s.current_position(true)), set(s, v) s.seek_to(v.integer()? as u64, true)?;
+        samplePosition: get(s) Value::Integer(s.current_position(false)), set(s, v) s.seek_to(v.integer()? as u64, false)?;
+        totalTime: get(s) {
+            // The original can divide by zero before creating an output buffer.
+            ensure!(s.output_rate != 0, "sound output format is not initialized");
+            let frames = s.loaded.as_ref().map_or(0, |l| l.audio.frames());
+            Value::Integer((frames as u64 * 1000 / s.output_rate as u64) as i64)
+        }, set(_s, _v) {};
+    }
+});
+
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    vm.register_class(
+    let mut binding = vm.register_class(
         "WaveSoundBuffer",
         crate::NativeDomain::WaveSoundBuffer.tag(),
-    )?
-    .methods(&[
-        "WaveSoundBuffer",
-        "finalize",
-        "open",
-        "play",
-        "stop",
-        "fade",
-        "stopFade",
-        "setPos",
-        "onStatusChanged",
-        "onFadeCompleted",
-        "onLabel",
-        "getVisBuffer",
-    ])?
-    .rw_properties(&[
-        "volume",
-        "volume2",
-        "pan",
-        "paused",
-        "looping",
-        "position",
-        "samplePosition",
-        "totalTime",
-        "frequency",
-        "posX",
-        "posY",
-        "posZ",
-        "useVisBuffer",
-    ])?
-    .ro_properties(&["status", "bits", "channels", "flags", "labels", "filters"])?
-    .static_rw_properties(&["globalVolume", "globalFocusMode"])?;
+    )?;
+    binding
+        .methods(&[
+            "WaveSoundBuffer",
+            "finalize",
+            "open",
+            "play",
+            "stop",
+            "fade",
+            "stopFade",
+            "setPos",
+            "onStatusChanged",
+            "onFadeCompleted",
+            "onLabel",
+            "getVisBuffer",
+        ])?
+        .rw_properties(&["posX", "posY", "posZ"])?
+        .ro_properties(&["flags", "labels"])?
+        .static_rw_properties(&["globalVolume", "globalFocusMode"])?;
+    sound_props::register(&mut binding)?;
     Ok(())
 }
 
@@ -122,11 +171,18 @@ impl Services {
     pub(crate) fn sound_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         operation: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
+        if op_id != 0 {
+            let id = crate::NativeStore::<Sound>::id(context)?;
+            if let Some(value) = self.sounds.dispatch_props(id, op_id, args, sound_props::dispatch)? {
+                return Ok(value);
+            }
+        }
         if matches!(
             operation,
             "getSample"
@@ -158,12 +214,7 @@ impl Services {
             }
             _ => {}
         }
-        let Value::Object(reference) = context else {
-            anyhow::bail!("WaveSoundBuffer requires an object context")
-        };
-        let id = reference
-            .object()
-            .context("WaveSoundBuffer requires a non-null context")?;
+        let id = crate::native_id(context, "WaveSoundBuffer")?;
         if operation == "@initialize" {
             if let std::collections::btree_map::Entry::Vacant(entry) = self.sounds.entry(id) {
                 let filters = vm.new_native_array(vec![])?;
@@ -175,26 +226,17 @@ impl Services {
             return Ok(Value::Void);
         }
         if operation == "@invalidate" {
-            if let Some(sound) = self.sounds.remove(&id) {
-                if let Some(task) = sound.fade.and_then(|fade| fade.task) {
-                    self.fade_tasks.cancel(task);
-                }
-                if let Some(labels) = sound.labels_object {
-                    vm.invalidate(&labels, self, budget)?;
-                }
+            if let Some(sound) = self.sounds.remove(&id)
+                && let Some(labels) = sound.labels_object
+            {
+                vm.invalidate(&labels, self, budget)?;
             }
             self.sample_plugin.instances.remove(&id);
             return Ok(Value::Void);
         }
-        ensure!(
-            self.sounds.contains_key(&id),
-            "context has no WaveSoundBuffer native instance"
-        );
+        self.sounds.require(id)?;
         if operation == "open" {
-            ensure!(
-                self.sounds[&id].constructed,
-                "WaveSoundBuffer constructor has not run"
-            );
+            self.sounds.require_ready(id)?;
             let storage = arg(0)?.text();
             return self.sound_open(vm, context, id, &storage, budget);
         }
@@ -214,9 +256,7 @@ impl Services {
             let value = vm.new_dictionary()?;
             if let Some(loaded) = &self.sounds[&id].loaded {
                 for label in loaded.stream.labels() {
-                    *budget = budget
-                        .checked_sub(1)
-                        .ok_or_else(|| unsupported("sound label execution budget exceeded"))?;
+                    crate::charge_budget(budget, 1, "sound label")?;
                     let item = vm.new_dictionary()?;
                     for (key, val) in [
                         ("name", Value::string(&label.name)),
@@ -251,14 +291,6 @@ impl Services {
         }
         ensure!(sound.constructed, "WaveSoundBuffer constructor has not run");
         match operation {
-            "get:filters" => return Ok(sound.filters.clone()),
-            "get:volume" => return Ok(Value::Integer(sound.volume.into())),
-            "get:volume2" => return Ok(Value::Integer(sound.volume2.into())),
-            "get:pan" => return Ok(Value::Integer(sound.pan.into())),
-            "get:paused" => return Ok(Value::Integer(sound.paused.into())),
-            "get:looping" => return Ok(Value::Integer(sound.looping.into())),
-            "get:useVisBuffer" => return Ok(Value::Integer(sound.use_vis_buffer.into())),
-            "set:useVisBuffer" => sound.use_vis_buffer = arg(0)?.truth()?,
             "getVisBuffer" => {
                 ensure!(args.len() >= 3, "getVisBuffer requires three arguments");
                 let handle = arg(0)?.integer()?;
@@ -266,74 +298,6 @@ impl Services {
                 let frames = arg(1)?.integer()? as i32;
                 let channels = arg(2)?.integer()? as i32;
                 return self.sound_visualization(id, handle, frames, channels, ahead);
-            }
-            "get:status" => return Ok(Value::string(sound.status)),
-            "get:frequency" => return Ok(Value::Integer(sound.frequency.into())),
-            "set:frequency" => {
-                let frequency = arg(0)?.integer()? as i32;
-                ensure!(
-                    frequency > 0 && frequency <= 768_000,
-                    "sound frequency exceeds supported range"
-                );
-                sound.frequency = frequency;
-            }
-            "get:bits" => return Ok(Value::Integer(if sound.output_rate == 0 { 0 } else { 16 })),
-            "get:channels" => return Ok(Value::Integer(sound.output_channels.into())),
-            "get:position" | "get:samplePosition" => {
-                let position = if sound.output_rate == 0 {
-                    0
-                } else {
-                    sound
-                        .loaded
-                        .as_ref()
-                        .map_or(0, |s| s.pipeline.position(&s.stream))
-                };
-                return Ok(Value::Integer(
-                    if operation == "get:position" && sound.output_rate != 0 {
-                        (position * 1000 / sound.output_rate as u64) as i64
-                    } else {
-                        position as i64
-                    },
-                ));
-            }
-            "get:totalTime" => {
-                // The original can divide by zero before creating an output buffer.
-                ensure!(
-                    sound.output_rate != 0,
-                    "sound output format is not initialized"
-                );
-                let frames = sound.loaded.as_ref().map_or(0, |s| s.audio.frames());
-                return Ok(Value::Integer(
-                    (frames as u64 * 1000 / sound.output_rate as u64) as i64,
-                ));
-            }
-            "set:position" | "set:samplePosition" => {
-                let mut position = arg(0)?.integer()? as u64;
-                if operation == "set:position" {
-                    position = position.wrapping_mul(sound.output_rate as u64) / 1000;
-                }
-                let loaded = sound
-                    .loaded
-                    .as_mut()
-                    .context("cannot seek an unloaded sound")?;
-                if position < loaded.audio.frames() as u64 {
-                    loaded.stream.seek(position)?;
-                    loaded.pipeline.reset();
-                    loaded.mixer = Default::default();
-                    loaded.ended = false;
-                    sound.generation += 1;
-                    sound.events.clear();
-                }
-            }
-            "set:volume" => sound.volume = (arg(0)?.integer()? as i32).clamp(0, 100_000),
-            "set:volume2" => sound.volume2 = (arg(0)?.integer()? as i32).clamp(0, 100_000),
-            "set:pan" => sound.pan = (arg(0)?.integer()? as i32).clamp(-100_000, 100_000),
-            "set:paused" => sound.paused = arg(0)?.truth()?,
-            "set:looping" => {
-                sound.looping = arg(0)?.truth()?;
-                if let Some(loaded) = &mut sound.loaded {
-                    loaded.stream.loop_at_end = sound.looping;
-                }
             }
             "play" => {
                 if sound.status != "play"
@@ -348,13 +312,10 @@ impl Services {
                 }
             }
             "stop" => self.sound_stop(vm, context, id, budget)?,
-            "finalize" | "set:totalTime" => {}
+            "finalize" => {}
             "stopFade" => {
                 if let Some(fade) = sound.fade.take() {
                     sound.volume = fade.target.clamp(0, 100_000);
-                    if let Some(task) = fade.task {
-                        self.fade_tasks.cancel(task);
-                    }
                     self.sound_event(vm, context, "onFadeCompleted", &[], budget)?;
                 }
             }
@@ -366,10 +327,7 @@ impl Services {
                     duration > 0 && delay >= 0,
                     "invalid sound fade duration or delay"
                 );
-                if let Some(fade) = sound.fade.take() {
-                    if let Some(task) = fade.task {
-                        self.fade_tasks.cancel(task);
-                    }
+                if sound.fade.take().is_some() {
                     self.sound_event(vm, context, "onFadeCompleted", &[], budget)?;
                 }
                 self.start_sound_fade(id, target, duration as u64, delay as u64)?;
@@ -385,25 +343,21 @@ impl Services {
                 if owner == Value::NULL {
                     return Ok(Value::Void);
                 }
-                let event = vm.new_dictionary()?;
-                vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-                let target = Value::bound_object(id);
-                vm.set_member(&event, &Value::string("target"), target)?;
-                if operation != "onFadeCompleted" {
-                    vm.set_member(
-                        &event,
-                        &Value::string(if operation == "onLabel" {
-                            "name"
-                        } else {
-                            "status"
-                        }),
-                        arg(0)?.clone(),
-                    )?;
-                }
-                let action = vm.get_member(&owner, &Value::string("action"), true)?;
-                if !matches!(action, Value::Void) {
-                    return vm.call_function(&action, &owner, &[event], self, budget);
-                }
+                let extra = match operation {
+                    "onLabel" => vec![("name", arg(0)?.clone())],
+                    "onStatusChanged" => vec![("status", arg(0)?.clone())],
+                    _ => Vec::new(),
+                };
+                return self.dispatch_action_event(
+                    vm,
+                    &owner,
+                    None,
+                    operation,
+                    id,
+                    &extra,
+                    false,
+                    budget,
+                );
             }
             _ => {
                 return Err(unsupported(format!(
@@ -438,69 +392,50 @@ impl Services {
             .sounds
             .get_mut(&id)
             .context("sound invalidated during fade callback")?;
-        // A completion callback can create another fade before this call resumes.
-        if let Some(task) = sound.fade.take().and_then(|fade| fade.task) {
-            self.fade_tasks.cancel(task);
-        }
         let delta = target
             .wrapping_sub(sound.volume)
             .wrapping_mul(BEAT_MS as i32)
             / duration as i32;
-        let mut remaining = duration / BEAT_MS;
-        let mut last = self.time_ms / BEAT_MS + delay.div_ceil(BEAT_MS);
-        // Delayed sub-beat fades remain pending until stopFade, as upstream does.
-        let task = if remaining == 0 {
-            None
-        } else {
-            Some(self.fade_tasks.spawn_routine(move |cx, out| async move {
-                loop {
-                    cx.wait_until(last + 1).await;
-                    let beats = cx.now() - last;
-                    last = cx.now();
-                    let completed = beats >= remaining;
-                    out.emit(FadeStep {
-                        id,
-                        target,
-                        delta,
-                        beats,
-                        completed,
-                    });
-                    if completed {
-                        return;
-                    }
-                    remaining -= beats;
-                }
-            })?)
-        };
-        sound.fade = Some(Fade { target, task });
+        // Delayed sub-beat fades (`remaining == 0`) remain pending until stopFade.
+        sound.fade = Some(Fade {
+            target,
+            delta,
+            remaining: duration / BEAT_MS,
+            last: self.time_ms / BEAT_MS + delay.div_ceil(BEAT_MS),
+        });
         Ok(())
     }
 
     pub(crate) fn sound_advance(&mut self, time_ms: u64) -> Result<()> {
-        let mut commands = self.fade_tasks.advance(time_ms / BEAT_MS)?;
-        commands.sort_by_key(|(_, step)| step.id);
-        for (task, step) in commands {
-            let Some(sound) = self.sounds.get_mut(&step.id) else {
-                continue;
-            };
-            if sound.fade.as_ref().and_then(|fade| fade.task) != Some(task) {
-                continue;
-            }
-            if step.completed {
-                sound.volume = step.target.clamp(0, 100_000);
-                sound.fade = None;
-                sound.fade_pending = true;
-            } else {
-                sound.volume = (sound.volume as i128 + step.delta as i128 * step.beats as i128)
-                    .clamp(0, 100_000) as i32;
+        let now = time_ms / BEAT_MS;
+        for sound in self.sounds.values_mut() {
+            if let Some(fade) = &mut sound.fade
+                && fade.remaining > 0
+                && now > fade.last
+            {
+                let beats = now - fade.last;
+                fade.last = now;
+                if beats >= fade.remaining {
+                    sound.volume = fade.target.clamp(0, 100_000);
+                    sound.fade = None;
+                    sound.fade_pending = true;
+                } else {
+                    fade.remaining -= beats;
+                    sound.volume = (sound.volume as i128 + fade.delta as i128 * beats as i128)
+                        .clamp(0, 100_000) as i32;
+                }
             }
         }
         Ok(())
     }
 }
 
-impl Sound {
-    pub(crate) fn gc_trace(&self, out: &mut Vec<Value>) {
+impl crate::NativeClass for Sound {
+    const CLASS: &'static str = "WaveSoundBuffer";
+    fn constructed(&self) -> bool {
+        self.constructed
+    }
+    fn gc_trace(&self, out: &mut Vec<Value>) {
         out.extend([self.owner.clone(), self.filters.clone()]);
         out.extend(self.flags_object.iter().cloned());
         out.extend(self.labels_object.iter().cloned());

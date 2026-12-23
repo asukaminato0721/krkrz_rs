@@ -1,7 +1,18 @@
 //! Script-visible SLI flags, following Kirikiri sound/WaveIntf.cpp.
-use crate::Services;
+use crate::{NativeClass, NativeStore, Services};
 use anyhow::{Context, Result, ensure};
 use krkrz_tjs::{Value, Vm};
+
+#[derive(Default)]
+pub(crate) struct WaveFlags(Option<usize>);
+impl NativeClass for WaveFlags {
+    const CLASS: &'static str = "WaveFlags";
+    fn gc_trace(&self, out: &mut Vec<Value>) {
+        if let Some(sound) = self.0 {
+            out.push(Value::object(sound));
+        }
+    }
+}
 
 pub(crate) fn register(vm: &mut Vm) -> Result<Value> {
     let mut binding = vm.new_class(
@@ -30,22 +41,11 @@ impl Services {
         context: &Value,
         args: &[Value],
     ) -> Result<Value> {
-        let Value::Object(r) = context else {
-            anyhow::bail!("WaveFlags requires an object context")
-        };
-        let id = r.object().context("null WaveFlags receiver")?;
-        if op == "@initialize" {
-            self.wave_flags.entry(id).or_insert(None);
-            return Ok(Value::Void);
+        let id = NativeStore::<WaveFlags>::id(context)?;
+        if let Some(value) = self.wave_flags.lifecycle(id, op) {
+            return Ok(value);
         }
-        if op == "@invalidate" {
-            self.wave_flags.remove(&id);
-            return Ok(Value::Void);
-        }
-        let owner = self
-            .wave_flags
-            .get_mut(&id)
-            .context("context has no WaveFlags instance")?;
+        let owner = self.wave_flags.require_mut(id)?;
         if op == "WaveFlags" {
             let Some(Value::Object(r)) = args.first() else {
                 anyhow::bail!("WaveFlags requires a sound buffer")
@@ -55,7 +55,7 @@ impl Services {
                 self.sounds.contains_key(&sound),
                 "WaveFlags requires a sound buffer"
             );
-            *owner = Some(sound);
+            owner.0 = Some(sound);
             return Ok(Value::Void);
         }
         if op == "count" {
@@ -66,7 +66,7 @@ impl Services {
         }
         let sound = self
             .sounds
-            .get_mut(&owner.context("WaveFlags has not been constructed")?)
+            .get_mut(&owner.0.context("WaveFlags has not been constructed")?)
             .context("WaveFlags sound buffer is invalid")?;
         if op == "reset" {
             if let Some(loaded) = &mut sound.loaded {

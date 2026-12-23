@@ -44,12 +44,10 @@ impl Vm {
                 host,
                 budget,
             )?;
-            let callable = self.object_id(&function).ok().is_some_and(|id| {
-                matches!(
-                    self.objects[id].kind,
-                    ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Method { .. }
-                )
-            });
+            let callable = self
+                .object_id(&function)
+                .ok()
+                .is_some_and(|id| self.objects[id].is_callable());
             if !callable {
                 return Ok(None);
             }

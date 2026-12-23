@@ -54,49 +54,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
                 binding.method(method, &format!("{name}.{method}"))?;
             }
             if name == "Player" {
-                for property in [
-                    "resourceManager",
-                    "chara",
-                    "motion",
-                    "stealthChara",
-                    "stealthMotion",
-                    "tickCount",
-                    "frameTickCount",
-                    "frameLastTime",
-                    "frameLoopTime",
-                    "playing",
-                    "allplaying",
-                    "hasCamera",
-                    "syncWaiting",
-                    "speed",
-                    "x",
-                    "y",
-                    "left",
-                    "top",
-                    "zoomX",
-                    "zoomY",
-                    "angleDeg",
-                    "angleRad",
-                    "opacity",
-                ] {
-                    let readonly = matches!(
-                        property,
-                        "resourceManager"
-                            | "frameLastTime"
-                            | "frameLoopTime"
-                            | "playing"
-                            | "allplaying"
-                            | "hasCamera"
-                            | "syncWaiting"
-                    );
-                    binding.property(
-                        property,
-                        Some(&format!("{name}.get:{property}")),
-                        (!readonly)
-                            .then(|| format!("{name}.set:{property}"))
-                            .as_deref(),
-                    )?;
-                }
+                binding::player_props::register(&mut binding)?;
+                binding.property("motion", Some("Player.get:motion"), Some("Player.set:motion"))?;
             }
             binding.value()
         };

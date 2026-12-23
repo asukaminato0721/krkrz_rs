@@ -14,8 +14,6 @@ pub(super) struct Transition {
     start: Option<u64>,
     callback: Option<Value>,
     self_update: bool,
-    task: crate::coroutine::TaskId,
-    presented: std::rc::Rc<std::cell::Cell<bool>>,
 }
 enum Effect {
     Crossfade,
@@ -139,31 +137,23 @@ impl Services {
                 .ok()
                 .or_else(|| self.suggest_graphic(&name))
                 .with_context(|| format!("cannot load transition rule {name}"))?;
-            let bytes = self.read_storage(&resolved)?;
-            let palette = bytes.starts_with(b"BM")
-                || (bytes.starts_with(b"\x89PNG") && bytes.get(25) == Some(&3));
-            let (image, _) = self.read_graphic(&resolved, budget)?;
-            if !palette && !bytes.starts_with(b"\x89PNG") {
+            let graphic = self.read_graphic(&resolved, budget)?;
+            if !graphic.is_palette && !graphic.is_png {
                 return Err(unsupported(format!(
                     "grayscale transition rule format: {resolved}"
                 )));
             }
-            let pixels = image
+            let pixels = graphic
+                .image
                 .rgba
                 .as_chunks::<4>()
                 .0
                 .iter()
-                .map(|p| {
-                    if palette {
-                        ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8
-                    } else {
-                        p[2]
-                    }
-                })
+                .map(|p| super::images::grayscale_channel(p, graphic.is_palette))
                 .collect();
             Effect::Universal(Rule {
-                width: image.width as usize,
-                height: image.height as usize,
+                width: graphic.image.width as usize,
+                height: graphic.image.height as usize,
                 pixels,
                 vague,
             })
@@ -205,15 +195,6 @@ impl Services {
             self.layers[&id].transition.is_none(),
             "Layer is already in a transition"
         );
-        let presented = std::rc::Rc::new(std::cell::Cell::new(false));
-        let ready = presented.clone();
-        let task = self.transition_tasks.spawn(move |cx| async move {
-            // Rendering can finish before this task first runs.
-            while !ready.get() {
-                cx.wait_event(id as u64).await;
-            }
-            id
-        })?;
         self.layers.get_mut(&id).unwrap().transition = Some(Transition {
             source,
             with_children,
@@ -225,12 +206,7 @@ impl Services {
             start,
             callback,
             self_update,
-            task,
-            presented,
         });
-        // Register the completion wait before the first rendered frame.
-        let completed = self.transition_tasks.advance(self.time_ms)?;
-        debug_assert!(completed.is_empty());
         Ok(Value::Void)
     }
 
@@ -244,7 +220,6 @@ impl Services {
         let Some(transition) = self.layers.get_mut(&id).and_then(|l| l.transition.take()) else {
             return Ok(());
         };
-        self.transition_tasks.cancel(transition.task);
         let source = transition.source;
         if !self.layers.contains_key(&source) {
             return Ok(());
@@ -450,30 +425,18 @@ impl Services {
         let mut pending = vec![root];
         let mut visited = std::collections::BTreeSet::new();
         while let Some(id) = pending.pop() {
-            if !visited.insert(id) {
-                continue;
-            }
-            if self.layers.get(&id).is_some_and(|l| {
-                l.transition
-                    .as_ref()
-                    .is_some_and(|t| t.phase == t.phase_max())
-            }) {
-                let t = self.layers[&id].transition.as_ref().unwrap();
-                t.presented.set(true);
-                self.transition_tasks.notify_event(id as u64);
-                // Complete at this tree position, after the final frame was drawn.
-                for (task, destination) in self.transition_tasks.advance(self.time_ms)? {
-                    if self
-                        .layers
-                        .get(&destination)
-                        .is_some_and(|l| l.transition.as_ref().is_some_and(|t| t.task == task))
-                    {
-                        self.layer_stop_transition(vm, destination, true, budget)?;
-                    }
+            if visited.insert(id) {
+                if self.layers.get(&id).is_some_and(|l| {
+                    l.transition
+                        .as_ref()
+                        .is_some_and(|t| t.phase == t.phase_max())
+                }) {
+                    // Complete at this tree position, after the final frame was drawn.
+                    self.layer_stop_transition(vm, id, true, budget)?;
                 }
-            }
-            if let Some(layer) = self.layers.get(&id) {
-                pending.extend(layer.children.iter().rev());
+                if let Some(layer) = self.layers.get(&id) {
+                    pending.extend(layer.children.iter().rev());
+                }
             }
         }
         Ok(())
@@ -530,15 +493,11 @@ pub(super) fn crossfade(destination: &mut Image, source: &Image, kind: i32, phas
         destination.rgba.copy_from_slice(&source.rgba);
         return;
     }
-    for (d, s) in destination
-        .rgba
-        .as_chunks_mut::<4>()
-        .0
-        .iter_mut()
-        .zip(source.rgba.as_chunks::<4>().0.iter())
-    {
-        if matches!(kind, 2 | 13) {
-            let p = phase + i32::from(phase > 127);
+    let dst_px = destination.rgba.as_chunks_mut::<4>().0;
+    let src_px = source.rgba.as_chunks::<4>().0;
+    if matches!(kind, 2 | 13) {
+        let p = phase + i32::from(phase > 127);
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
             let a1 = d[3] as i32;
             let a2 = s[3] as i32;
             let weight =
@@ -547,10 +506,11 @@ pub(super) fn crossfade(destination: &mut Image, source: &Image, kind: i32, phas
                 d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * weight) >> 8)) as u8;
             }
             d[3] = (a1 + (((a2 - a1) * p) >> 8)) as u8;
-        } else {
-            for c in 0..4 {
-                d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * phase) >> 8)) as u8;
-            }
+        }
+    } else {
+        let alpha = phase as u64;
+        for (d, s) in dst_px.iter_mut().zip(src_px.iter()) {
+            *d = super::blit::swar_lerp_rgba(*d, *s, alpha);
         }
     }
 }
@@ -589,69 +549,74 @@ impl Transition {
             return;
         }
         let width = destination.width as usize;
-        let rule_at = |x: usize, y: usize| {
-            let x = (origin[0] + x as i64).rem_euclid(rule.width as i64) as usize;
-            let y = (origin[1] + y as i64).rem_euclid(rule.height as i64) as usize;
-            rule.pixels[y * rule.width + x] as i32
-        };
-        for (i, (d, s)) in destination
-            .rgba
-            .as_chunks_mut::<4>()
-            .0
-            .iter_mut()
-            .zip(source.rgba.as_chunks::<4>().0.iter())
-            .enumerate()
-        {
-            let (x, y) = (i % width, i / width);
-            let level = rule_at(x, y);
-            let low = self.phase - rule.vague;
-            let opaque = !matches!(kind, 2 | 12 | 13);
-            if rule.vague < 512 {
-                // The original MMX opaque path switches pairs together; the
-                // odd tail always blends. Alpha paths switch each pixel.
-                let partner = if opaque {
-                    (x / 2 * 2 + 1 < width).then(|| rule_at(x ^ 1, y))
-                } else {
-                    Some(level)
-                };
-                if let Some(partner) = partner {
-                    if level >= self.phase && partner >= self.phase {
-                        continue;
-                    }
-                    if level < low && partner < low {
-                        *d = *s;
-                        continue;
-                    }
-                }
-            }
-            let weight = if level < low {
+        let height = destination.height as usize;
+        let low = self.phase - rule.vague;
+        let opaque = !matches!(kind, 2 | 12 | 13);
+        let alpha_kind = matches!(kind, 2 | 13);
+        let fast_switch = rule.vague < 512;
+        let weight_lut: [u8; 256] = std::array::from_fn(|level| {
+            let level = level as i32;
+            if level < low {
                 255
             } else if level >= self.phase {
                 0
             } else {
-                255 - ((level as i64 - low as i64) * 255 / rule.vague as i64) as i32
-            };
-            if matches!(kind, 2 | 13) {
-                let a1 = (d[3] as i32 * (256 - weight)) >> 8;
-                let a2 = (s[3] as i32 * weight) >> 8;
-                let color = straight_alpha_weight(a1 as u8, a2 as u8);
-                for c in 0..3 {
-                    d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * color) >> 8)) as u8;
+                (255 - ((level as i64 - low as i64) * 255 / rule.vague as i64)) as u8
+            }
+        });
+        let rx_map: Vec<usize> = (0..width)
+            .map(|x| (origin[0] + x as i64).rem_euclid(rule.width as i64) as usize)
+            .collect();
+        let dst_rows = destination.rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width);
+        let src_rows = source.rgba.as_chunks::<4>().0.chunks_exact(width);
+        for (y, (dst_row, src_row)) in dst_rows.zip(src_rows).enumerate().take(height) {
+            let ry = (origin[1] + y as i64).rem_euclid(rule.height as i64) as usize;
+            let rule_row = &rule.pixels[ry * rule.width..(ry + 1) * rule.width];
+            for (x, (d, s)) in dst_row.iter_mut().zip(src_row.iter()).enumerate() {
+                let level = rule_row[rx_map[x]] as i32;
+                let mut skip = false;
+                if fast_switch {
+                    // The original MMX opaque path switches pairs together; the
+                    // odd tail always blends. Alpha paths switch each pixel.
+                    let partner = if opaque {
+                        (x / 2 * 2 + 1 < width).then(|| rule_row[rx_map[x ^ 1]] as i32)
+                    } else {
+                        Some(level)
+                    };
+                    if let Some(partner) = partner {
+                        if level >= self.phase && partner >= self.phase {
+                            skip = true;
+                        } else if level < low && partner < low {
+                            *d = *s;
+                            skip = true;
+                        }
+                    }
                 }
-                d[3] = if rule.vague < 512 {
-                    (255 - (255 - a1) * (255 - a2) / 255) as u8
-                } else {
-                    (d[3] as i32 + (((s[3] as i32 - d[3] as i32) * weight) >> 8)) as u8
-                };
-            } else if opaque {
-                let inverse = 255 - weight;
-                for c in 0..4 {
-                    d[c] = (s[c] as i32 + ((((d[c] as i32 - s[c] as i32) * inverse) >> 9) * 2))
-                        .clamp(0, 255) as u8;
-                }
-            } else {
-                for c in 0..4 {
-                    d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * weight) >> 8)) as u8;
+                if !skip {
+                    let weight = weight_lut[level as usize] as i32;
+                    if alpha_kind {
+                        let a1 = (d[3] as i32 * (256 - weight)) >> 8;
+                        let a2 = (s[3] as i32 * weight) >> 8;
+                        let color = straight_alpha_weight(a1 as u8, a2 as u8);
+                        for c in 0..3 {
+                            d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * color) >> 8))
+                                as u8;
+                        }
+                        d[3] = if fast_switch {
+                            (255 - (255 - a1) * (255 - a2) / 255) as u8
+                        } else {
+                            (d[3] as i32 + (((s[3] as i32 - d[3] as i32) * weight) >> 8)) as u8
+                        };
+                    } else if opaque {
+                        let inverse = 255 - weight;
+                        for c in 0..4 {
+                            d[c] = (s[c] as i32
+                                + ((((d[c] as i32 - s[c] as i32) * inverse) >> 9) * 2))
+                                .clamp(0, 255) as u8;
+                        }
+                    } else {
+                        *d = super::blit::swar_lerp_rgba(*d, *s, weight as u64);
+                    }
                 }
             }
         }
@@ -675,20 +640,27 @@ mod task_tests {
         let project = tempfile::tempdir().unwrap();
         let saves = tempfile::tempdir().unwrap();
         let mut session = Session::open(project.path(), Some(saves.path()), None, 100_000).unwrap();
+        let active = |s: &Session| {
+            s.services
+                .layers
+                .values()
+                .filter(|l| l.transition.is_some())
+                .count()
+        };
         session.evaluate(r#"Scripts.exec('global.w=new Window();global.p=new Layer(w,null);global.a=new Layer(w,p);global.b=new Layer(w,p);global.done=0;p.setSize(2,1);a.setSize(2,1);b.setSize(2,1);a.visible=true;a.onTransitionCompleted=function(){done++;};a.beginTransition("crossfade",true,b,%[time:100]);')"#).unwrap();
-        assert_eq!(session.services.transition_tasks.pending(), 1);
+        assert_eq!(active(&session), 1);
         session.evaluate("a.stopTransition()").unwrap();
-        assert_eq!(session.services.transition_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         session.evaluate(r#"Scripts.exec('a.beginTransition("crossfade",true,b,%[time:100]);invalidate b;')"#).unwrap();
-        assert_eq!(session.services.transition_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         assert_eq!(session.evaluate("done").unwrap(), Value::Integer(1));
         session.evaluate(r#"Scripts.exec('global.b=new Layer(w,p);b.setSize(2,1);a.visible=true;global.clock=0;a.beginTransition("crossfade",true,b,%[time:100,selfupdate:true,callback:function(){return clock;}]);')"#).unwrap();
         let window = session.evaluate("w").unwrap();
         session.capture_window(&window).unwrap();
-        assert_eq!(session.services.transition_tasks.pending(), 1);
+        assert_eq!(active(&session), 1);
         session.evaluate("clock=100").unwrap();
         session.capture_window(&window).unwrap();
-        assert_eq!(session.services.transition_tasks.pending(), 0);
+        assert_eq!(active(&session), 0);
         assert_eq!(session.evaluate("done").unwrap(), Value::Integer(2));
         session.capture_window(&window).unwrap();
         assert_eq!(session.evaluate("done").unwrap(), Value::Integer(2));

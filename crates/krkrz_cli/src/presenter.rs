@@ -107,12 +107,25 @@ impl Presenter {
         self.config.height = height;
         configure_surface(&self.surface, &self.device, &self.config)
     }
-    pub fn present(&mut self, image: &Image, rect: [i32; 4]) -> Result<()> {
-        if self
+    pub fn present(&mut self, image: &Image, rect: [i32; 4], upload: bool) -> Result<()> {
+        let frame = match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
+            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                return configure_surface(&self.surface, &self.device, &self.config);
+            }
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return Ok(());
+            }
+            wgpu::CurrentSurfaceTexture::Validation => {
+                anyhow::bail!("GPU surface texture acquisition failed validation")
+            }
+        };
+        let recreated = self
             .texture
             .as_ref()
-            .is_none_or(|t| (t.2, t.3) != (image.width, image.height))
-        {
+            .is_none_or(|t| (t.2, t.3) != (image.width, image.height));
+        if recreated {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Kirikiri CPU frame"),
                 size: wgpu::Extent3d {
@@ -150,29 +163,18 @@ impl Presenter {
             self.texture = Some((texture, group, image.width, image.height));
         }
         let (texture, group, _, _) = self.texture.as_ref().unwrap();
-        self.queue.write_texture(
-            texture.as_image_copy(),
-            &image.rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(image.width * 4),
-                rows_per_image: Some(image.height),
-            },
-            texture.size(),
-        );
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                return configure_surface(&self.surface, &self.device, &self.config);
-            }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                return Ok(());
-            }
-            wgpu::CurrentSurfaceTexture::Validation => {
-                anyhow::bail!("GPU surface texture acquisition failed validation")
-            }
-        };
+        if upload || recreated {
+            self.queue.write_texture(
+                texture.as_image_copy(),
+                &image.rgba,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(image.width * 4),
+                    rows_per_image: Some(image.height),
+                },
+                texture.size(),
+            );
+        }
         // The game rectangle may extend beyond the acquired surface during a
         // resize, or intentionally through zoom/full-screen placement. Keep the
         // default viewport (the attachment extent) and clip in the shader so the

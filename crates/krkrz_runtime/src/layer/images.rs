@@ -1,7 +1,7 @@
 //! Graphic loading semantics from Kirikiri GraphicsLoaderIntf/LayerIntf.
 use super::*;
 use krkrz_assets::media::IndexedImage;
-use std::{collections::BTreeMap, sync::Arc};
+use std::sync::Arc;
 
 // Graphic handlers are searched in reverse registration order.
 const EXTENSIONS: &[&str] = &[
@@ -11,6 +11,16 @@ const EXTENSIONS: &[&str] = &[
 fn extension(name: &str) -> &str {
     let base = name.rsplit(['/', '\\', '>']).next().unwrap_or(name);
     base.rfind('.').map_or("", |i| &base[i..])
+}
+
+pub(super) fn grayscale_channel(p: &[u8; 4], palette: bool) -> u8 {
+    // libpng's RGB-to-gray call in Kirikiri uses zero red/green
+    // coefficients. Gray images already have equal RGB channels.
+    if palette {
+        ((p[0] as u32 * 77 + p[1] as u32 * 150 + p[2] as u32 * 29) >> 8) as u8
+    } else {
+        p[2]
+    }
 }
 
 impl Services {
@@ -70,7 +80,7 @@ impl Services {
                 } else {
                     self.resolve_graphic(&name)?
                 };
-                let image = self.read_graphic(&name, budget)?.0;
+                let image = self.read_graphic(&name, budget)?.image;
                 let key = self.graphic_cache_key(&name)?;
                 Ok((key, image))
             })();
@@ -97,12 +107,10 @@ impl Services {
     }
 
     fn graphic_cache_key(&self, name: &str) -> Result<String> {
-        if let Some(path) = self.selected_file(name) {
-            return Ok(path.to_string_lossy().into_owned());
-        }
-        match crate::save_storage::path(&self.storage.project, &self.save_dir, name) {
-            Ok(path) if path.is_file() => Ok(path.to_string_lossy().into_owned()),
-            _ => self.storage.placed_path(name),
+        match self.locate_storage(name) {
+            crate::StorageLocation::Selected(path) => Ok(path.to_string_lossy().into_owned()),
+            crate::StorageLocation::Save(path) => Ok(path.to_string_lossy().into_owned()),
+            crate::StorageLocation::Project => self.storage.placed_path(name),
         }
     }
 
@@ -132,9 +140,7 @@ impl Services {
             used + src.province.as_ref().map_or(0, |p| p.pixels.len()) <= MAX_LAYER_IMAGE_BYTES,
             "session layer image memory limit exceeded"
         );
-        *budget = budget
-            .checked_sub(bytes as u64 / 4)
-            .ok_or_else(|| unsupported("image assignment execution budget exceeded"))?;
+        crate::charge_budget(budget, bytes as u64 / 4, "image assignment")?;
         let (image, province) = (src.image.clone(), src.province.clone());
         let dest = self.layers.get_mut(&id).unwrap();
         dest.image = image;
@@ -158,40 +164,46 @@ impl Services {
     }
 
     pub(super) fn resolve_graphic(&self, name: &str) -> Result<String> {
-        if let Some(path) = self.selected_file(name) {
-            return Ok(path.to_string_lossy().into_owned());
+        match self.locate_storage(name) {
+            crate::StorageLocation::Selected(path) => Ok(path.to_string_lossy().into_owned()),
+            crate::StorageLocation::Save(path) => Ok(path.to_string_lossy().into_owned()),
+            crate::StorageLocation::Project => self.storage.resolve(name),
         }
-        if let Ok(path) = crate::save_storage::path(&self.storage.project, &self.save_dir, name)
-            && path.is_file()
-        {
-            return Ok(path.to_string_lossy().into_owned());
-        }
-        self.storage.resolve(name)
     }
 
     pub(super) fn read_graphic(
         &mut self,
         name: &str,
         budget: &mut u64,
-    ) -> Result<(Arc<Image>, BTreeMap<String, String>)> {
-        let bytes = self.read_storage(name)?;
-        let tags = Image::metadata(&bytes)?;
+    ) -> Result<crate::graphics::CachedGraphic> {
         let key = self.graphic_cache_key(name)?;
-        let image = match self.image_cache.get(&key) {
-            Some(image) => image,
+        let entry = match self.image_cache.get_graphic(&key) {
+            Some(entry) => entry,
             None => {
+                let bytes = self.read_storage(name)?;
+                let tags = Arc::new(Image::metadata(&bytes)?);
+                let is_png = bytes.starts_with(b"\x89PNG");
+                let is_palette = bytes.starts_with(b"BM") || (is_png && bytes.get(25) == Some(&3));
                 let image = Arc::new(
                     Image::decode(&bytes).with_context(|| format!("load graphic {name}"))?,
                 );
                 pixel_count(image.width as i32, image.height as i32)?;
-                self.image_cache.insert(key, image.clone());
-                image
+                let entry = crate::graphics::CachedGraphic {
+                    image,
+                    tags,
+                    is_palette,
+                    is_png,
+                };
+                self.image_cache.insert_graphic(key, entry.clone());
+                entry
             }
         };
-        *budget = budget
-            .checked_sub(image.width as u64 * image.height as u64)
-            .ok_or_else(|| unsupported("image loading execution budget exceeded"))?;
-        Ok((image, tags))
+        crate::charge_budget(
+            budget,
+            entry.image.width as u64 * entry.image.height as u64,
+            "image loading",
+        )?;
+        Ok(entry)
     }
 
     pub(super) fn layer_load_images(
@@ -218,13 +230,13 @@ impl Services {
         } else {
             self.resolve_graphic(&name)?
         };
-        let (mut image, tags) = self.read_graphic(&resolved, budget)?;
+        let graphic = self.read_graphic(&resolved, budget)?;
+        let mut image = graphic.image;
+        let tags = graphic.tags;
         if key & 0xff000000 == 0x03000000 {
-            let bytes = self.read_storage(&resolved)?;
             // Palette keys have no effect on true-color formats.
-            if bytes.starts_with(b"BM")
-                || (bytes.starts_with(b"\x89PNG") && bytes.get(25) == Some(&3))
-            {
+            if graphic.is_palette {
+                let bytes = self.read_storage(&resolved)?;
                 let indices = IndexedImage::decode(&bytes)?;
                 for (p, index) in Arc::make_mut(&mut image)
                     .rgba
@@ -247,12 +259,9 @@ impl Services {
         }
         .or_else(|| self.suggest_graphic(&mask));
         if let Some(mask) = mask {
-            let bytes = self.read_storage(&mask)?;
-            let palette = bytes.starts_with(b"BM")
-                || (bytes.starts_with(b"\x89PNG") && bytes.get(25) == Some(&3));
-            let (mask, _) = self.read_graphic(&mask, budget)?;
+            let mask = self.read_graphic(&mask, budget)?;
             ensure!(
-                image.width == mask.width && image.height == mask.height,
+                image.width == mask.image.width && image.height == mask.image.height,
                 "mask image size mismatch"
             );
             for (p, m) in Arc::make_mut(&mut image)
@@ -260,15 +269,9 @@ impl Services {
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(mask.rgba.as_chunks::<4>().0.iter())
+                .zip(mask.image.rgba.as_chunks::<4>().0.iter())
             {
-                // libpng's RGB-to-gray call in Kirikiri uses zero red/green
-                // coefficients. Gray images already have equal RGB channels.
-                p[3] = if palette {
-                    ((m[0] as u32 * 77 + m[1] as u32 * 150 + m[2] as u32 * 29) >> 8) as u8
-                } else {
-                    m[2]
-                };
+                p[3] = grayscale_channel(m, mask.is_palette);
             }
         }
         if key & 0xff000000 == 0x04000000 {
@@ -324,8 +327,8 @@ impl Services {
             return Ok(Value::NULL);
         }
         let dict = vm.new_dictionary()?;
-        for (name, value) in tags {
-            vm.set_member(&dict, &Value::string(&name), Value::string(&value))?;
+        for (name, value) in tags.iter() {
+            vm.set_member(&dict, &Value::string(name), Value::string(value))?;
         }
         Ok(dict)
     }
@@ -337,23 +340,29 @@ impl Services {
         height: u32,
         budget: &mut u64,
     ) -> Result<Province> {
-        *budget = budget
-            .checked_sub(width as u64 * height as u64)
-            .ok_or_else(|| unsupported("province loading execution budget exceeded"))?;
+        crate::charge_budget(budget, width as u64 * height as u64, "province loading")?;
         let decoded = IndexedImage::decode(&self.read_storage(name)?)
             .with_context(|| format!("load province {name}"))?;
         ensure!(
             decoded.width <= width && decoded.height <= height,
             "province image size mismatch"
         );
-        let mut pixels = vec![0; width as usize * height as usize];
-        for y in 0..height as usize {
-            for x in 0..width as usize {
-                pixels[y * width as usize + x] = decoded.pixels[(y % decoded.height as usize)
-                    * decoded.width as usize
-                    + x % decoded.width as usize];
+        let pixels = if decoded.width == width && decoded.height == height {
+            decoded.pixels
+        } else {
+            let mut pixels = vec![0; width as usize * height as usize];
+            let dw = decoded.width as usize;
+            let dh = decoded.height as usize;
+            let w = width as usize;
+            for y in 0..height as usize {
+                let src_row = &decoded.pixels[(y % dh) * dw..][..dw];
+                let dst_row = &mut pixels[y * w..(y + 1) * w];
+                for x in 0..w {
+                    dst_row[x] = src_row[x % dw];
+                }
             }
-        }
+            pixels
+        };
         Ok(Province {
             width: width as usize,
             height: height as usize,
@@ -456,14 +465,16 @@ mod tests {
         let mut session =
             crate::Session::open(project.path(), Some(saves.path()), None, 100_000).unwrap();
         session.services.image_cache.set_limit(4096);
-        let (first, _) = session
+        let first = session
             .services
             .read_graphic("shared.png", &mut 100_000)
-            .unwrap();
-        let (mut second, _) = session
+            .unwrap()
+            .image;
+        let mut second = session
             .services
             .read_graphic("shared.png", &mut 100_000)
-            .unwrap();
+            .unwrap()
+            .image;
         assert!(Arc::ptr_eq(&first, &second));
         apply_key(&mut second, 0x1fffffff).unwrap();
         assert!(Arc::ptr_eq(&first, &second));
@@ -471,10 +482,11 @@ mod tests {
         assert!(!Arc::ptr_eq(&first, &second));
         assert_eq!(first.rgba[3], 255);
         assert_eq!(second.rgba[3], 0);
-        let (cached, _) = session
+        let cached = session
             .services
             .read_graphic("shared.png", &mut 100_000)
-            .unwrap();
+            .unwrap()
+            .image;
         assert!(Arc::ptr_eq(&first, &cached));
     }
 }

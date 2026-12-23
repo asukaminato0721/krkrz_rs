@@ -1,7 +1,7 @@
 //! Unified member table for `tTJSCustomObject` (tjsObject.cpp / tjsHashSearch.h).
 //! Stores member values, flags, and exact Kirikiri bucket/chain enumeration order
 //! in a single hash table keyed by `HashedKey`.
-use crate::value::{HashedKey, TjsString, Value};
+use crate::value::{HashedKey, Value};
 
 #[derive(Clone, Debug)]
 pub(crate) struct MemberEntry {
@@ -89,20 +89,25 @@ impl MemberTable {
     }
 
     #[inline]
-    pub fn get_touch(&mut self, key: &HashedKey) -> Option<&MemberEntry> {
+    pub fn get_touch_mut(&mut self, key: &HashedKey) -> Option<&mut MemberEntry> {
         let index = self.bucket_index(key.hash);
         let bucket = &mut self.buckets[index];
         if bucket.head.as_ref().is_some_and(|head| head.key == *key) {
-            return bucket.head.as_ref();
+            return bucket.head.as_mut();
         }
         let pos = bucket.chain.iter().position(|entry| entry.key == *key)?;
         if pos > 2 {
             let entry = bucket.chain.remove(pos);
             bucket.chain.insert(0, entry);
-            bucket.chain.first()
+            bucket.chain.first_mut()
         } else {
-            bucket.chain.get(pos)
+            bucket.chain.get_mut(pos)
         }
+    }
+
+    #[inline]
+    pub fn get_touch(&mut self, key: &HashedKey) -> Option<&MemberEntry> {
+        self.get_touch_mut(key).map(|entry| &*entry)
     }
 
     #[inline]
@@ -176,12 +181,6 @@ impl MemberTable {
         self.buckets
             .iter()
             .flat_map(|bucket| bucket.chain.iter().chain(bucket.head.iter()))
-    }
-
-    pub fn keys(&self) -> Vec<TjsString> {
-        self.iter_entries()
-            .map(|entry| entry.key.text.clone())
-            .collect()
     }
 
     pub fn values(&self) -> impl Iterator<Item = &Value> {

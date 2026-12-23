@@ -25,209 +25,237 @@ fn serialize_arc<T: Serialize + ?Sized, S: serde::Serializer>(
     value.as_ref().serialize(serializer)
 }
 
-/// Compact line/column entry stored in `Program::locations` side-table.
+fn serialize_arc_slice<T: Serialize, S: serde::Serializer>(
+    values: &[Arc<T>],
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = serializer.serialize_seq(Some(values.len()))?;
+    for v in values {
+        seq.serialize_element(v.as_ref())?;
+    }
+    seq.end()
+}
+
+/// Compact line/column entry stored in `Program::locations` side-table and `lexer::Token`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct LineCol {
+pub struct LineCol {
     pub line: u32,
     pub column: u32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
 pub enum Argument {
-    Value(usize),
-    Spread(usize),
+    Value(u32),
+    Spread(u32),
     Forward,
-    ForwardFrom(usize),
+    ForwardFrom(u32),
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct CallSite {
+    pub context: Option<u32>,
+    pub args_start: u32,
+    pub args_len: u16,
+    pub result_needed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+pub(crate) struct MethodSite {
+    pub method: u32,
+    pub args_start: u32,
+    pub args_len: u16,
+    pub result_needed: bool,
+}
+
+/// Compact fixed-width (`<= 16` bytes, `Copy`) register bytecode instruction.
+/// Variable-sized payloads live in `Program` side tables referenced by `u32` indices.
+#[derive(Clone, Copy, Debug, Serialize)]
 pub enum Op {
     ParameterRest {
-        out: usize,
-        index: usize,
+        out: u32,
+        index: u32,
     },
     ConstantObject {
-        out: usize,
-        identity: u64,
-        literal: Box<crate::Literal>,
+        out: u32,
+        literal: u32,
     },
     DeleteName {
-        out: usize,
-        name: HashedKey,
+        out: u32,
+        name: u32,
     },
     DeleteLocalError,
     DeleteMember {
-        out: usize,
-        object: usize,
-        key: usize,
+        out: u32,
+        object: u32,
+        key: u32,
     },
     Constant {
-        out: usize,
-        value: Value,
+        out: u32,
+        constant: u32,
     },
     LoadGlobal {
-        out: usize,
+        out: u32,
     },
     LoadThis {
-        out: usize,
+        out: u32,
     },
     LoadSuper {
-        out: usize,
+        out: u32,
     },
     Load {
-        out: usize,
-        name: HashedKey,
+        out: u32,
+        name: u32,
         optional: bool,
         raw: bool,
     },
     Store {
-        name: HashedKey,
-        input: usize,
+        name: u32,
+        input: u32,
         raw: bool,
     },
     Declare {
-        name: HashedKey,
-        input: usize,
+        name: u32,
+        input: u32,
     },
     Move {
-        out: usize,
-        input: usize,
+        out: u32,
+        input: u32,
     },
     Unary {
-        out: usize,
+        out: u32,
+        input: u32,
         op: UnaryOp,
-        input: usize,
     },
     ToBool {
-        out: usize,
-        input: usize,
+        out: u32,
+        input: u32,
     },
     Binary {
-        out: usize,
+        out: u32,
+        left: u32,
+        right: u32,
         op: BinaryOp,
-        left: usize,
-        right: usize,
     },
     Get {
-        out: usize,
-        object: usize,
-        key: usize,
+        out: u32,
+        object: u32,
+        key: u32,
         optional: bool,
         raw: bool,
     },
     GetConst {
-        out: usize,
-        object: usize,
-        key: HashedKey,
+        out: u32,
+        object: u32,
+        key: u32,
         optional: bool,
         raw: bool,
     },
     TypeOfMember {
-        out: usize,
-        object: usize,
-        key: usize,
+        out: u32,
+        object: u32,
+        key: u32,
     },
     Set {
-        object: usize,
-        key: usize,
-        input: usize,
+        object: u32,
+        key: u32,
+        input: u32,
         raw: bool,
     },
     SetConst {
-        object: usize,
-        key: HashedKey,
-        input: usize,
+        object: u32,
+        key: u32,
+        input: u32,
         raw: bool,
     },
     Array {
-        out: usize,
-        items: Vec<usize>,
+        out: u32,
+        start: u32,
+        len: u32,
     },
     Dictionary {
-        out: usize,
-        items: Vec<(usize, usize)>,
+        out: u32,
+        start: u32,
+        len: u32,
     },
     Function {
-        out: usize,
-        #[serde(serialize_with = "serialize_arc")]
-        function: Arc<Function>,
+        out: u32,
+        function: u32,
     },
     Call {
-        out: usize,
-        callee: usize,
-        context: Option<usize>,
-        args: Vec<Argument>,
-        result_needed: bool,
+        out: u32,
+        callee: u32,
+        site: u32,
     },
     CallMethod {
-        out: usize,
-        object: usize,
-        method: HashedKey,
-        args: Vec<Argument>,
-        result_needed: bool,
+        out: u32,
+        object: u32,
+        site: u32,
     },
     Construct {
-        out: usize,
-        callee: usize,
-        args: Vec<Argument>,
+        out: u32,
+        callee: u32,
+        args_start: u32,
+        args_len: u16,
     },
     Class {
-        out: usize,
-        #[serde(serialize_with = "serialize_arc")]
-        definition: Arc<Class>,
+        out: u32,
+        definition: u32,
     },
     Property {
-        out: usize,
-        #[serde(serialize_with = "serialize_arc")]
-        definition: Arc<Property>,
+        out: u32,
+        definition: u32,
     },
     ReadProperty {
-        out: usize,
-        input: usize,
+        out: u32,
+        input: u32,
     },
     WriteProperty {
-        property: usize,
-        input: usize,
+        property: u32,
+        input: u32,
     },
     Eval {
-        out: usize,
-        input: usize,
+        out: u32,
+        input: u32,
         result_needed: bool,
     },
     Jump {
-        target: usize,
+        target: u32,
     },
     JumpUnless {
-        input: usize,
-        target: usize,
+        input: u32,
+        target: u32,
     },
     JumpIf {
-        input: usize,
-        target: usize,
+        input: u32,
+        target: u32,
     },
     EnterWith {
-        input: usize,
+        input: u32,
     },
     LeaveWith,
     With {
-        out: usize,
+        out: u32,
     },
     Try {
-        target: usize,
-        exception: usize,
+        target: u32,
+        exception: u32,
     },
     EndTry,
     Unwind {
-        handlers: usize,
-        withs: usize,
+        handlers: u32,
+        withs: u32,
     },
     Throw {
-        input: usize,
+        input: u32,
     },
     Return {
-        input: usize,
+        input: u32,
     },
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() <= 16);
+const _: () = assert!(std::mem::size_of::<Argument>() <= 8);
 
 /// Constructed on demand for `Host::trace` when instruction tracing is enabled.
 #[derive(Clone, Debug)]
@@ -244,8 +272,38 @@ pub struct Program {
     pub(crate) storage: Arc<str>,
     pub(crate) registers: usize,
     pub(crate) param_count: usize,
+    #[serde(skip)]
+    pub(crate) uses_arguments: bool,
     pub(crate) code: Vec<Op>,
     pub(crate) locations: Vec<LineCol>,
+    pub(crate) constants: Vec<Value>,
+    pub(crate) keys: Vec<HashedKey>,
+    pub(crate) args: Vec<Argument>,
+    pub(crate) call_sites: Vec<CallSite>,
+    pub(crate) method_sites: Vec<MethodSite>,
+    pub(crate) reg_items: Vec<u32>,
+    pub(crate) dict_pairs: Vec<(u32, u32)>,
+    pub(crate) literals: Vec<(u64, crate::Literal)>,
+    #[serde(serialize_with = "serialize_arc_slice")]
+    pub(crate) functions: Vec<Arc<Function>>,
+    #[serde(serialize_with = "serialize_arc_slice")]
+    pub(crate) classes: Vec<Arc<Class>>,
+    #[serde(serialize_with = "serialize_arc_slice")]
+    pub(crate) properties: Vec<Arc<Property>>,
+}
+
+#[inline]
+fn push_idx<T>(table: &mut Vec<T>, item: T) -> u32 {
+    let idx = table.len() as u32;
+    table.push(item);
+    idx
+}
+
+#[inline]
+fn push_slice<T: Copy>(table: &mut Vec<T>, items: &[T]) -> (u32, u32) {
+    let start = table.len() as u32;
+    table.extend_from_slice(items);
+    (start, items.len() as u32)
 }
 
 impl Program {
@@ -254,10 +312,44 @@ impl Program {
             storage,
             registers: 0,
             param_count,
+            uses_arguments: false,
             code: Vec::new(),
             locations: Vec::new(),
+            constants: Vec::new(),
+            keys: Vec::new(),
+            args: Vec::new(),
+            call_sites: Vec::new(),
+            method_sites: Vec::new(),
+            reg_items: Vec::new(),
+            dict_pairs: Vec::new(),
+            literals: Vec::new(),
+            functions: Vec::new(),
+            classes: Vec::new(),
+            properties: Vec::new(),
         }
     }
+
+    pub(crate) fn add_constant(&mut self, value: Value) -> u32 { push_idx(&mut self.constants, value) }
+    pub(crate) fn add_key(&mut self, key: HashedKey) -> u32 { push_idx(&mut self.keys, key) }
+    pub(crate) fn add_args(&mut self, args: &[Argument]) -> (u32, u16) {
+        let (start, len) = push_slice(&mut self.args, args);
+        (start, len as u16)
+    }
+    pub(crate) fn add_call_site(&mut self, context: Option<u32>, args: &[Argument], result_needed: bool) -> u32 {
+        let (args_start, args_len) = self.add_args(args);
+        push_idx(&mut self.call_sites, CallSite { context, args_start, args_len, result_needed })
+    }
+    pub(crate) fn add_method_site(&mut self, method: HashedKey, args: &[Argument], result_needed: bool) -> u32 {
+        let method = self.add_key(method);
+        let (args_start, args_len) = self.add_args(args);
+        push_idx(&mut self.method_sites, MethodSite { method, args_start, args_len, result_needed })
+    }
+    pub(crate) fn add_reg_items(&mut self, items: &[u32]) -> (u32, u32) { push_slice(&mut self.reg_items, items) }
+    pub(crate) fn add_dict_pairs(&mut self, pairs: &[(u32, u32)]) -> (u32, u32) { push_slice(&mut self.dict_pairs, pairs) }
+    pub(crate) fn add_literal(&mut self, identity: u64, literal: crate::Literal) -> u32 { push_idx(&mut self.literals, (identity, literal)) }
+    pub(crate) fn add_function(&mut self, function: Function) -> u32 { push_idx(&mut self.functions, Arc::new(function)) }
+    pub(crate) fn add_class(&mut self, class: Class) -> u32 { push_idx(&mut self.classes, Arc::new(class)) }
+    pub(crate) fn add_property(&mut self, property: Property) -> u32 { push_idx(&mut self.properties, Arc::new(property)) }
 }
 
 /// Request context for a host native operation invocation.
@@ -315,7 +407,7 @@ const EVAL_CACHE_LIMIT: usize = 256;
 
 /// Zero-allocation UTF-16 ASCII matcher for built-in string/regexp method names.
 #[inline]
-fn match_ascii_utf16<T>(units: &[u16], parse: fn(&str) -> Option<T>) -> Option<T> {
+pub(crate) fn match_ascii_utf16<T>(units: &[u16], parse: fn(&str) -> Option<T>) -> Option<T> {
     if units.len() > 16 {
         return None;
     }
@@ -546,7 +638,7 @@ impl Vm {
         template
     }
 
-    pub(crate) fn allocate(&mut self, kind: ObjectKind) -> Result<Value> {
+    pub(crate) fn allocate_id(&mut self, kind: ObjectKind) -> Result<(usize, Value)> {
         if self.objects.len() >= 100_000 {
             return Err(unsupported("TJS object allocation limit exceeded"));
         }
@@ -562,11 +654,16 @@ impl Vm {
         obj.hash_generation = self.hash_generation;
         let id = self.objects.alloc(obj);
         self.allocations_since_gc += 1;
-        Ok(if bound {
+        let val = if bound {
             Value::bound_object(id)
         } else {
             Value::object(id)
-        })
+        };
+        Ok((id, val))
+    }
+
+    pub(crate) fn allocate(&mut self, kind: ObjectKind) -> Result<Value> {
+        Ok(self.allocate_id(kind)?.1)
     }
 
     #[inline]
@@ -633,11 +730,16 @@ impl Vm {
     }
 
     pub fn new_array(&mut self, items: Vec<Value>) -> Result<Value> {
-        let class = self.global("Array").context("Array class is missing")?;
+        static ARRAY_KEY: std::sync::OnceLock<HashedKey> = std::sync::OnceLock::new();
+        let key = ARRAY_KEY.get_or_init(|| HashedKey::from_str("Array"));
+        let class = self.objects[0]
+            .members_ref()
+            .and_then(|table| table.get(key))
+            .map(|entry| entry.value.clone())
+            .context("Array class is missing")?;
         let class_id = self.object_id(&class)?;
         let template = self.class_template(class_id);
-        let value = self.allocate(ObjectKind::Array(items))?;
-        let id = self.object_id(&value)?;
+        let (id, value) = self.allocate_id(ObjectKind::Array(items))?;
         self.objects[id].template = Some(template);
         Ok(value)
     }
@@ -665,8 +767,7 @@ impl Vm {
     /// script-visible Array class that plugins can extend.
     pub fn new_native_array(&mut self, items: Vec<Value>) -> Result<Value> {
         let template = self.class_template(self.native_array_class);
-        let value = self.allocate(ObjectKind::Array(items))?;
-        let id = self.object_id(&value)?;
+        let (id, value) = self.allocate_id(ObjectKind::Array(items))?;
         self.objects[id].template = Some(template);
         Ok(value)
     }
@@ -808,7 +909,7 @@ impl Vm {
     ) -> Result<Value> {
         let mut frame = Frame::global();
         frame.context = self.object_id(context)?;
-        self.run(program, host, budget, frame)
+        self.run(program, host, budget, frame, &[])
     }
 
     /// Invoke a script callback from a native service using the same budget.
@@ -825,10 +926,7 @@ impl Vm {
         let Ok(id) = self.object_id(function) else {
             return Ok(false);
         };
-        if !matches!(
-            self.objects[id].kind,
-            ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Method { .. }
-        ) {
+        if !self.objects[id].is_callable() {
             return Ok(false);
         }
         self.invoke_result(function, context, args, host, budget, false)?;
@@ -853,7 +951,7 @@ impl Vm {
         host: &mut impl Host,
         budget: &mut u64,
     ) -> Result<Value> {
-        self.run(program, host, budget, Frame::global())
+        self.run(program, host, budget, Frame::global(), &[])
     }
 
     pub(crate) fn run(
@@ -861,7 +959,8 @@ impl Vm {
         program: &Program,
         host: &mut impl Host,
         budget: &mut u64,
-        frame: Frame,
+        mut frame: Frame,
+        args: &[Value],
     ) -> Result<Value> {
         if self.depth >= 128 {
             return Err(unsupported("TJS call stack depth exceeded"));
@@ -873,10 +972,19 @@ impl Vm {
         });
         let base = self.stack.len();
         self.stack.resize(base + program.registers, Value::Void);
-        for (i, arg) in frame.arguments.iter().take(program.param_count).enumerate() {
+        for (i, arg) in args.iter().take(program.param_count).enumerate() {
             self.stack[base + i] = arg.clone();
         }
-        let result = self.run_inner(program, host, budget, frame, base);
+        if program.uses_arguments {
+            let mut arg_buf = self.take_arg_vec();
+            arg_buf.extend_from_slice(args);
+            frame.arguments = arg_buf;
+        }
+        let result = self.run_inner(program, host, budget, &mut frame, base);
+        if program.uses_arguments {
+            let arg_buf = std::mem::take(&mut frame.arguments);
+            self.recycle_arg_vec(arg_buf);
+        }
         self.stack.truncate(base);
         self.stack_locations.pop();
         self.depth -= 1;
@@ -952,13 +1060,15 @@ impl Vm {
         out: &mut Vec<Value>,
     ) -> Result<()> {
         let registers = &self.stack[base..];
-        for arg in args {
+        for &arg in args {
             let expanded: &[Value] = match arg {
-                Argument::Value(r) => std::slice::from_ref(&registers[*r]),
+                Argument::Value(r) => std::slice::from_ref(&registers[r as usize]),
                 Argument::Forward => forwarded,
-                Argument::ForwardFrom(start) => forwarded.get(*start..).unwrap_or_default(),
+                Argument::ForwardFrom(start) => {
+                    forwarded.get(start as usize..).unwrap_or_default()
+                }
                 Argument::Spread(r) => {
-                    let id = self.object_id(&registers[*r])?;
+                    let id = self.object_id(&registers[r as usize])?;
                     let ObjectKind::Array(items) = &self.objects[id].kind else {
                         bail!("argument expansion requires Array");
                     };
@@ -973,12 +1083,31 @@ impl Vm {
         Ok(())
     }
 
+    fn with_expanded_args<T>(
+        &mut self,
+        args: &[Argument],
+        base: usize,
+        forwarded: &[Value],
+        f: impl FnOnce(&mut Self, &[Value]) -> Result<T>,
+    ) -> Result<T> {
+        if args.is_empty() {
+            return f(self, &[]);
+        }
+        let mut expanded = self.take_arg_vec();
+        let res = match self.expand_args_into(args, base, forwarded, &mut expanded) {
+            Ok(()) => f(self, &expanded),
+            Err(e) => Err(e),
+        };
+        self.recycle_arg_vec(expanded);
+        res
+    }
+
     fn run_inner(
         &mut self,
         program: &Program,
         host: &mut impl Host,
         budget: &mut u64,
-        mut frame: Frame,
+        frame: &mut Frame,
         base: usize,
     ) -> Result<Value> {
         let code = &program.code;
@@ -995,6 +1124,7 @@ impl Vm {
             }
             *budget -= 1;
             self.executed += 1;
+            let op = code[ip];
             if host.trace_enabled() {
                 let instruction = Instruction {
                     location: SourceLocation {
@@ -1002,57 +1132,58 @@ impl Vm {
                         line: loc.line as usize,
                         column: loc.column as usize,
                     },
-                    op: code[ip].clone(),
+                    op,
                 };
                 host.trace(&instruction)
                     .map_err(|e| unsupported(format!("trace failed: {e:#}")))?;
             }
             let executing = ip;
             ip += 1;
-            let op = &code[executing];
 
             // Fast inline handling for pure register/control-flow ops that cannot call out.
             let step_result: Result<Option<Value>> = match op {
                 Op::Move { out, input } => {
-                    let v = self.stack[base + *input].clone();
-                    self.stack[base + *out] = v;
+                    let v = self.stack[base + input as usize].clone();
+                    self.stack[base + out as usize] = v;
                     Ok(None)
                 }
-                Op::Constant { out, value } => {
-                    self.stack[base + *out] = value.clone();
+                Op::Constant { out, constant } => {
+                    self.stack[base + out as usize] = program.constants[constant as usize].clone();
                     Ok(None)
                 }
                 Op::LoadGlobal { out } => {
-                    self.stack[base + *out] = Value::object(0);
+                    self.stack[base + out as usize] = Value::object(0);
                     Ok(None)
                 }
                 Op::LoadThis { out } => {
-                    self.stack[base + *out] = Value::bound_object(frame.context);
+                    self.stack[base + out as usize] = Value::bound_object(frame.context);
                     Ok(None)
                 }
                 Op::Jump { target } => {
-                    ip = *target;
+                    ip = target as usize;
                     Ok(None)
                 }
-                Op::JumpUnless { input, target } => match self.stack[base + *input].truth() {
-                    Ok(true) => Ok(None),
-                    Ok(false) => {
-                        ip = *target;
-                        Ok(None)
+                Op::JumpUnless { input, target } => {
+                    match self.stack[base + input as usize].truth() {
+                        Ok(true) => Ok(None),
+                        Ok(false) => {
+                            ip = target as usize;
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
                     }
-                    Err(e) => Err(e),
-                },
-                Op::JumpIf { input, target } => match self.stack[base + *input].truth() {
+                }
+                Op::JumpIf { input, target } => match self.stack[base + input as usize].truth() {
                     Ok(true) => {
-                        ip = *target;
+                        ip = target as usize;
                         Ok(None)
                     }
                     Ok(false) => Ok(None),
                     Err(e) => Err(e),
                 },
-                Op::ToBool { out, input } => match self.stack[base + *input].truth() {
+                Op::ToBool { out, input } => match self.stack[base + input as usize].truth() {
                     Ok(b) => {
-                        self.stack[base + *out] = Value::Integer(i64::from(b));
+                        self.stack[base + out as usize] = Value::Integer(i64::from(b));
                         Ok(None)
                     }
                     Err(e) => Err(e),
@@ -1063,9 +1194,11 @@ impl Vm {
                     left,
                     right,
                 } if !matches!(bin_op, BinaryOp::InContextOf | BinaryOp::InstanceOf) => {
-                    match self.stack[base + *left].binary_op(*bin_op, &self.stack[base + *right]) {
+                    match self.stack[base + left as usize]
+                        .binary_op(bin_op, &self.stack[base + right as usize])
+                    {
                         Ok(v) => {
-                            self.stack[base + *out] = v;
+                            self.stack[base + out as usize] = v;
                             Ok(None)
                         }
                         Err(e) => Err(e),
@@ -1076,19 +1209,19 @@ impl Vm {
                     op: un_op,
                     input,
                 } if !matches!(un_op, UnaryOp::IsValid | UnaryOp::Invalidate) => {
-                    match self.stack[base + *input].unary_op(*un_op) {
+                    match self.stack[base + input as usize].unary_op(un_op) {
                         Ok(v) => {
-                            self.stack[base + *out] = v;
+                            self.stack[base + out as usize] = v;
                             Ok(None)
                         }
                         Err(e) => Err(e),
                     }
                 }
-                Op::Return { input } => Ok(Some(self.stack[base + *input].clone())),
+                Op::Return { input } => Ok(Some(self.stack[base + input as usize].clone())),
                 Op::Try { target, exception } => {
                     frame.handlers.push(Handler {
-                        target: *target,
-                        exception: *exception,
+                        target: target as usize,
+                        exception: exception as usize,
                         withs: frame.withs.len(),
                     });
                     Ok(None)
@@ -1099,9 +1232,11 @@ impl Vm {
                     .context("TJS handler stack underflow")
                     .map(|_| None),
                 Op::Unwind { handlers, withs } => {
-                    if *handlers <= frame.handlers.len() && *withs <= frame.withs.len() {
-                        frame.handlers.truncate(*handlers);
-                        frame.withs.truncate(*withs);
+                    let handlers = handlers as usize;
+                    let withs = withs as usize;
+                    if handlers <= frame.handlers.len() && withs <= frame.withs.len() {
+                        frame.handlers.truncate(handlers);
+                        frame.withs.truncate(withs);
                         Ok(None)
                     } else {
                         Err(anyhow::anyhow!("invalid TJS unwind depth"))
@@ -1114,14 +1249,14 @@ impl Vm {
                     .map(|_| None),
                 Op::With { out } => match frame.withs.last() {
                     Some(v) => {
-                        self.stack[base + *out] = v.clone();
+                        self.stack[base + out as usize] = v.clone();
                         Ok(None)
                     }
                     None => Err(anyhow::anyhow!("dot member outside with")),
                 },
                 _ => {
                     self.stack_locations[frame_loc_idx].line = loc.line;
-                    self.exec_complex_op(op, &mut frame, base, host, budget)
+                    self.exec_complex_op(op, program, frame, base, host, budget)
                 }
             };
 
@@ -1166,7 +1301,8 @@ impl Vm {
     #[allow(clippy::too_many_arguments)]
     fn exec_complex_op(
         &mut self,
-        op: &Op,
+        op: Op,
+        program: &Program,
         frame: &mut Frame,
         base: usize,
         host: &mut impl Host,
@@ -1179,22 +1315,27 @@ impl Vm {
                 ));
             }
             Op::DeleteName { out, name } => {
-                let key = Value::String(name.text.clone());
+                let key = Value::String(program.keys[name as usize].text.clone());
                 let context = if self.has_member(&Value::object(frame.context), &key)? {
                     frame.context
                 } else {
                     0
                 };
-                self.stack[base + *out] = self.delete_member(&Value::object(context), &key)?;
+                self.stack[base + out as usize] =
+                    self.delete_member(&Value::object(context), &key)?;
             }
             Op::DeleteMember { out, object, key } => {
-                let obj = self.stack[base + *object].clone();
-                let k = self.stack[base + *key].clone();
-                self.stack[base + *out] = self.delete_member(&obj, &k)?;
+                let obj = self.stack[base + object as usize].clone();
+                let k = self.stack[base + key as usize].clone();
+                self.stack[base + out as usize] = self.delete_member(&obj, &k)?;
             }
             Op::ParameterRest { out, index } => {
-                let slice = frame.arguments.get(*index..).unwrap_or_default().to_vec();
-                self.stack[base + *out] = self.new_array(slice)?;
+                let slice = frame
+                    .arguments
+                    .get(index as usize..)
+                    .unwrap_or_default()
+                    .to_vec();
+                self.stack[base + out as usize] = self.new_array(slice)?;
             }
             Op::LoadSuper { out } => {
                 let owner = frame.owner.context("super outside class method")?;
@@ -1206,9 +1347,9 @@ impl Vm {
                         .clone(),
                     _ => bail!("invalid super owner"),
                 };
-                let base_val = self.run(&base_expr, host, budget, Frame::global())?;
+                let base_val = self.run(&base_expr, host, budget, Frame::global(), &[])?;
                 let base_id = self.object_id(&base_val)?;
-                self.stack[base + *out] = self.allocate(ObjectKind::Super {
+                self.stack[base + out as usize] = self.allocate(ObjectKind::Super {
                     bases: vec![base_id],
                     context: frame.context,
                 })?;
@@ -1219,15 +1360,18 @@ impl Vm {
                 optional,
                 raw,
             } => {
-                self.stack[base + *out] =
-                    self.load_name(frame, name, *optional, *raw, host, budget)?;
+                let key = &program.keys[name as usize];
+                self.stack[base + out as usize] =
+                    self.load_name(frame, key, optional, raw, host, budget)?;
             }
             Op::Declare { name, input } => {
-                let value = self.stack[base + *input].clone();
-                self.set_member_key(frame.context, name.clone(), value, 0)?;
+                let value = self.stack[base + input as usize].clone();
+                let key = program.keys[name as usize].clone();
+                self.set_member_key(frame.context, key, value, 0)?;
             }
             Op::Store { name, input, raw } => {
-                let value = self.stack[base + *input].clone();
+                let value = self.stack[base + input as usize].clone();
+                let name = &program.keys[name as usize];
                 let ctx_val = Value::object(frame.context);
                 self.object_id(&ctx_val)?;
                 let key_val = Value::String(name.text.clone());
@@ -1267,7 +1411,7 @@ impl Vm {
                     &key_val,
                     Some(name),
                     value,
-                    *raw,
+                    raw,
                     0,
                     host,
                     budget,
@@ -1278,16 +1422,16 @@ impl Vm {
                 op: UnaryOp::IsValid,
                 input,
             } => {
-                let v = self.stack[base + *input].clone();
-                self.stack[base + *out] = self.is_valid(&v)?;
+                let v = self.stack[base + input as usize].clone();
+                self.stack[base + out as usize] = self.is_valid(&v)?;
             }
             Op::Unary {
                 out,
                 op: UnaryOp::Invalidate,
                 input,
             } => {
-                let v = self.stack[base + *input].clone();
-                self.stack[base + *out] = self.invalidate(&v, host, budget)?;
+                let v = self.stack[base + input as usize].clone();
+                self.stack[base + out as usize] = self.invalidate(&v, host, budget)?;
             }
             Op::Binary {
                 out,
@@ -1295,10 +1439,10 @@ impl Vm {
                 left,
                 right,
             } => {
-                let Value::Object(mut object) = self.stack[base + *left] else {
+                let Value::Object(mut object) = self.stack[base + left as usize] else {
                     bail!("incontextof requires an object");
                 };
-                let right_val = self.stack[base + *right].clone();
+                let right_val = self.stack[base + right as usize].clone();
                 let Value::Object(context) = right_val else {
                     bail!("incontextof context must be an object");
                 };
@@ -1306,7 +1450,7 @@ impl Vm {
                     self.object_handle(&right_val)?;
                 }
                 object.set_context(context.object());
-                self.stack[base + *out] = Value::Object(object);
+                self.stack[base + out as usize] = Value::Object(object);
             }
             Op::Binary {
                 out,
@@ -1314,9 +1458,9 @@ impl Vm {
                 left,
                 right,
             } => {
-                let lhs = self.stack[base + *left].clone();
-                let rhs = self.stack[base + *right].text();
-                self.stack[base + *out] = self.instance_of(&lhs, &rhs)?;
+                let lhs = self.stack[base + left as usize].clone();
+                let rhs = self.stack[base + right as usize].text();
+                self.stack[base + out as usize] = self.instance_of(&lhs, &rhs)?;
             }
             Op::Get {
                 out,
@@ -1325,10 +1469,11 @@ impl Vm {
                 optional,
                 raw,
             } => {
-                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
-                let k = self.stack[base + *key].clone();
-                self.stack[base + *out] =
-                    self.get_property(&receiver, &k, *optional, *raw, host, budget)?;
+                let receiver =
+                    Self::property_receiver(&self.stack[base + object as usize], frame.context);
+                let k = self.stack[base + key as usize].clone();
+                self.stack[base + out as usize] =
+                    self.get_property(&receiver, &k, optional, raw, host, budget)?;
             }
             Op::GetConst {
                 out,
@@ -1337,18 +1482,21 @@ impl Vm {
                 optional,
                 raw,
             } => {
-                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let receiver =
+                    Self::property_receiver(&self.stack[base + object as usize], frame.context);
+                let key = &program.keys[key as usize];
                 let k = Value::String(key.text.clone());
-                self.stack[base + *out] = self
-                    .get_property_hashed(&receiver, &k, Some(key), *optional, *raw, host, budget)?
+                self.stack[base + out as usize] = self
+                    .get_property_hashed(&receiver, &k, Some(key), optional, raw, host, budget)?
                     .0;
             }
             Op::TypeOfMember { out, object, key } => {
-                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
-                let k = self.stack[base + *key].clone();
+                let receiver =
+                    Self::property_receiver(&self.stack[base + object as usize], frame.context);
+                let k = self.stack[base + key as usize].clone();
                 let (value, found) =
                     self.get_property_hashed(&receiver, &k, None, true, false, host, budget)?;
-                self.stack[base + *out] = if !found {
+                self.stack[base + out as usize] = if !found {
                     Value::string("undefined")
                 } else {
                     Value::string(value.type_name())
@@ -1360,10 +1508,11 @@ impl Vm {
                 input,
                 raw,
             } => {
-                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
-                let k = self.stack[base + *key].clone();
-                let val = self.stack[base + *input].clone();
-                self.set_property(&receiver, &k, val, *raw, host, budget)?;
+                let receiver =
+                    Self::property_receiver(&self.stack[base + object as usize], frame.context);
+                let k = self.stack[base + key as usize].clone();
+                let val = self.stack[base + input as usize].clone();
+                self.set_property(&receiver, &k, val, raw, host, budget)?;
             }
             Op::SetConst {
                 object,
@@ -1371,16 +1520,15 @@ impl Vm {
                 input,
                 raw,
             } => {
-                let receiver = Self::property_receiver(&self.stack[base + *object], frame.context);
+                let receiver =
+                    Self::property_receiver(&self.stack[base + object as usize], frame.context);
+                let key = &program.keys[key as usize];
                 let k = Value::String(key.text.clone());
-                let val = self.stack[base + *input].clone();
-                self.set_property_hashed(&receiver, &k, Some(key), val, *raw, 0, host, budget)?;
+                let val = self.stack[base + input as usize].clone();
+                self.set_property_hashed(&receiver, &k, Some(key), val, raw, 0, host, budget)?;
             }
-            Op::ConstantObject {
-                out,
-                identity,
-                literal,
-            } => {
+            Op::ConstantObject { out, literal } => {
+                let (identity, literal) = &program.literals[literal as usize];
                 let value = if let Some(value) = self.literal_objects.get(identity) {
                     value.clone()
                 } else {
@@ -1388,116 +1536,113 @@ impl Vm {
                     self.literal_objects.insert(*identity, value.clone());
                     value
                 };
-                self.stack[base + *out] = value;
+                self.stack[base + out as usize] = value;
             }
-            Op::Array { out, items } => {
+            Op::Array { out, start, len } => {
+                let items = &program.reg_items[start as usize..(start + len) as usize];
                 let elems: Vec<Value> = items
                     .iter()
-                    .map(|i| self.stack[base + *i].clone())
+                    .map(|&i| self.stack[base + i as usize].clone())
                     .collect();
-                self.stack[base + *out] = self.new_array(elems)?;
+                self.stack[base + out as usize] = self.new_array(elems)?;
             }
-            Op::Dictionary { out, items } => {
+            Op::Dictionary { out, start, len } => {
+                let items = &program.dict_pairs[start as usize..(start + len) as usize];
                 let value = self.allocate(ObjectKind::Dictionary)?;
                 let dict_id = self.object_id(&value)?;
                 for &(key, input) in items {
-                    let key_str =
-                        HashedKey::from_tjs_string(self.stack[base + key].to_tjs_string()?);
-                    let val = self.stack[base + input].clone();
+                    let key_str = HashedKey::from_tjs_string(
+                        self.stack[base + key as usize].to_tjs_string()?,
+                    );
+                    let val = self.stack[base + input as usize].clone();
                     self.set_member_key(dict_id, key_str, val, 0)?;
                 }
-                self.stack[base + *out] = value;
+                self.stack[base + out as usize] = value;
             }
             Op::Function { out, function } => {
-                self.stack[base + *out] =
-                    self.allocate(ObjectKind::Function(Arc::clone(function)))?;
+                self.stack[base + out as usize] =
+                    self.allocate(ObjectKind::Function(Arc::clone(
+                        &program.functions[function as usize],
+                    )))?;
             }
-            Op::Call {
-                out,
-                callee,
-                context,
-                args,
-                result_needed,
-            } => {
-                let callee_val = self.stack[base + *callee].clone();
+            Op::Call { out, callee, site } => {
+                let site = program.call_sites[site as usize];
+                let args = &program.args
+                    [site.args_start as usize..site.args_start as usize + site.args_len as usize];
+                let callee_val = self.stack[base + callee as usize].clone();
                 let static_call = self
                     .object_id(&callee_val)
                     .ok()
                     .is_some_and(|id| self.objects[id].native_static);
-                let ctx_val = context
-                    .as_ref()
+                let ctx_val = site
+                    .context
                     .filter(|_| !static_call)
-                    .and_then(|r| match &self.stack[base + *r] {
+                    .and_then(|r| match &self.stack[base + r as usize] {
                         Value::Object(reference) => reference.context().map(Value::object),
                         value => Some(value.clone()),
                     })
                     .unwrap_or_else(|| Value::object(frame.context));
-                let mut expanded = self.take_arg_vec();
-                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
-                let call_res = match expand_res {
-                    Ok(()) => self.invoke_result(
-                        &callee_val,
-                        &ctx_val,
-                        &expanded,
-                        host,
-                        budget,
-                        *result_needed,
-                    ),
-                    Err(e) => Err(e),
-                };
-                self.recycle_arg_vec(expanded);
-                self.stack[base + *out] = call_res?;
+                self.stack[base + out as usize] =
+                    self.with_expanded_args(args, base, &frame.arguments, |vm, expanded| {
+                        vm.invoke_result(
+                            &callee_val,
+                            &ctx_val,
+                            expanded,
+                            host,
+                            budget,
+                            site.result_needed,
+                        )
+                    })?;
             }
-            Op::CallMethod {
+            Op::CallMethod { out, object, site } => {
+                let site = program.method_sites[site as usize];
+                let method = &program.keys[site.method as usize];
+                let args = &program.args
+                    [site.args_start as usize..site.args_start as usize + site.args_len as usize];
+                let obj_val = self.stack[base + object as usize].clone();
+                self.stack[base + out as usize] =
+                    self.with_expanded_args(args, base, &frame.arguments, |vm, expanded| {
+                        vm.call_method_direct(
+                            &obj_val,
+                            method,
+                            frame.context,
+                            expanded,
+                            host,
+                            budget,
+                            site.result_needed,
+                        )
+                    })?;
+            }
+            Op::Construct {
                 out,
-                object,
-                method,
-                args,
-                result_needed,
+                callee,
+                args_start,
+                args_len,
             } => {
-                let obj_val = self.stack[base + *object].clone();
-                let mut expanded = self.take_arg_vec();
-                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
-                let call_res = match expand_res {
-                    Ok(()) => self.call_method_direct(
-                        &obj_val,
-                        method,
-                        frame.context,
-                        &expanded,
-                        host,
-                        budget,
-                        *result_needed,
-                    ),
-                    Err(e) => Err(e),
-                };
-                self.recycle_arg_vec(expanded);
-                self.stack[base + *out] = call_res?;
-            }
-            Op::Construct { out, callee, args } => {
-                let callee_val = self.stack[base + *callee].clone();
-                let mut expanded = self.take_arg_vec();
-                let expand_res = self.expand_args_into(args, base, &frame.arguments, &mut expanded);
-                let call_res = match expand_res {
-                    Ok(()) => self.construct(&callee_val, &expanded, host, budget),
-                    Err(e) => Err(e),
-                };
-                self.recycle_arg_vec(expanded);
-                self.stack[base + *out] = call_res?;
+                let args =
+                    &program.args[args_start as usize..args_start as usize + args_len as usize];
+                let callee_val = self.stack[base + callee as usize].clone();
+                self.stack[base + out as usize] =
+                    self.with_expanded_args(args, base, &frame.arguments, |vm, expanded| {
+                        vm.construct(&callee_val, expanded, host, budget)
+                    })?;
             }
             Op::Class { out, definition } => {
-                self.stack[base + *out] = self.define_class(Arc::clone(definition))?;
+                self.stack[base + out as usize] =
+                    self.define_class(Arc::clone(&program.classes[definition as usize]))?;
             }
             Op::Property { out, definition } => {
-                self.stack[base + *out] = self.define_property(definition, None)?;
+                self.stack[base + out as usize] =
+                    self.define_property(&program.properties[definition as usize], None)?;
             }
             Op::ReadProperty { out, input } => {
-                let v = self.stack[base + *input].clone();
-                self.stack[base + *out] =
+                let v = self.stack[base + input as usize].clone();
+                self.stack[base + out as usize] =
                     self.read_property(&v, &Value::object(frame.context), host, budget)?;
             }
             Op::WriteProperty { property, input } => {
-                let prop = self.stack[base + *property].clone();
-                let val = self.stack[base + *input].clone();
+                let prop = self.stack[base + property as usize].clone();
+                let val = self.stack[base + input as usize].clone();
                 self.write_property(&prop, &Value::object(frame.context), val, host, budget)?;
             }
             Op::Eval {
@@ -1505,20 +1650,20 @@ impl Vm {
                 input,
                 result_needed,
             } => {
-                let source = self.stack[base + *input].text();
-                let p = self.compile_cached("<eval operator>", &source, *result_needed)?;
+                let source = self.stack[base + input as usize].text();
+                let p = self.compile_cached("<eval operator>", &source, result_needed)?;
                 // TJS eval sees the current object context, not local lexical variables.
                 let mut eval = Frame::global();
                 eval.context = frame.context;
-                self.stack[base + *out] = self.run(&p, host, budget, eval)?;
+                self.stack[base + out as usize] = self.run(&p, host, budget, eval, &[])?;
             }
             Op::EnterWith { input } => {
-                let v = self.stack[base + *input].clone();
+                let v = self.stack[base + input as usize].clone();
                 self.object_id(&v)?;
                 frame.withs.push(v);
             }
             Op::Throw { input } => {
-                let value = self.stack[base + *input].clone();
+                let value = self.stack[base + input as usize].clone();
                 let message = self
                     .get_member(&value, &Value::string("message"), true)
                     .ok()
@@ -1756,12 +1901,11 @@ impl Vm {
                     None => self.object_handle(context)?,
                 };
                 frame.owner = owner;
-                frame.arguments = args.to_vec();
                 ensure!(
                     self.objects.get(frame.context).is_some(),
                     "invalid TJS bound context"
                 );
-                self.run(&function.program, host, budget, frame)
+                self.run(&function.program, host, budget, frame, args)
             }
             CallTarget::Method(receiver, method) => {
                 self.bound_method(&receiver, method, args, host, budget, result_needed)
@@ -1805,11 +1949,15 @@ impl NativeBinding<'_> {
         self.receiver.clone()
     }
 
-    pub fn method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+    fn bind_method(&mut self, member: &str, operation: &str, flags: u32) -> Result<&mut Self> {
         let value = self.vm.allocate_host_fn(self.tag, operation)?;
         self.vm
-            .set_member_key(self.receiver_id, HashedKey::from_str(member), value, 0)?;
+            .set_member_key(self.receiver_id, HashedKey::from_str(member), value, flags)?;
         Ok(self)
+    }
+
+    pub fn method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
+        self.bind_method(member, operation, 0)
     }
 
     pub fn methods(&mut self, names: &[&str]) -> Result<&mut Self> {
@@ -1820,13 +1968,19 @@ impl NativeBinding<'_> {
     }
 
     pub fn static_method(&mut self, member: &str, operation: &str) -> Result<&mut Self> {
-        let value = self.vm.allocate_host_fn(self.tag, operation)?;
-        self.vm.set_member_key(
-            self.receiver_id,
-            HashedKey::from_str(member),
-            value,
-            crate::scripts_ex::STATIC,
-        )?;
+        self.bind_method(member, operation, crate::scripts_ex::STATIC)
+    }
+
+    fn bind_property(
+        &mut self,
+        name: &str,
+        getter: Option<Value>,
+        setter: Option<Value>,
+        flags: u32,
+    ) -> Result<&mut Self> {
+        let property = self.vm.allocate(ObjectKind::Property { getter, setter })?;
+        self.vm
+            .set_member_key(self.receiver_id, HashedKey::from_str(name), property, flags)?;
         Ok(self)
     }
 
@@ -1861,10 +2015,7 @@ impl NativeBinding<'_> {
         let setter = setter
             .map(|n| self.vm.allocate_host_fn(self.tag, n))
             .transpose()?;
-        let property = self.vm.allocate(ObjectKind::Property { getter, setter })?;
-        self.vm
-            .set_member_key(self.receiver_id, HashedKey::from_str(name), property, flags)?;
-        Ok(self)
+        self.bind_property(name, getter, setter, flags)
     }
 
     pub fn ro_properties(&mut self, names: &[&str]) -> Result<&mut Self> {
@@ -1904,5 +2055,42 @@ impl NativeBinding<'_> {
             crate::scripts_ex::STATIC,
         )?;
         Ok(self)
+    }
+
+    /// Bind a property whose getter/setter carry packed `(domain, op_id)` tags
+    /// for O(1) integer dispatch inside the host domain.
+    pub fn tagged_property(
+        &mut self,
+        name: &str,
+        get_op: Option<u16>,
+        set_op: Option<u16>,
+    ) -> Result<&mut Self> {
+        self.tagged_property_with_flags(name, get_op, set_op, 0)
+    }
+
+    pub fn tagged_static_property(
+        &mut self,
+        name: &str,
+        get_op: Option<u16>,
+        set_op: Option<u16>,
+    ) -> Result<&mut Self> {
+        self.tagged_property_with_flags(name, get_op, set_op, crate::scripts_ex::STATIC)
+    }
+
+    fn tagged_property_with_flags(
+        &mut self,
+        name: &str,
+        get_op: Option<u16>,
+        set_op: Option<u16>,
+        flags: u32,
+    ) -> Result<&mut Self> {
+        let domain = self.tag.domain();
+        let getter = get_op
+            .map(|op| self.vm.allocate_host_fn(HostTag::pack(domain, op), name))
+            .transpose()?;
+        let setter = set_op
+            .map(|op| self.vm.allocate_host_fn(HostTag::pack(domain, op), name))
+            .transpose()?;
+        self.bind_property(name, getter, setter, flags)
     }
 }

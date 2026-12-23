@@ -1,7 +1,7 @@
 //! Kirikiri sample-frame loop metadata. See upstream sound/WaveLoopManager.cpp.
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{cmp::Reverse, collections::BTreeMap};
+use std::cmp::Reverse;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum Condition {
@@ -63,13 +63,13 @@ impl LoopInfo {
                 let tail = source
                     .split_once(key)
                     .context("missing legacy SLI field")?
-                    .1;
-                let value: String = tail
-                    .trim_start()
-                    .chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect();
-                value.parse().context("invalid legacy SLI integer")
+                    .1
+                    .trim_start();
+                let digits = tail
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                tail[..digits].parse().context("invalid legacy SLI integer")
             };
             let to = field("LoopStart=")?;
             let length = field("LoopLength=")?;
@@ -92,103 +92,122 @@ impl LoopInfo {
                     info.links.len() + info.labels.len() < 65_536,
                     "SLI event limit exceeded"
                 );
-                let kind = parser.word()?.to_ascii_lowercase();
+                let kind = parser.word()?;
+                let is_link = if kind.eq_ignore_ascii_case("link") {
+                    true
+                } else if kind.eq_ignore_ascii_case("label") {
+                    false
+                } else {
+                    bail!("unsupported SLI entity {}", kind.to_ascii_lowercase());
+                };
                 parser.expect('{')?;
-                let mut fields = BTreeMap::new();
-                loop {
-                    parser.skip();
-                    if parser.eat('}') {
-                        break;
-                    }
-                    let key = parser.word()?.to_ascii_lowercase();
+                let mut seen = 0u8;
+                let mut link = Link::default();
+                let mut label = Label::default();
+                parser.skip();
+                while !parser.eat('}') {
+                    let key = parser.word()?;
                     parser.expect('=')?;
                     parser.skip();
                     let quoted = parser.eat('\'');
                     let start = parser.pos;
-                    while let Some(c) = parser.peek() {
-                        if (quoted && c == '\'')
-                            || (!quoted && (c.is_ascii_whitespace() || c == ';'))
-                        {
-                            break;
+                    while let Some(c) = parser.peek().filter(|&c| {
+                        if quoted {
+                            c != '\''
+                        } else {
+                            !c.is_ascii_whitespace() && c != ';'
                         }
+                    }) {
                         parser.pos += c.len_utf8();
                     }
-                    let value = parser.source[start..parser.pos].to_owned();
+                    let value = &parser.source[start..parser.pos];
                     if quoted {
                         ensure!(parser.eat('\''), "unterminated SLI value");
                     }
                     parser.expect(';')?;
-                    ensure!(fields.insert(key, value).is_none(), "duplicate SLI field");
+                    let bit: u8 = if is_link {
+                        if key.eq_ignore_ascii_case("from") {
+                            link.from = value.parse().context("invalid SLI From")?;
+                            1
+                        } else if key.eq_ignore_ascii_case("to") {
+                            link.to = value.parse().context("invalid SLI To")?;
+                            2
+                        } else if key.eq_ignore_ascii_case("smooth") {
+                            link.smooth = if value.eq_ignore_ascii_case("true")
+                                || value.eq_ignore_ascii_case("yes")
+                            {
+                                true
+                            } else if value.eq_ignore_ascii_case("false")
+                                || value.eq_ignore_ascii_case("no")
+                            {
+                                false
+                            } else {
+                                bail!("invalid SLI Smooth");
+                            };
+                            4
+                        } else if key.eq_ignore_ascii_case("condition") {
+                            link.condition = if value.eq_ignore_ascii_case("no") {
+                                Condition::None
+                            } else if value.eq_ignore_ascii_case("eq") {
+                                Condition::Equal
+                            } else if value.eq_ignore_ascii_case("ne") {
+                                Condition::NotEqual
+                            } else if value.eq_ignore_ascii_case("gt") {
+                                Condition::Greater
+                            } else if value.eq_ignore_ascii_case("ge") {
+                                Condition::GreaterOrEqual
+                            } else if value.eq_ignore_ascii_case("lt") {
+                                Condition::Less
+                            } else if value.eq_ignore_ascii_case("le") {
+                                Condition::LessOrEqual
+                            } else {
+                                bail!("invalid SLI Condition");
+                            };
+                            8
+                        } else if key.eq_ignore_ascii_case("refvalue") {
+                            link.reference = value.parse().context("invalid SLI RefValue")?;
+                            16
+                        } else if key.eq_ignore_ascii_case("condvar") {
+                            link.variable = value.parse().context("invalid SLI CondVar")?;
+                            32
+                        } else {
+                            bail!("unsupported SLI link field {}", key.to_ascii_lowercase());
+                        }
+                    } else if key.eq_ignore_ascii_case("position") {
+                        label.position = value.parse().context("invalid SLI Position")?;
+                        1
+                    } else if key.eq_ignore_ascii_case("name") {
+                        label.name = value.to_owned();
+                        2
+                    } else {
+                        bail!("unsupported SLI label field {}", key.to_ascii_lowercase());
+                    };
+                    ensure!(seen & bit == 0, "duplicate SLI field");
+                    seen |= bit;
+                    parser.skip();
                 }
-                match kind.as_str() {
-                    "link" => {
-                        let mut link = Link::default();
-                        for (key, value) in fields {
-                            match key.as_str() {
-                                "from" => link.from = value.parse().context("invalid SLI From")?,
-                                "to" => link.to = value.parse().context("invalid SLI To")?,
-                                "smooth" => {
-                                    link.smooth = match value.to_ascii_lowercase().as_str() {
-                                        "true" | "yes" => true,
-                                        "false" | "no" => false,
-                                        _ => bail!("invalid SLI Smooth"),
-                                    }
-                                }
-                                "condition" => {
-                                    link.condition = match value.to_ascii_lowercase().as_str() {
-                                        "no" => Condition::None,
-                                        "eq" => Condition::Equal,
-                                        "ne" => Condition::NotEqual,
-                                        "gt" => Condition::Greater,
-                                        "ge" => Condition::GreaterOrEqual,
-                                        "lt" => Condition::Less,
-                                        "le" => Condition::LessOrEqual,
-                                        _ => bail!("invalid SLI Condition"),
-                                    }
-                                }
-                                "refvalue" => {
-                                    link.reference =
-                                        value.parse().context("invalid SLI RefValue")?
-                                }
-                                "condvar" => {
-                                    link.variable = value.parse().context("invalid SLI CondVar")?
-                                }
-                                _ => bail!("unsupported SLI link field {key}"),
-                            }
-                        }
-                        ensure!(
-                            (-1..16).contains(&link.variable),
-                            "SLI condition flag index out of range"
-                        );
-                        info.links.push(link);
-                    }
-                    "label" => {
-                        let mut label = Label::default();
-                        for (key, value) in fields {
-                            match key.as_str() {
-                                "position" => {
-                                    label.position =
-                                        value.parse().context("invalid SLI Position")?
-                                }
-                                "name" => label.name = value,
-                                _ => bail!("unsupported SLI label field {key}"),
-                            }
-                        }
-                        info.labels.push(label);
-                    }
-                    _ => bail!("unsupported SLI entity {kind}"),
+                if is_link {
+                    ensure!(
+                        (-1..16).contains(&link.variable),
+                        "SLI condition flag index out of range"
+                    );
+                    info.links.push(link);
+                } else {
+                    info.labels.push(label);
                 }
             }
         }
         // The label dictionary uses file order; the decoder sorts labels lazily.
-        info.links
-            .sort_by_key(|l| (l.from, Reverse(l.condition), Reverse(l.variable)));
+        info.sort_links();
         Ok(info)
+    }
+    fn sort_links(&mut self) {
+        self.links
+            .sort_by_key(|l| (l.from, Reverse(l.condition), Reverse(l.variable)));
     }
     /// Conditional links take priority over unconditional links at the same frame.
     pub fn sort(&mut self) {
-        self.links
-            .sort_by_key(|l| (l.from, Reverse(l.condition), Reverse(l.variable)));
+        self.sort_links();
         self.labels.sort_by_key(|l| l.position);
     }
     pub fn validate_frames(&self, frames: u64) -> Result<()> {

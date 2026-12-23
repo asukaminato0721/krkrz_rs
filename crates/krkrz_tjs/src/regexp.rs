@@ -113,6 +113,7 @@ impl Vm {
                 None
             };
             let purge = args.get(2).is_some_and(|v| v.truth().unwrap_or(false));
+            let mut replacement_text: Option<String> = None;
             let mut result = String::new();
             let mut parts = vec![];
             let mut offset = 0;
@@ -140,7 +141,11 @@ impl Vm {
                                 budget,
                             )?)?);
                         } else {
-                            result.push_str(&text(replacement)?);
+                            let rep = match &replacement_text {
+                                Some(s) => s.as_str(),
+                                None => replacement_text.insert(text(replacement)?).as_str(),
+                            };
+                            result.push_str(rep);
                         }
                     } else if !purge || !prefix.is_empty() {
                         parts.push(Value::string(prefix));
@@ -202,24 +207,16 @@ impl Vm {
         if method == RegExpMethod::Match {
             return Ok(matches);
         }
-        if !matches!(method, RegExpMethod::Exec | RegExpMethod::Test) {
-            return Err(unsupported(format!(
-                "unsupported RegExp operation: {}",
-                method.as_str()
-            )));
-        }
         self.set_member(receiver, &Value::string("input"), Value::string(&subject))?;
         self.set_member(receiver, &Value::string("matches"), matches.clone())?;
         let (begin, end) = groups
             .as_ref()
             .map(|g| g[0])
             .unwrap_or((byte_start, byte_start));
-        let end_units = subject[..end].encode_utf16().count();
+        let begin_units = subject[..begin].encode_utf16().count();
+        let end_units = begin_units + subject[begin..end].encode_utf16().count();
         for (key, value) in [
-            (
-                "index",
-                Value::Integer(subject[..begin].encode_utf16().count() as i64),
-            ),
+            ("index", Value::Integer(begin_units as i64)),
             ("lastIndex", Value::Integer(end_units as i64)),
             ("lastMatch", Value::string(&subject[begin..end])),
             (

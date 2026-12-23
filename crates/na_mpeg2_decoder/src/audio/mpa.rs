@@ -64,41 +64,42 @@ impl MpaAudioDecoder {
         }
 
         self.buf.extend_from_slice(data);
-
+        let mut buf = std::mem::take(&mut self.buf);
         let mut pos = 0usize;
-        while pos + 4 <= self.buf.len() {
-            let Some(h) = MpaHeader::parse(&self.buf[pos..]) else {
-                pos += 1;
-                continue;
-            };
-
-            if pos + h.frame_len > self.buf.len() {
-                break;
-            }
-
-            let frame_stream_offset = self.buffer_stream_offset.saturating_add(pos as u64);
-            while let Some(&(anchor_offset, anchor_pts)) = self.pts_anchors.front() {
-                if anchor_offset > frame_stream_offset {
-                    break;
+        let mut result = Ok(());
+        let mut done = false;
+        while pos + 4 <= buf.len() && !done {
+            if let Some(h) = MpaHeader::parse(&buf[pos..]) {
+                if pos + h.frame_len > buf.len() {
+                    done = true;
+                } else {
+                    let frame_stream_offset = self.buffer_stream_offset.saturating_add(pos as u64);
+                    while self
+                        .pts_anchors
+                        .front()
+                        .is_some_and(|&(anchor_offset, _)| anchor_offset <= frame_stream_offset)
+                    {
+                        let (_, anchor_pts) = self.pts_anchors.pop_front().unwrap();
+                        self.next_pts_ticks = Some(i128::from(anchor_pts) * TICKS_PER_MILLISECOND);
+                    }
+                    let frame = &buf[pos..pos + h.frame_len];
+                    pos += h.frame_len;
+                    let pts0 = self.next_pts_ms();
+                    if let Err(err) = self.decode_one_packet(frame, pts0, h, &mut on_chunk) {
+                        result = Err(err);
+                        done = true;
+                    }
                 }
-                self.next_pts_ticks = Some(i128::from(anchor_pts) * TICKS_PER_MILLISECOND);
-                self.pts_anchors.pop_front();
+            } else {
+                pos += 1;
             }
-
-            // Avoid borrowing self.buf while calling into self (decoder state).
-            let pkt_owned = self.buf[pos..pos + h.frame_len].to_vec();
-            pos += h.frame_len;
-
-            let pts0 = self.next_pts_ms();
-            self.decode_one_packet(&pkt_owned, pts0, h, &mut on_chunk)?;
         }
-
         if pos > 0 {
-            self.buf.drain(0..pos);
+            buf.drain(0..pos);
             self.buffer_stream_offset = self.buffer_stream_offset.saturating_add(pos as u64);
         }
-
-        Ok(())
+        self.buf = buf;
+        result
     }
 
     fn decode_one_packet<F>(
@@ -122,9 +123,7 @@ impl MpaAudioDecoder {
             {
                 Ok(dec) => dec,
                 Err(err) => {
-                    if std::env::var_os("SG_MOVIE_TRACE").is_some()
-                        || std::env::var_os("SG_DEBUG").is_some()
-                    {
+                    if crate::debug_trace_enabled() {
                         eprintln!("[SG_DEBUG][MOV] mpa.decoder.open.drop: {err}");
                     }
                     self.dec = None;
@@ -175,9 +174,7 @@ impl MpaAudioDecoder {
                 self.advance_pts(frames as u64, sample_rate);
             }
             Err(e) => {
-                if std::env::var_os("SG_MOVIE_TRACE").is_some()
-                    || std::env::var_os("SG_DEBUG").is_some()
-                {
+                if crate::debug_trace_enabled() {
                     eprintln!("[SG_DEBUG][MOV] mpa.audio_decode.drop: {e}");
                 }
                 self.dec = None;
@@ -228,69 +225,6 @@ struct MpaHeader {
     codec_type: AudioCodecId,
     sample_rate: u32,
     samples_per_frame: u32,
-    channels: u16,
-}
-
-/// Lightweight MPEG-audio frame counter used by the movie streaming path.
-///
-/// It follows the same resynchronization and frame-length rules as
-/// [`MpaAudioDecoder`] but never invokes the sample decoder.  This allows Kira
-/// to receive an exact finite frame count without pre-decoding the whole movie
-/// into PCM before playback starts.
-#[derive(Debug, Default)]
-pub struct MpaFrameProbe {
-    buf: Vec<u8>,
-    first_sample_rate: Option<u32>,
-    first_channels: Option<u16>,
-    output_frames: usize,
-    compressed_frames: usize,
-}
-
-impl MpaFrameProbe {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn push(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-        let mut pos = 0usize;
-        while pos + 4 <= self.buf.len() {
-            let Some(header) = MpaHeader::parse(&self.buf[pos..]) else {
-                pos += 1;
-                continue;
-            };
-            if pos + header.frame_len > self.buf.len() {
-                break;
-            }
-            let dst_rate = *self.first_sample_rate.get_or_insert(header.sample_rate);
-            self.first_channels.get_or_insert(header.channels);
-            let converted_frames = ((header.samples_per_frame as u128) * (dst_rate as u128)
-                / (header.sample_rate as u128))
-                .max(1) as usize;
-            self.output_frames = self.output_frames.saturating_add(converted_frames);
-            self.compressed_frames = self.compressed_frames.saturating_add(1);
-            pos += header.frame_len;
-        }
-        if pos > 0 {
-            self.buf.drain(0..pos);
-        }
-    }
-
-    pub fn first_sample_rate(&self) -> Option<u32> {
-        self.first_sample_rate
-    }
-
-    pub fn first_channels(&self) -> Option<u16> {
-        self.first_channels
-    }
-
-    pub fn output_frames(&self) -> usize {
-        self.output_frames
-    }
-
-    pub fn compressed_frames(&self) -> usize {
-        self.compressed_frames
-    }
 }
 
 impl MpaHeader {
@@ -373,15 +307,11 @@ impl MpaHeader {
             return None;
         }
 
-        let channel_mode = (buf[3] >> 6) & 0x03;
-        let channels = if channel_mode == 0x03 { 1 } else { 2 };
-
         Some(Self {
             frame_len,
             codec_type,
             sample_rate: sr,
             samples_per_frame,
-            channels,
         })
     }
 }

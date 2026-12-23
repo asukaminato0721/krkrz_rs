@@ -26,140 +26,82 @@ pub struct Class {
     pub initializer: Option<Program>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ArrayMethod {
-    Ctor,
-    Pack,
-    Add,
-    Push,
-    Pop,
-    Shift,
-    Unshift,
-    Erase,
-    Remove,
-    Insert,
-    Clear,
-    Reverse,
-    Join,
-    Find,
-    GetCount,
-    SetCount,
-}
-
-impl ArrayMethod {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ctor => "Array",
-            Self::Pack => "pack",
-            Self::Add => "add",
-            Self::Push => "push",
-            Self::Pop => "pop",
-            Self::Shift => "shift",
-            Self::Unshift => "unshift",
-            Self::Erase => "erase",
-            Self::Remove => "remove",
-            Self::Insert => "insert",
-            Self::Clear => "clear",
-            Self::Reverse => "reverse",
-            Self::Join => "join",
-            Self::Find => "find",
-            Self::GetCount => "get:count",
-            Self::SetCount => "set:count",
+macro_rules! string_enum {
+    (
+        $vis:vis enum $name:ident {
+            $($variant:ident => $str:literal),* $(,)?
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum StringMethod {
-    Sprintf,
-    Escape,
-    Replace,
-    Match,
-    Reverse,
-    Trim,
-    Repeat,
-    Split,
-    Substring,
-    Substr,
-    IndexOf,
-    CharAt,
-    CharCodeAt,
-    ToLowerCase,
-    ToUpperCase,
-}
-
-impl StringMethod {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "sprintf" => Self::Sprintf,
-            "escape" => Self::Escape,
-            "replace" => Self::Replace,
-            "match" => Self::Match,
-            "reverse" => Self::Reverse,
-            "trim" => Self::Trim,
-            "repeat" => Self::Repeat,
-            "split" => Self::Split,
-            "substring" => Self::Substring,
-            "substr" => Self::Substr,
-            "indexOf" => Self::IndexOf,
-            "charAt" => Self::CharAt,
-            "charCodeAt" => Self::CharCodeAt,
-            "toLowerCase" => Self::ToLowerCase,
-            "toUpperCase" => Self::ToUpperCase,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sprintf => "sprintf",
-            Self::Escape => "escape",
-            Self::Replace => "replace",
-            Self::Match => "match",
-            Self::Reverse => "reverse",
-            Self::Trim => "trim",
-            Self::Repeat => "repeat",
-            Self::Split => "split",
-            Self::Substring => "substring",
-            Self::Substr => "substr",
-            Self::IndexOf => "indexOf",
-            Self::CharAt => "charAt",
-            Self::CharCodeAt => "charCodeAt",
-            Self::ToLowerCase => "toLowerCase",
-            Self::ToUpperCase => "toUpperCase",
+    ) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        $vis enum $name {
+            $($variant,)*
         }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RegExpMethod {
-    Replace,
-    Split,
-    Match,
-    Test,
-    Exec,
-}
-
-impl RegExpMethod {
-    pub fn parse(name: &str) -> Option<Self> {
-        Some(match name {
-            "replace" => Self::Replace,
-            "split" => Self::Split,
-            "match" => Self::Match,
-            "test" => Self::Test,
-            "exec" => Self::Exec,
-            _ => return None,
-        })
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Replace => "replace",
-            Self::Split => "split",
-            Self::Match => "match",
-            Self::Test => "test",
-            Self::Exec => "exec",
+        impl $name {
+            #[allow(dead_code)]
+            pub fn as_str(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $str,)*
+                }
+            }
+            #[allow(dead_code)]
+            pub fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($str => Some(Self::$variant),)*
+                    _ => None,
+                }
+            }
         }
+    };
+}
+
+string_enum! {
+    pub(crate) enum ArrayMethod {
+        Ctor => "Array",
+        Pack => "pack",
+        Add => "add",
+        Push => "push",
+        Pop => "pop",
+        Shift => "shift",
+        Unshift => "unshift",
+        Erase => "erase",
+        Remove => "remove",
+        Insert => "insert",
+        Clear => "clear",
+        Reverse => "reverse",
+        Join => "join",
+        Find => "find",
+        GetCount => "get:count",
+        SetCount => "set:count",
+    }
+}
+
+string_enum! {
+    pub(crate) enum StringMethod {
+        Sprintf => "sprintf",
+        Escape => "escape",
+        Replace => "replace",
+        Match => "match",
+        Reverse => "reverse",
+        Trim => "trim",
+        Repeat => "repeat",
+        Split => "split",
+        Substring => "substring",
+        Substr => "substr",
+        IndexOf => "indexOf",
+        CharAt => "charAt",
+        CharCodeAt => "charCodeAt",
+        ToLowerCase => "toLowerCase",
+        ToUpperCase => "toUpperCase",
+    }
+}
+
+string_enum! {
+    pub(crate) enum RegExpMethod {
+        Replace => "replace",
+        Split => "split",
+        Match => "match",
+        Test => "test",
+        Exec => "exec",
     }
 }
 
@@ -169,67 +111,47 @@ pub(crate) enum BoundMethod {
     RegExp(RegExpMethod),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MathOp {
-    Abs,
-    Acos,
-    Asin,
-    Atan,
-    Atan2,
-    Ceil,
-    Cos,
-    Exp,
-    Floor,
-    Log,
-    Max,
-    Min,
-    Pow,
-    Random,
-    Round,
-    Sin,
-    Sqrt,
-    Tan,
-    E,
-    Log2E,
-    Log10E,
-    Ln10,
-    Ln2,
-    Pi,
-    Sqrt1_2,
-    Sqrt2,
+string_enum! {
+    pub(crate) enum MathOp {
+        Abs => "abs",
+        Acos => "acos",
+        Asin => "asin",
+        Atan => "atan",
+        Atan2 => "atan2",
+        Ceil => "ceil",
+        Cos => "cos",
+        Exp => "exp",
+        Floor => "floor",
+        Log => "log",
+        Max => "max",
+        Min => "min",
+        Pow => "pow",
+        Random => "random",
+        Round => "round",
+        Sin => "sin",
+        Sqrt => "sqrt",
+        Tan => "tan",
+        E => "E",
+        Log2E => "LOG2E",
+        Log10E => "LOG10E",
+        Ln10 => "LN10",
+        Ln2 => "LN2",
+        Pi => "PI",
+        Sqrt1_2 => "SQRT1_2",
+        Sqrt2 => "SQRT2",
+    }
 }
 
 impl MathOp {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Abs => "abs",
-            Self::Acos => "acos",
-            Self::Asin => "asin",
-            Self::Atan => "atan",
-            Self::Atan2 => "atan2",
-            Self::Ceil => "ceil",
-            Self::Cos => "cos",
-            Self::Exp => "exp",
-            Self::Floor => "floor",
-            Self::Log => "log",
-            Self::Max => "max",
-            Self::Min => "min",
-            Self::Pow => "pow",
-            Self::Random => "random",
-            Self::Round => "round",
-            Self::Sin => "sin",
-            Self::Sqrt => "sqrt",
-            Self::Tan => "tan",
-            Self::E => "E",
-            Self::Log2E => "LOG2E",
-            Self::Log10E => "LOG10E",
-            Self::Ln10 => "LN10",
-            Self::Ln2 => "LN2",
-            Self::Pi => "PI",
-            Self::Sqrt1_2 => "SQRT1_2",
-            Self::Sqrt2 => "SQRT2",
-        }
-    }
+    pub const METHODS: &'static [Self] = &[
+        Self::Abs, Self::Acos, Self::Asin, Self::Atan, Self::Atan2, Self::Ceil,
+        Self::Cos, Self::Exp, Self::Floor, Self::Log, Self::Max, Self::Min,
+        Self::Pow, Self::Random, Self::Round, Self::Sin, Self::Sqrt, Self::Tan,
+    ];
+    pub const CONSTANTS: &'static [Self] = &[
+        Self::E, Self::Log2E, Self::Log10E, Self::Ln10, Self::Ln2, Self::Pi,
+        Self::Sqrt1_2, Self::Sqrt2,
+    ];
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -261,12 +183,27 @@ impl BuiltinFn {
 }
 
 /// Opaque host-defined routing tag attached to native operations and classes.
-/// Enables O(1) host dispatch and targeted GC tracing without string-prefix parsing.
+/// Packs `(domain: u8, op: u16)` for O(1) two-level integer dispatch and targeted GC tracing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HostTag(pub u32);
 
 impl HostTag {
     pub const NONE: Self = Self(0);
+
+    #[inline]
+    pub const fn pack(domain: u8, op: u16) -> Self {
+        Self(((domain as u32) << 16) | (op as u32))
+    }
+
+    #[inline]
+    pub const fn domain(self) -> u8 {
+        (self.0 >> 16) as u8
+    }
+
+    #[inline]
+    pub const fn op(self) -> u16 {
+        self.0 as u16
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -388,6 +325,29 @@ impl Object {
     #[inline]
     pub fn member_count(&self) -> usize {
         self.members.as_ref().map_or(0, |table| table.len())
+    }
+
+    #[inline]
+    pub fn is_property(&self) -> bool {
+        matches!(
+            self.kind,
+            ObjectKind::Property { .. } | ObjectKind::VariantProperty(_)
+        )
+    }
+
+    #[inline]
+    pub fn is_callable(&self) -> bool {
+        matches!(
+            self.kind,
+            ObjectKind::Function(_) | ObjectKind::Native(_) | ObjectKind::Method { .. }
+        )
+    }
+
+    #[inline]
+    pub fn clear_members(&mut self) {
+        self.members = None;
+        self.template = None;
+        self.class_template_cache = None;
     }
 }
 

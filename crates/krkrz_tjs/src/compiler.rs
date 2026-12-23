@@ -6,8 +6,29 @@ use crate::{
     vm::LineCol,
 };
 use anyhow::{Result, bail, ensure};
-use krkrz_core::SourceLocation;
 use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnaryExprOp {
+    Op(UnaryOp),
+    RawRef,
+    DerefProp,
+    Delete,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BinaryExprOp {
+    Op(BinaryOp),
+    ShortAnd,
+    ShortOr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AssignOp {
+    Set,
+    Swap,
+    Compound(BinaryOp),
+}
 
 #[derive(Clone, Debug)]
 enum Expr {
@@ -20,9 +41,9 @@ enum Expr {
     ForwardTail,
     Spread(Box<Expr>),
     Member(Box<Expr>, Box<Expr>),
-    Unary(String, Box<Expr>),
-    Binary(String, Box<Expr>, Box<Expr>),
-    Assign(Box<Expr>, String, Box<Expr>),
+    Unary(UnaryExprOp, Box<Expr>),
+    Binary(BinaryExprOp, Box<Expr>, Box<Expr>),
+    Assign(Box<Expr>, AssignOp, Box<Expr>),
     Update(Box<Expr>, bool, bool),
     Call(Box<Expr>, Vec<Expr>),
     Construct(Box<Expr>, Vec<Expr>),
@@ -36,39 +57,43 @@ enum Expr {
 struct Loop {
     breaks: Vec<usize>,
     continues: Vec<usize>,
-    handlers: usize,
-    withs: usize,
+    handlers: u32,
+    withs: u32,
     can_continue: bool,
 }
 
 struct LexicalScope {
-    bindings: Vec<(String, usize)>,
-    saved_reg: usize,
+    bindings: Vec<(String, u32)>,
+    saved_reg: u32,
 }
 
 struct Compiler {
     tokens: Vec<Token>,
     pos: usize,
     program: Program,
-    next_reg: usize,
+    next_reg: u32,
     depth: usize,
     expr_nodes: usize,
     lexical_scopes: Vec<LexicalScope>,
-    handlers: usize,
-    withs: usize,
+    handlers: u32,
+    withs: u32,
     loops: Vec<Loop>,
-    unnamed_arguments: usize,
+    unnamed_arguments: u32,
     top_level: bool,
     declarations: Vec<(Op, LineCol)>,
 }
 
 impl Compiler {
-    fn at(&self) -> SourceLocation {
-        self.tokens[self.pos].location.clone()
+    fn at(&self) -> LineCol {
+        self.tokens[self.pos].location
     }
 
     fn is(&self, s: &str) -> bool {
-        matches!(&self.tokens[self.pos].kind, Kind::Name(n) | Kind::Symbol(n) if n == s)
+        match &self.tokens[self.pos].kind {
+            Kind::Name(n) => n == s,
+            Kind::Symbol(n) => *n == s,
+            _ => false,
+        }
     }
 
     fn eat(&mut self, s: &str) -> bool {
@@ -103,16 +128,16 @@ impl Compiler {
         self.tokens[self.pos].kind == Kind::Eof
     }
 
-    fn reg(&mut self) -> usize {
+    fn reg(&mut self) -> u32 {
         let r = self.next_reg;
         self.next_reg += 1;
-        if self.next_reg > self.program.registers {
-            self.program.registers = self.next_reg;
+        if self.next_reg as usize > self.program.registers {
+            self.program.registers = self.next_reg as usize;
         }
         r
     }
 
-    fn resolve_local(&self, name: &str) -> Option<usize> {
+    fn resolve_local(&self, name: &str) -> Option<u32> {
         self.lexical_scopes.iter().rev().find_map(|scope| {
             scope
                 .bindings
@@ -123,7 +148,7 @@ impl Compiler {
         })
     }
 
-    fn current_scope_local(&self, name: &str) -> Option<usize> {
+    fn current_scope_local(&self, name: &str) -> Option<u32> {
         self.lexical_scopes.last().and_then(|scope| {
             scope
                 .bindings
@@ -154,6 +179,36 @@ impl Compiler {
         result
     }
 
+    fn compile_subprogram(
+        &mut self,
+        param_count: usize,
+        unnamed_arguments: u32,
+        f: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<Program> {
+        let program = Program::new(Arc::clone(&self.program.storage), param_count);
+        let parent = std::mem::replace(&mut self.program, program);
+        let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
+        let parent_loops = std::mem::take(&mut self.loops);
+        let parent_scopes = std::mem::take(&mut self.lexical_scopes);
+        let (handlers, withs) = (self.handlers, self.withs);
+        self.handlers = 0;
+        self.withs = 0;
+        let parent_unnamed = std::mem::replace(&mut self.unnamed_arguments, unnamed_arguments);
+        let parent_top_level = std::mem::replace(&mut self.top_level, false);
+        let result = f(self);
+        let program = std::mem::replace(&mut self.program, parent);
+        self.next_reg = parent_next_reg;
+        self.loops = parent_loops;
+        self.lexical_scopes = parent_scopes;
+        self.handlers = handlers;
+        self.withs = withs;
+        self.unnamed_arguments = parent_unnamed;
+        self.top_level = parent_top_level;
+        result?;
+        Self::check_program_limits(&program)?;
+        Ok(program)
+    }
+
     fn check_program_limits(program: &Program) -> Result<()> {
         ensure!(
             program.registers <= 1_000_000 && program.code.len() <= 1_000_000,
@@ -162,17 +217,15 @@ impl Compiler {
         Ok(())
     }
 
-    fn emit(&mut self, op: Op, at: &SourceLocation) -> usize {
+    fn emit(&mut self, op: Op, at: LineCol) -> usize {
         let i = self.program.code.len();
         self.program.code.push(op);
-        self.program.locations.push(LineCol {
-            line: at.line as u32,
-            column: at.column as u32,
-        });
+        self.program.locations.push(at);
         i
     }
 
     fn patch_to(&mut self, i: usize, target: usize) {
+        let target = target as u32;
         match &mut self.program.code[i] {
             Op::Jump { target: t }
             | Op::JumpUnless { target: t, .. }
@@ -193,10 +246,17 @@ impl Compiler {
                 name == "global" || name == "this" || self.resolve_local(name).is_some()
             }
             Expr::Unary(op, inner) => {
-                !matches!(op.as_str(), "delete" | "invalidate" | "*") && self.is_pure_expr(inner)
+                !matches!(
+                    op,
+                    UnaryExprOp::Delete
+                        | UnaryExprOp::DerefProp
+                        | UnaryExprOp::Op(UnaryOp::Invalidate)
+                ) && self.is_pure_expr(inner)
             }
             Expr::Binary(op, left, right) => {
-                op != "instanceof" && self.is_pure_expr(left) && self.is_pure_expr(right)
+                *op != BinaryExprOp::Op(BinaryOp::InstanceOf)
+                    && self.is_pure_expr(left)
+                    && self.is_pure_expr(right)
             }
             _ => false,
         }
@@ -207,13 +267,13 @@ impl Compiler {
         let mut parameters = vec![];
         let mut rest = None;
         let mut defaults = vec![];
-        let mut unnamed_arguments = 0;
+        let mut unnamed_arguments = 0u32;
         if self.eat("(") && !self.eat(")") {
             let mut parsing_params = true;
             while parsing_params {
                 ensure!(parameters.len() < 1024, "too many TJS parameters");
                 if self.eat("*") {
-                    unnamed_arguments = parameters.len();
+                    unnamed_arguments = parameters.len() as u32;
                     self.expect(")")?;
                     parsing_params = false;
                 } else {
@@ -238,50 +298,40 @@ impl Compiler {
             }
         }
         ensure!(self.is("{"), "expected function body");
-        let program = Program::new(Arc::clone(&self.program.storage), parameters.len());
-        let parent = std::mem::replace(&mut self.program, program);
-        let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
-        let loops = std::mem::take(&mut self.loops);
-        let parent_scopes = std::mem::take(&mut self.lexical_scopes);
-        let (handlers, withs) = (self.handlers, self.withs);
-        self.handlers = 0;
-        self.withs = 0;
-        let parent_unnamed = std::mem::replace(&mut self.unnamed_arguments, unnamed_arguments);
-        let parent_top_level = std::mem::replace(&mut self.top_level, false);
-        let result = (|| -> Result<()> {
-            self.enter_scope();
+        let program = self.compile_subprogram(parameters.len(), unnamed_arguments, |c| {
+            c.enter_scope();
             // Reserve registers [0..parameters.len()] so Vm::run copies arguments
             // directly into them at function entry without Op::Parameter instructions.
             for _ in 0..parameters.len() {
-                self.reg();
+                c.reg();
             }
             let mut defaults = defaults.into_iter().peekable();
             for (index, param_name) in parameters.iter().enumerate() {
-                if let Some(scope) = self.lexical_scopes.last_mut() {
-                    scope.bindings.push((param_name.clone(), index));
+                if let Some(scope) = c.lexical_scopes.last_mut() {
+                    scope.bindings.push((param_name.clone(), index as u32));
                 }
                 if defaults
                     .peek()
                     .is_some_and(|(parameter, ..)| *parameter == index)
                 {
                     let (_, expression, at) = defaults.next().unwrap();
-                    self.with_temp_regs(|c| {
+                    c.with_temp_regs(|c| {
                         let input = c.compile_expr(
                             Expr::Binary(
-                                "===".into(),
+                                BinaryExprOp::Op(BinaryOp::StrictEq),
                                 Box::new(Expr::Name(param_name.clone())),
                                 Box::new(Expr::Value(Value::Void)),
                             ),
-                            &at,
+                            at,
                         )?;
-                        let end = c.emit(Op::JumpUnless { input, target: 0 }, &at);
+                        let end = c.emit(Op::JumpUnless { input, target: 0 }, at);
                         c.compile_discard(
                             Expr::Assign(
                                 Box::new(Expr::Name(param_name.clone())),
-                                "=".into(),
+                                AssignOp::Set,
                                 Box::new(expression),
                             ),
-                            &at,
+                            at,
                         )?;
                         c.patch(end);
                         Ok(())
@@ -289,32 +339,23 @@ impl Compiler {
                 }
             }
             if let Some(rest_name) = &rest {
-                let rest_reg = self.reg();
-                self.emit(
+                c.program.uses_arguments = true;
+                let rest_reg = c.reg();
+                c.emit(
                     Op::ParameterRest {
                         out: rest_reg,
-                        index: parameters.len(),
+                        index: parameters.len() as u32,
                     },
-                    &declaration_at,
+                    declaration_at,
                 );
-                if let Some(scope) = self.lexical_scopes.last_mut() {
+                if let Some(scope) = c.lexical_scopes.last_mut() {
                     scope.bindings.push((rest_name.clone(), rest_reg));
                 }
             }
-            self.statement()?;
-            self.leave_scope();
+            c.statement()?;
+            c.leave_scope();
             Ok(())
-        })();
-        let program = std::mem::replace(&mut self.program, parent);
-        self.next_reg = parent_next_reg;
-        self.loops = loops;
-        self.lexical_scopes = parent_scopes;
-        self.handlers = handlers;
-        self.withs = withs;
-        self.unnamed_arguments = parent_unnamed;
-        self.top_level = parent_top_level;
-        result?;
-        Self::check_program_limits(&program)?;
+        })?;
         Ok(Function {
             name,
             parameters,
@@ -347,27 +388,31 @@ impl Compiler {
             .tokens
             .get(self.pos..self.pos + 3)
             .is_some_and(|tokens| {
-                matches!(&tokens[0].kind, Kind::Symbol(s) if s == "(")
+                tokens[0].kind == Kind::Symbol("(")
                     && matches!(&tokens[1].kind, Kind::Name(s) if s == "const")
-                    && matches!(&tokens[2].kind, Kind::Symbol(s) if s == ")")
+                    && tokens[2].kind == Kind::Symbol(")")
             });
         if constant {
             self.pos += 3;
         }
         let cast = self.tokens.get(self.pos..self.pos + 3).and_then(|tokens| {
-            if matches!(&tokens[0].kind, Kind::Symbol(s) if s == "(")
-                && matches!(&tokens[2].kind, Kind::Symbol(s) if s == ")")
+            if tokens[0].kind == Kind::Symbol("(")
+                && tokens[2].kind == Kind::Symbol(")")
                 && let Kind::Name(name) = &tokens[1].kind
-                && ["int", "real", "string"].contains(&name.as_str())
             {
-                Some(name.clone())
+                match name.as_str() {
+                    "int" => Some(UnaryOp::ToInt),
+                    "real" => Some(UnaryOp::ToReal),
+                    "string" => Some(UnaryOp::ToString),
+                    _ => None,
+                }
             } else {
                 None
             }
         });
         let mut left = if let Some(cast) = cast {
             self.pos += 3;
-            Expr::Unary(cast, Box::new(self.expression(13)?))
+            Expr::Unary(UnaryExprOp::Op(cast), Box::new(self.expression(13)?))
         } else if self.eat("(") {
             let e = self.full_expression()?;
             self.expect(")")?;
@@ -444,32 +489,20 @@ impl Compiler {
                 bail!("new requires a constructor call")
             };
             Expr::Construct(callee, args)
-        } else if [
-            "!",
-            "~",
-            "+",
-            "-",
-            "typeof",
-            "int",
-            "real",
-            "string",
-            "#",
-            "$",
-            "&",
-            "*",
-            "delete",
-            "isvalid",
-            "invalidate",
-        ]
-        .iter()
-        .any(|op| self.is(op))
-        {
-            let op = match self.tokens[self.pos].kind.clone() {
-                Kind::Name(s) | Kind::Symbol(s) => s,
-                _ => unreachable!(),
-            };
+        } else if let Some(unary_op) = match &self.tokens[self.pos].kind {
+            Kind::Name(s) => match s.as_str() {
+                "delete" => Some(UnaryExprOp::Delete),
+                other => UnaryOp::parse(other).ok().map(UnaryExprOp::Op),
+            },
+            Kind::Symbol(s) => match *s {
+                "&" => Some(UnaryExprOp::RawRef),
+                "*" => Some(UnaryExprOp::DerefProp),
+                other => UnaryOp::parse(other).ok().map(UnaryExprOp::Op),
+            },
+            _ => None,
+        } {
             self.pos += 1;
-            Expr::Unary(op, Box::new(self.expression(13)?))
+            Expr::Unary(unary_op, Box::new(self.expression(13)?))
         } else {
             match self.tokens[self.pos].kind.clone() {
                 Kind::Regex { pattern, flags } => {
@@ -542,54 +575,84 @@ impl Compiler {
             } else if self.eat("!") {
                 left = Expr::Eval(Box::new(left));
             } else if min <= 13 && self.eat("isvalid") {
-                left = Expr::Unary("isvalid".into(), Box::new(left));
+                left = Expr::Unary(UnaryExprOp::Op(UnaryOp::IsValid), Box::new(left));
             } else if min <= 2 && self.eat("?") {
                 let yes = self.expression(0)?;
                 self.expect(":")?;
                 let no = self.expression(2)?;
                 left = Expr::Conditional(Box::new(left), Box::new(yes), Box::new(no));
             } else {
-                let op = match self.tokens[self.pos].kind.clone() {
-                    Kind::Name(s) if s == "incontextof" || s == "instanceof" => Some(s),
-                    Kind::Symbol(s) => Some(s),
+                enum Infix {
+                    Assign(AssignOp),
+                    Binary(BinaryExprOp),
+                    Star,
+                }
+                let infix = match &self.tokens[self.pos].kind {
+                    Kind::Name(s) => match s.as_str() {
+                        "incontextof" => Some((14, Infix::Binary(BinaryExprOp::Op(BinaryOp::InContextOf)))),
+                        "instanceof" => Some((9, Infix::Binary(BinaryExprOp::Op(BinaryOp::InstanceOf)))),
+                        _ => None,
+                    },
+                    Kind::Symbol(s) => match *s {
+                        "=" => Some((1, Infix::Assign(AssignOp::Set))),
+                        "<->" => Some((1, Infix::Assign(AssignOp::Swap))),
+                        "+=" | "-=" | "*=" | "/=" | "%=" | "\\=" | "&=" | "|=" | "^="
+                        | "<<=" | ">>=" | ">>>=" | "&&=" | "||=" => {
+                            BinaryOp::parse(s.trim_end_matches('='))
+                                .ok()
+                                .map(|b| (1, Infix::Assign(AssignOp::Compound(b))))
+                        }
+                        "||" => Some((3, Infix::Binary(BinaryExprOp::ShortOr))),
+                        "&&" => Some((4, Infix::Binary(BinaryExprOp::ShortAnd))),
+                        "|" => Some((5, Infix::Binary(BinaryExprOp::Op(BinaryOp::BitOr)))),
+                        "^" => Some((6, Infix::Binary(BinaryExprOp::Op(BinaryOp::BitXor)))),
+                        "&" => Some((7, Infix::Binary(BinaryExprOp::Op(BinaryOp::BitAnd)))),
+                        "==" => Some((8, Infix::Binary(BinaryExprOp::Op(BinaryOp::Eq)))),
+                        "!=" => Some((8, Infix::Binary(BinaryExprOp::Op(BinaryOp::Ne)))),
+                        "===" => Some((8, Infix::Binary(BinaryExprOp::Op(BinaryOp::StrictEq)))),
+                        "!==" => Some((8, Infix::Binary(BinaryExprOp::Op(BinaryOp::StrictNe)))),
+                        "<" => Some((9, Infix::Binary(BinaryExprOp::Op(BinaryOp::Lt)))),
+                        ">" => Some((9, Infix::Binary(BinaryExprOp::Op(BinaryOp::Gt)))),
+                        "<=" => Some((9, Infix::Binary(BinaryExprOp::Op(BinaryOp::Le)))),
+                        ">=" => Some((9, Infix::Binary(BinaryExprOp::Op(BinaryOp::Ge)))),
+                        "<<" => Some((10, Infix::Binary(BinaryExprOp::Op(BinaryOp::Shl)))),
+                        ">>" => Some((10, Infix::Binary(BinaryExprOp::Op(BinaryOp::Shr)))),
+                        ">>>" => Some((10, Infix::Binary(BinaryExprOp::Op(BinaryOp::Ushr)))),
+                        "+" => Some((11, Infix::Binary(BinaryExprOp::Op(BinaryOp::Add)))),
+                        "-" => Some((11, Infix::Binary(BinaryExprOp::Op(BinaryOp::Sub)))),
+                        "*" => Some((12, Infix::Star)),
+                        "/" => Some((12, Infix::Binary(BinaryExprOp::Op(BinaryOp::Div)))),
+                        "%" => Some((12, Infix::Binary(BinaryExprOp::Op(BinaryOp::Rem)))),
+                        "\\" => Some((12, Infix::Binary(BinaryExprOp::Op(BinaryOp::IntDiv)))),
+                        _ => None,
+                    },
                     _ => None,
                 };
-                if let Some(op) = op {
-                    let precedence = match op.as_str() {
-                        "=" | "<->" | "+=" | "-=" | "*=" | "/=" | "%=" | "\\=" | "&=" | "|="
-                        | "^=" | "<<=" | ">>=" | ">>>=" | "&&=" | "||=" => 1,
-                        "||" => 3,
-                        "&&" => 4,
-                        "|" => 5,
-                        "^" => 6,
-                        "&" => 7,
-                        "==" | "!=" | "===" | "!==" => 8,
-                        "<" | ">" | "<=" | ">=" | "instanceof" => 9,
-                        "<<" | ">>" | ">>>" => 10,
-                        "+" | "-" => 11,
-                        "*" | "/" | "%" | "\\" => 12,
-                        "incontextof" => 14,
-                        _ => 0,
-                    };
-                    if precedence == 0 || precedence < min {
+                if let Some((precedence, kind)) = infix {
+                    if precedence < min {
                         extending = false;
-                    } else if op == "*"
-                        && matches!(&self.tokens[self.pos + 1].kind, Kind::Symbol(s) if s == "," || s == ")")
+                    } else if matches!(kind, Infix::Star)
+                        && matches!(self.tokens[self.pos + 1].kind, Kind::Symbol("," | ")"))
                     {
                         self.pos += 1;
                         left = Expr::Spread(Box::new(left));
                         extending = false;
                     } else {
                         self.pos += 1;
-                        let right = self.expression(if precedence == 1 || op == "incontextof" {
+                        let right_prec = if precedence == 1 || precedence == 14 {
                             precedence
                         } else {
                             precedence + 1
-                        })?;
-                        left = if precedence == 1 {
-                            Expr::Assign(Box::new(left), op, Box::new(right))
-                        } else {
-                            Expr::Binary(op, Box::new(left), Box::new(right))
+                        };
+                        let right = self.expression(right_prec)?;
+                        left = match kind {
+                            Infix::Assign(op) => Expr::Assign(Box::new(left), op, Box::new(right)),
+                            Infix::Binary(op) => Expr::Binary(op, Box::new(left), Box::new(right)),
+                            Infix::Star => Expr::Binary(
+                                BinaryExprOp::Op(BinaryOp::Mul),
+                                Box::new(left),
+                                Box::new(right),
+                            ),
                         };
                     }
                 } else {
@@ -601,8 +664,41 @@ impl Compiler {
         Ok(left)
     }
 
-    fn read(&mut self, e: Expr, optional: bool, at: &SourceLocation) -> Result<usize> {
-        self.read_raw(e, optional, false, at)
+    fn emit_get(
+        &mut self,
+        out: u32,
+        object: u32,
+        key: Expr,
+        optional: bool,
+        raw: bool,
+        at: LineCol,
+    ) -> Result<()> {
+        if let Expr::Value(Value::String(key_str)) = key {
+            let key = self.program.add_key(HashedKey::from_tjs_string(key_str));
+            self.emit(
+                Op::GetConst {
+                    out,
+                    object,
+                    key,
+                    optional,
+                    raw,
+                },
+                at,
+            );
+        } else {
+            let key = self.compile_expr_ref(key, at)?;
+            self.emit(
+                Op::Get {
+                    out,
+                    object,
+                    key,
+                    optional,
+                    raw,
+                },
+                at,
+            );
+        }
+        Ok(())
     }
 
     fn read_raw(
@@ -610,18 +706,16 @@ impl Compiler {
         e: Expr,
         optional: bool,
         raw: bool,
-        at: &SourceLocation,
-    ) -> Result<usize> {
+        allow_local_ref: bool,
+        at: LineCol,
+    ) -> Result<u32> {
         match e {
             Expr::Name(name) => {
-                let out = self.reg();
-                if name == "global" {
-                    self.emit(Op::LoadGlobal { out }, at);
-                } else if name == "this" {
-                    self.emit(Op::LoadThis { out }, at);
-                } else if name == "super" {
-                    self.emit(Op::LoadSuper { out }, at);
-                } else if let Some(local_reg) = self.resolve_local(&name) {
+                if let Some(local_reg) = self.resolve_local(&name) {
+                    if allow_local_ref {
+                        return Ok(local_reg);
+                    }
+                    let out = self.reg();
                     self.emit(
                         Op::Move {
                             out,
@@ -629,11 +723,21 @@ impl Compiler {
                         },
                         at,
                     );
+                    return Ok(out);
+                }
+                let out = self.reg();
+                if name == "global" {
+                    self.emit(Op::LoadGlobal { out }, at);
+                } else if name == "this" {
+                    self.emit(Op::LoadThis { out }, at);
+                } else if name == "super" {
+                    self.emit(Op::LoadSuper { out }, at);
                 } else {
+                    let name = self.program.add_key(HashedKey::from_str(&name));
                     self.emit(
                         Op::Load {
                             out,
-                            name: HashedKey::from_str(&name),
+                            name,
                             optional,
                             raw,
                         },
@@ -644,37 +748,19 @@ impl Compiler {
             }
             Expr::Member(receiver, key) => {
                 let out = self.reg();
-                let object = self.compile_expr(*receiver, at)?;
-                if let Expr::Value(Value::String(key_str)) = *key {
-                    self.emit(
-                        Op::GetConst {
-                            out,
-                            object,
-                            key: HashedKey::from_tjs_string(key_str),
-                            optional,
-                            raw,
-                        },
-                        at,
-                    );
+                let object = if self.is_pure_expr(&key) {
+                    self.compile_expr_ref(*receiver, at)?
                 } else {
-                    let key_reg = self.compile_expr(*key, at)?;
-                    self.emit(
-                        Op::Get {
-                            out,
-                            object,
-                            key: key_reg,
-                            optional,
-                            raw,
-                        },
-                        at,
-                    );
-                }
+                    self.compile_expr(*receiver, at)?
+                };
+                self.emit_get(out, object, *key, optional, raw, at)?;
                 Ok(out)
             }
-            Expr::Binary(op, left, right) if op == "incontextof" => {
+            Expr::Binary(BinaryExprOp::Op(BinaryOp::InContextOf), left, right) => {
                 let out = self.reg();
-                let left = self.read_raw(*left, optional, raw, at)?;
-                let right = self.compile_expr(*right, at)?;
+                let pure_right = self.is_pure_expr(&right);
+                let left = self.read_raw(*left, optional, raw, pure_right, at)?;
+                let right = self.compile_expr_ref(*right, at)?;
                 self.emit(
                     Op::Binary {
                         out,
@@ -691,36 +777,75 @@ impl Compiler {
                 for item in items {
                     self.compile_discard(item, at)?;
                 }
-                self.read_raw(last, optional, raw, at)
+                self.read_raw(last, optional, raw, allow_local_ref, at)
             }
             other => self.compile_expr(other, at),
         }
     }
 
-    fn compile_args(&mut self, args: Vec<Expr>, at: &SourceLocation) -> Result<Vec<Argument>> {
+    fn compile_expr_ref(&mut self, e: Expr, at: LineCol) -> Result<u32> {
+        match e {
+            Expr::Name(_) => self.read_raw(e, false, false, true, at),
+            Expr::Sequence(mut items) => {
+                let last = items.pop().expect("nonempty comma expression");
+                for item in items {
+                    self.compile_discard(item, at)?;
+                }
+                self.compile_expr_ref(last, at)
+            }
+            other => self.compile_expr(other, at),
+        }
+    }
+
+    fn compile_args(&mut self, args: Vec<Expr>, at: LineCol) -> Result<Vec<Argument>> {
+        let mut suffix_pure = vec![true; args.len()];
+        for i in (0..args.len().saturating_sub(1)).rev() {
+            suffix_pure[i] = suffix_pure[i + 1] && self.is_pure_expr(&args[i + 1]);
+        }
         args.into_iter()
-            .map(|e| match e {
-                Expr::ForwardArguments => Ok(Argument::Forward),
-                Expr::ForwardTail => Ok(Argument::ForwardFrom(self.unnamed_arguments)),
-                Expr::Spread(e) => Ok(Argument::Spread(self.compile_expr(*e, at)?)),
-                e => Ok(Argument::Value(self.compile_expr(e, at)?)),
+            .zip(suffix_pure)
+            .map(|(e, pure_after)| match e {
+                Expr::ForwardArguments => {
+                    self.program.uses_arguments = true;
+                    Ok(Argument::Forward)
+                }
+                Expr::ForwardTail => {
+                    self.program.uses_arguments = true;
+                    Ok(Argument::ForwardFrom(self.unnamed_arguments))
+                }
+                Expr::Spread(e) => {
+                    let r = if pure_after {
+                        self.compile_expr_ref(*e, at)?
+                    } else {
+                        self.compile_expr(*e, at)?
+                    };
+                    Ok(Argument::Spread(r))
+                }
+                e => {
+                    let r = if pure_after {
+                        self.compile_expr_ref(e, at)?
+                    } else {
+                        self.compile_expr(e, at)?
+                    };
+                    Ok(Argument::Value(r))
+                }
             })
             .collect()
     }
 
-    fn compile_discard(&mut self, e: Expr, at: &SourceLocation) -> Result<()> {
+    fn compile_discard(&mut self, e: Expr, at: LineCol) -> Result<()> {
         self.with_temp_regs(|c| c.compile_discard_inner(e, at))
     }
 
-    fn compile_discard_inner(&mut self, e: Expr, at: &SourceLocation) -> Result<()> {
-        let e = match e {
+    fn compile_discard_inner(&mut self, e: Expr, at: LineCol) -> Result<()> {
+        match e {
             Expr::Sequence(items) => {
                 for item in items {
                     self.compile_discard(item, at)?;
                 }
                 return Ok(());
             }
-            Expr::Assign(left, op, right) if op == "<->" => {
+            Expr::Assign(left, AssignOp::Swap, right) => {
                 // Upstream evaluates both values first, then evaluates each
                 // assignment target again. Indexed side effects occur twice.
                 let old_left = self.compile_expr(*left.clone(), at)?;
@@ -731,41 +856,94 @@ impl Compiler {
                 self.write_target(right, old_left, at);
                 return Ok(());
             }
-            e => e,
-        };
-        if let Expr::Eval(e) = e {
-            let input = self.compile_expr(*e, at)?;
-            let out = self.reg();
-            self.emit(
-                Op::Eval {
-                    out,
-                    input,
-                    result_needed: false,
-                },
-                at,
-            );
-        } else {
-            let out = self.compile_expr(e, at)?;
-            match self.program.code.last_mut() {
-                Some(Op::Call {
-                    out: call_out,
-                    result_needed,
-                    ..
-                })
-                | Some(Op::CallMethod {
-                    out: call_out,
-                    result_needed,
-                    ..
-                }) if *call_out == out => {
-                    *result_needed = false;
+            // Fast paths for direct local variable mutation in statement position.
+            Expr::Assign(target, AssignOp::Set, value)
+                if matches!(target.as_ref(), Expr::Name(n) if self.resolve_local(n).is_some()) =>
+            {
+                let Expr::Name(name) = *target else { unreachable!() };
+                let reg = self.resolve_local(&name).unwrap();
+                let input = self.compile_expr_ref(*value, at)?;
+                if input != reg {
+                    self.emit(Op::Move { out: reg, input }, at);
                 }
-                _ => {}
+                return Ok(());
+            }
+            Expr::Assign(target, AssignOp::Compound(bin_op), value)
+                if matches!(target.as_ref(), Expr::Name(n) if self.resolve_local(n).is_some()) =>
+            {
+                let Expr::Name(name) = *target else { unreachable!() };
+                let reg = self.resolve_local(&name).unwrap();
+                let right = self.compile_expr_ref(*value, at)?;
+                self.emit(
+                    Op::Binary {
+                        out: reg,
+                        op: bin_op,
+                        left: reg,
+                        right,
+                    },
+                    at,
+                );
+                return Ok(());
+            }
+            Expr::Update(target, increment, _)
+                if matches!(target.as_ref(), Expr::Name(n) if self.resolve_local(n).is_some()) =>
+            {
+                let Expr::Name(name) = *target else { unreachable!() };
+                let reg = self.resolve_local(&name).unwrap();
+                let one = self.compile_expr(Expr::Value(Value::Integer(1)), at)?;
+                self.emit(
+                    Op::Binary {
+                        out: reg,
+                        op: if increment {
+                            BinaryOp::Add
+                        } else {
+                            BinaryOp::Sub
+                        },
+                        left: reg,
+                        right: one,
+                    },
+                    at,
+                );
+                return Ok(());
+            }
+            Expr::Eval(e) => {
+                let input = self.compile_expr_ref(*e, at)?;
+                let out = self.reg();
+                self.emit(
+                    Op::Eval {
+                        out,
+                        input,
+                        result_needed: false,
+                    },
+                    at,
+                );
+                return Ok(());
+            }
+            e => {
+                let out = self.compile_expr(e, at)?;
+                match self.program.code.last().copied() {
+                    Some(Op::Call {
+                        out: call_out,
+                        site,
+                        ..
+                    }) if call_out == out => {
+                        self.program.call_sites[site as usize].result_needed = false;
+                    }
+                    Some(Op::CallMethod {
+                        out: call_out,
+                        site,
+                        ..
+                    }) if call_out == out => {
+                        self.program.method_sites[site as usize].result_needed = false;
+                    }
+                    _ => {}
+                }
+                return Ok(());
             }
         }
-        Ok(())
     }
 
-    fn compile_expr(&mut self, e: Expr, at: &SourceLocation) -> Result<usize> {
+    fn compile_expr(&mut self, e: Expr, at: LineCol) -> Result<u32> {
         match e {
             Expr::Sequence(mut items) => {
                 let last = items.pop().expect("nonempty comma expression");
@@ -774,8 +952,10 @@ impl Compiler {
                 }
                 return self.compile_expr(last, at);
             }
-            Expr::Name(_) | Expr::Member(..) => return self.read(e, false, at),
-            Expr::Unary(op, e) if op == "&" => return self.read_raw(*e, false, true, at),
+            Expr::Name(_) | Expr::Member(..) => return self.read_raw(e, false, false, false, at),
+            Expr::Unary(UnaryExprOp::RawRef, e) => {
+                return self.read_raw(*e, false, true, false, at);
+            }
             _ => {}
         }
         let out = self.reg();
@@ -786,67 +966,65 @@ impl Compiler {
                 let literal = constant_literal(*value)?;
                 literal.validate(0)?;
                 let identity = NEXT_LITERAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.emit(
-                    Op::ConstantObject {
-                        out,
-                        identity,
-                        literal: Box::new(literal),
-                    },
-                    at,
-                );
+                let literal = self.program.add_literal(identity, literal);
+                self.emit(Op::ConstantObject { out, literal }, at);
             }
             Expr::ForwardArguments | Expr::ForwardTail | Expr::Spread(_) => {
                 bail!("argument expansion outside call")
             }
             Expr::Value(value) => {
-                self.emit(Op::Constant { out, value }, at);
+                let constant = self.program.add_constant(value);
+                self.emit(Op::Constant { out, constant }, at);
             }
             Expr::With => {
                 self.emit(Op::With { out }, at);
             }
             Expr::Array(items) => {
-                let items = items
+                let items: Vec<u32> = items
                     .into_iter()
                     .map(|e| self.compile_expr(e, at))
                     .collect::<Result<_>>()?;
-                self.emit(Op::Array { out, items }, at);
+                let (start, len) = self.program.add_reg_items(&items);
+                self.emit(Op::Array { out, start, len }, at);
             }
             Expr::Dictionary(items) => {
-                let items = items
+                let items: Vec<(u32, u32)> = items
                     .into_iter()
                     .map(|(k, v)| Ok((self.compile_expr(k, at)?, self.compile_expr(v, at)?)))
                     .collect::<Result<_>>()?;
-                self.emit(Op::Dictionary { out, items }, at);
+                let (start, len) = self.program.add_dict_pairs(&items);
+                self.emit(Op::Dictionary { out, start, len }, at);
             }
             Expr::Function(function) => {
-                self.emit(
-                    Op::Function {
-                        out,
-                        function: Arc::new(*function),
-                    },
-                    at,
-                );
+                let function = self.program.add_function(*function);
+                self.emit(Op::Function { out, function }, at);
             }
             Expr::Assign(target, op, value) => {
-                ensure!(op != "<->", "cannot use the result of a swap expression");
+                ensure!(
+                    op != AssignOp::Swap,
+                    "cannot use the result of a swap expression"
+                );
                 // TJS evaluates the RHS before locating or reading the target.
                 // Logical compound assignments are eager as well.
                 let input = self.compile_expr(*value, at)?;
                 let target = self.target(*target, at)?;
-                if op != "=" {
-                    let left = self.read_target(&target, at);
-                    let bin_op = BinaryOp::parse(op.trim_end_matches('='))?;
-                    self.emit(
-                        Op::Binary {
-                            out,
-                            op: bin_op,
-                            left,
-                            right: input,
-                        },
-                        at,
-                    );
-                } else {
-                    self.emit(Op::Move { out, input }, at);
+                match op {
+                    AssignOp::Set => {
+                        self.emit(Op::Move { out, input }, at);
+                    }
+                    AssignOp::Compound(bin_op) => {
+                        let left = self.read_target(&target, at);
+                        self.emit(
+                            Op::Binary {
+                                out,
+                                op: bin_op,
+                                left,
+                                right: input,
+                            },
+                            at,
+                        );
+                    }
+                    AssignOp::Swap => unreachable!(),
                 }
                 self.write_target(target, out, at);
             }
@@ -877,42 +1055,44 @@ impl Compiler {
                     at,
                 );
             }
-            Expr::Unary(op, e) if op == "delete" => match *e {
+            Expr::Unary(UnaryExprOp::Delete, e) => match *e {
                 Expr::Name(name) => {
                     if self.resolve_local(&name).is_some() {
                         self.emit(Op::DeleteLocalError, at);
                     } else {
-                        self.emit(
-                            Op::DeleteName {
-                                out,
-                                name: HashedKey::from_str(&name),
-                            },
-                            at,
-                        );
+                        let name = self.program.add_key(HashedKey::from_str(&name));
+                        self.emit(Op::DeleteName { out, name }, at);
                     }
                 }
                 Expr::Member(receiver, key) => {
-                    let object = self.compile_expr(*receiver, at)?;
-                    let key = self.compile_expr(*key, at)?;
+                    let object = if self.is_pure_expr(&key) {
+                        self.compile_expr_ref(*receiver, at)?
+                    } else {
+                        self.compile_expr(*receiver, at)?
+                    };
+                    let key = self.compile_expr_ref(*key, at)?;
                     self.emit(Op::DeleteMember { out, object, key }, at);
                 }
                 _ => bail!("delete requires a member or variable"),
             },
-            Expr::Unary(op, e) if op == "*" => {
-                let input = self.compile_expr(*e, at)?;
+            Expr::Unary(UnaryExprOp::DerefProp, e) => {
+                let input = self.compile_expr_ref(*e, at)?;
                 self.emit(Op::ReadProperty { out, input }, at);
             }
-            Expr::Unary(op, e) => {
-                if op == "typeof"
+            Expr::Unary(UnaryExprOp::Op(un_op), e) => {
+                if un_op == UnaryOp::TypeOf
                     && let Expr::Member(receiver, key) = *e
                 {
-                    let object = self.compile_expr(*receiver, at)?;
-                    let key = self.compile_expr(*key, at)?;
+                    let object = if self.is_pure_expr(&key) {
+                        self.compile_expr_ref(*receiver, at)?
+                    } else {
+                        self.compile_expr(*receiver, at)?
+                    };
+                    let key = self.compile_expr_ref(*key, at)?;
                     self.emit(Op::TypeOfMember { out, object, key }, at);
                     return Ok(out);
                 }
-                let un_op = UnaryOp::parse(&op)?;
-                let input = self.compile_expr(*e, at)?;
+                let input = self.compile_expr_ref(*e, at)?;
                 self.emit(
                     Op::Unary {
                         out,
@@ -922,10 +1102,11 @@ impl Compiler {
                     at,
                 );
             }
-            Expr::Binary(op, left, right) if op == "&&" || op == "||" => {
-                let left = self.compile_expr(*left, at)?;
+            Expr::Unary(UnaryExprOp::RawRef, _) => unreachable!(),
+            Expr::Binary(op @ (BinaryExprOp::ShortAnd | BinaryExprOp::ShortOr), left, right) => {
+                let left = self.compile_expr_ref(*left, at)?;
                 self.emit(Op::ToBool { out, input: left }, at);
-                let jump = if op == "||" {
+                let jump = if op == BinaryExprOp::ShortOr {
                     self.emit(
                         Op::JumpIf {
                             input: out,
@@ -942,14 +1123,17 @@ impl Compiler {
                         at,
                     )
                 };
-                let right = self.compile_expr(*right, at)?;
+                let right = self.compile_expr_ref(*right, at)?;
                 self.emit(Op::ToBool { out, input: right }, at);
                 self.patch(jump);
             }
-            Expr::Binary(op, left, right) => {
-                let bin_op = BinaryOp::parse(&op)?;
-                let left = self.compile_expr(*left, at)?;
-                let right = self.compile_expr(*right, at)?;
+            Expr::Binary(BinaryExprOp::Op(bin_op), left, right) => {
+                let left = if self.is_pure_expr(&right) {
+                    self.compile_expr_ref(*left, at)?
+                } else {
+                    self.compile_expr(*left, at)?
+                };
+                let right = self.compile_expr_ref(*right, at)?;
                 self.emit(
                     Op::Binary {
                         out,
@@ -964,67 +1148,47 @@ impl Compiler {
                 if let Expr::Member(receiver, key) = *callee {
                     let pure_args = args.iter().all(|a| self.is_pure_expr(a));
                     if pure_args && let Expr::Value(Value::String(method_name)) = *key {
-                        let object = self.compile_expr(*receiver, at)?;
+                        let object = self.compile_expr_ref(*receiver, at)?;
                         let compiled_args = self.compile_args(args, at)?;
-                        self.emit(
-                            Op::CallMethod {
-                                out,
-                                object,
-                                method: HashedKey::from_tjs_string(method_name),
-                                args: compiled_args,
-                                result_needed: true,
-                            },
-                            at,
+                        let site = self.program.add_method_site(
+                            HashedKey::from_tjs_string(method_name),
+                            &compiled_args,
+                            true,
                         );
+                        self.emit(Op::CallMethod { out, object, site }, at);
                     } else {
-                        let object = self.compile_expr(*receiver, at)?;
-                        let callee_reg = self.reg();
-                        if let Expr::Value(Value::String(key_str)) = *key {
-                            self.emit(
-                                Op::GetConst {
-                                    out: callee_reg,
-                                    object,
-                                    key: HashedKey::from_tjs_string(key_str),
-                                    optional: false,
-                                    raw: false,
-                                },
-                                at,
-                            );
+                        let object = if pure_args && self.is_pure_expr(&key) {
+                            self.compile_expr_ref(*receiver, at)?
                         } else {
-                            let key_reg = self.compile_expr(*key, at)?;
-                            self.emit(
-                                Op::Get {
-                                    out: callee_reg,
-                                    object,
-                                    key: key_reg,
-                                    optional: false,
-                                    raw: false,
-                                },
-                                at,
-                            );
-                        }
+                            self.compile_expr(*receiver, at)?
+                        };
+                        let callee_reg = self.reg();
+                        self.emit_get(callee_reg, object, *key, false, false, at)?;
                         let compiled_args = self.compile_args(args, at)?;
+                        let site = self.program.add_call_site(Some(object), &compiled_args, true);
                         self.emit(
                             Op::Call {
                                 out,
                                 callee: callee_reg,
-                                context: Some(object),
-                                args: compiled_args,
-                                result_needed: true,
+                                site,
                             },
                             at,
                         );
                     }
                 } else {
-                    let callee_reg = self.compile_expr(*callee, at)?;
+                    let pure_args = args.iter().all(|a| self.is_pure_expr(a));
+                    let callee_reg = if pure_args {
+                        self.compile_expr_ref(*callee, at)?
+                    } else {
+                        self.compile_expr(*callee, at)?
+                    };
                     let compiled_args = self.compile_args(args, at)?;
+                    let site = self.program.add_call_site(None, &compiled_args, true);
                     self.emit(
                         Op::Call {
                             out,
                             callee: callee_reg,
-                            context: None,
-                            args: compiled_args,
-                            result_needed: true,
+                            site,
                         },
                         at,
                     );
@@ -1033,7 +1197,16 @@ impl Compiler {
             Expr::Construct(callee, args) => {
                 let callee = self.compile_expr(*callee, at)?;
                 let args = self.compile_args(args, at)?;
-                self.emit(Op::Construct { out, callee, args }, at);
+                let (args_start, args_len) = self.program.add_args(&args);
+                self.emit(
+                    Op::Construct {
+                        out,
+                        callee,
+                        args_start,
+                        args_len,
+                    },
+                    at,
+                );
             }
             Expr::Eval(e) => {
                 let input = self.compile_expr(*e, at)?;
@@ -1068,72 +1241,70 @@ impl Compiler {
         Ok(out)
     }
 
-    fn target(&mut self, e: Expr, at: &SourceLocation) -> Result<Target> {
+    fn target(&mut self, e: Expr, at: LineCol) -> Result<Target> {
         match e {
             Expr::Name(name) => {
                 if let Some(local_reg) = self.resolve_local(&name) {
                     Ok(Target::Local(local_reg))
                 } else {
-                    Ok(Target::Name(HashedKey::from_str(&name), false))
+                    let key = self.program.add_key(HashedKey::from_str(&name));
+                    Ok(Target::Name(key, false))
                 }
             }
             Expr::Member(object, key) => {
                 let obj_reg = self.compile_expr(*object, at)?;
                 if let Expr::Value(Value::String(key_str)) = *key {
-                    Ok(Target::MemberConst(
-                        obj_reg,
-                        HashedKey::from_tjs_string(key_str),
-                        false,
-                    ))
+                    let key = self.program.add_key(HashedKey::from_tjs_string(key_str));
+                    Ok(Target::MemberConst(obj_reg, key, false))
                 } else {
                     Ok(Target::Member(obj_reg, self.compile_expr(*key, at)?, false))
                 }
             }
-            Expr::Unary(op, value) if op == "&" => match self.target(*value, at)? {
+            Expr::Unary(UnaryExprOp::RawRef, value) => match self.target(*value, at)? {
                 Target::Local(reg) => Ok(Target::Local(reg)),
                 Target::Name(n, _) => Ok(Target::Name(n, true)),
                 Target::Member(o, k, _) => Ok(Target::Member(o, k, true)),
                 Target::MemberConst(o, k, _) => Ok(Target::MemberConst(o, k, true)),
                 Target::Property(_) => bail!("invalid raw property assignment"),
             },
-            Expr::Unary(op, value) if op == "*" => {
+            Expr::Unary(UnaryExprOp::DerefProp, value) => {
                 Ok(Target::Property(self.compile_expr(*value, at)?))
             }
             _ => bail!("invalid assignment target"),
         }
     }
 
-    fn read_target(&mut self, target: &Target, at: &SourceLocation) -> usize {
+    fn read_target(&mut self, target: &Target, at: LineCol) -> u32 {
         let out = self.reg();
-        let op = match target {
-            Target::Local(reg) => Op::Move { out, input: *reg },
+        let op = match *target {
+            Target::Local(reg) => Op::Move { out, input: reg },
             Target::Name(name, raw) => Op::Load {
                 out,
-                name: name.clone(),
+                name,
                 optional: false,
-                raw: *raw,
+                raw,
             },
             Target::Member(object, key, raw) => Op::Get {
                 out,
-                object: *object,
-                key: *key,
+                object,
+                key,
                 optional: false,
-                raw: *raw,
+                raw,
             },
             Target::MemberConst(object, key, raw) => Op::GetConst {
                 out,
-                object: *object,
-                key: key.clone(),
+                object,
+                key,
                 optional: false,
-                raw: *raw,
+                raw,
             },
-            Target::Property(input) => Op::ReadProperty { out, input: *input },
+            Target::Property(input) => Op::ReadProperty { out, input },
         };
         self.emit(op, at);
         out
     }
 
-    fn write_target(&mut self, target: Target, input: usize, at: &SourceLocation) {
+    fn write_target(&mut self, target: Target, input: u32, at: LineCol) {
         let op = match target {
             Target::Local(reg) => Op::Move { out: reg, input },
             Target::Name(name, raw) => Op::Store { name, input, raw },
@@ -1162,15 +1333,10 @@ impl Compiler {
         Ok(())
     }
 
-    fn declare_binding(&mut self, name: String, input: usize, at: &SourceLocation) {
+    fn declare_binding(&mut self, name: String, input: u32, at: LineCol) {
         if self.lexical_scopes.is_empty() {
-            self.emit(
-                Op::Declare {
-                    name: HashedKey::from_str(&name),
-                    input,
-                },
-                at,
-            );
+            let name = self.program.add_key(HashedKey::from_str(&name));
+            self.emit(Op::Declare { name, input }, at);
         } else if let Some(existing) = self.current_scope_local(&name) {
             self.emit(
                 Op::Move {
@@ -1192,8 +1358,8 @@ impl Compiler {
         &mut self,
         name: String,
         bind_context: bool,
-        build: impl FnOnce(&mut Self, usize),
-        at: &SourceLocation,
+        build: impl FnOnce(&mut Self, u32),
+        at: LineCol,
     ) {
         if self.top_level {
             let start = self.program.code.len();
@@ -1203,13 +1369,8 @@ impl Compiler {
             if bind_context {
                 self.bind_top_level_declaration(out, at);
             }
-            self.emit(
-                Op::Declare {
-                    name: HashedKey::from_str(&name),
-                    input: out,
-                },
-                at,
-            );
+            let name = self.program.add_key(HashedKey::from_str(&name));
+            self.emit(Op::Declare { name, input: out }, at);
             self.next_reg = saved;
             self.hoist_declaration(start);
         } else {
@@ -1219,7 +1380,7 @@ impl Compiler {
         }
     }
 
-    fn variables(&mut self, at: &SourceLocation) -> Result<()> {
+    fn variables(&mut self, at: LineCol) -> Result<()> {
         let mut more = true;
         while more {
             let name = self.name()?;
@@ -1228,49 +1389,29 @@ impl Compiler {
             } else {
                 Expr::Value(Value::Void)
             };
-            if self.lexical_scopes.is_empty() {
-                self.with_temp_regs(|c| {
-                    let input = c.compile_expr(e, at)?;
-                    c.emit(
-                        Op::Declare {
-                            name: HashedKey::from_str(&name),
-                            input,
-                        },
-                        at,
-                    );
-                    Ok(())
-                })?;
-            } else if let Some(existing) = self.current_scope_local(&name) {
-                self.with_temp_regs(|c| {
-                    let input = c.compile_expr(e, at)?;
-                    c.emit(
-                        Op::Move {
-                            out: existing,
-                            input,
-                        },
-                        at,
-                    );
-                    Ok(())
-                })?;
+            // Reserve the local register before compiling `e` (when introducing a new
+            // binding) so temps sit above `local_reg` and are immediately reclaimed,
+            // while `name` is not yet visible in scope (matching `var x = x + 1`).
+            let new_local = if !self.lexical_scopes.is_empty()
+                && self.current_scope_local(&name).is_none()
+            {
+                Some(self.reg())
             } else {
-                // Reserve the local register before compiling `e` so temps used by
-                // `e` sit above `local_reg` and are immediately reclaimed, while
-                // `name` is not yet visible in scope (matching `var x = x + 1`).
-                let local_reg = self.reg();
-                self.with_temp_regs(|c| {
-                    let input = c.compile_expr(e, at)?;
-                    c.emit(
-                        Op::Move {
-                            out: local_reg,
-                            input,
-                        },
-                        at,
-                    );
-                    Ok(())
-                })?;
-                if let Some(scope) = self.lexical_scopes.last_mut() {
-                    scope.bindings.push((name, local_reg));
+                None
+            };
+            self.with_temp_regs(|c| {
+                let input = c.compile_expr_ref(e, at)?;
+                if let Some(local_reg) = new_local {
+                    c.emit(Op::Move { out: local_reg, input }, at);
+                } else {
+                    c.declare_binding(name.clone(), input, at);
                 }
+                Ok(())
+            })?;
+            if let Some(local_reg) = new_local
+                && let Some(scope) = self.lexical_scopes.last_mut()
+            {
+                scope.bindings.push((name, local_reg));
             }
             more = self.eat(",");
         }
@@ -1297,10 +1438,22 @@ impl Compiler {
         }
     }
 
-    fn switch(&mut self, at: &SourceLocation) -> Result<()> {
+    fn parse_paren_expr(&mut self) -> Result<Expr> {
         self.expect("(")?;
-        let expression = self.full_expression()?;
+        let expr = self.full_expression()?;
         self.expect(")")?;
+        Ok(expr)
+    }
+
+    fn emit_branch_unless(&mut self, expr: Expr, at: LineCol) -> Result<usize> {
+        self.with_temp_regs(|c| {
+            let input = c.compile_expr_ref(expr, at)?;
+            Ok(c.emit(Op::JumpUnless { input, target: 0 }, at))
+        })
+    }
+
+    fn switch(&mut self, at: LineCol) -> Result<()> {
+        let expression = self.parse_paren_expr()?;
         let saved = self.next_reg;
         let reference = self.compile_expr(expression, at)?;
         self.expect("{")?;
@@ -1321,14 +1474,14 @@ impl Compiler {
                 // Each case has its own lexical scope. A fallthrough skips the
                 // next comparison, while a mismatch skips the preceding body.
                 self.leave_scope();
-                let fallthrough = has_case.then(|| self.emit(Op::Jump { target: 0 }, &at));
+                let fallthrough = has_case.then(|| self.emit(Op::Jump { target: 0 }, at));
                 if let Some(jump) = mismatch {
                     self.patch(jump);
                 }
                 if case {
                     let case_saved = self.next_reg;
                     let expression = self.full_expression()?;
-                    let right = self.compile_expr(expression, &at)?;
+                    let right = self.compile_expr_ref(expression, at)?;
                     let input = self.reg();
                     self.emit(
                         Op::Binary {
@@ -1337,12 +1490,12 @@ impl Compiler {
                             left: reference,
                             right,
                         },
-                        &at,
+                        at,
                     );
-                    mismatch = Some(self.emit(Op::JumpUnless { input, target: 0 }, &at));
+                    mismatch = Some(self.emit(Op::JumpUnless { input, target: 0 }, at));
                     self.next_reg = case_saved;
                 } else {
-                    mismatch = Some(self.emit(Op::Jump { target: 0 }, &at));
+                    mismatch = Some(self.emit(Op::Jump { target: 0 }, at));
                     default = Some(self.program.code.len());
                 }
                 self.expect(":")?;
@@ -1361,7 +1514,7 @@ impl Compiler {
             self.patch(jump);
         }
         if let Some(target) = default {
-            self.emit(Op::Jump { target }, at);
+            self.emit(Op::Jump { target: target as u32 }, at);
         }
         if let Some(jump) = end {
             self.patch(jump);
@@ -1411,41 +1564,23 @@ impl Compiler {
         })
     }
 
-    fn class(&mut self, at: &SourceLocation) -> Result<()> {
+    fn class(&mut self, at: LineCol) -> Result<()> {
         let name = self.name()?;
         let mut bases = vec![];
         if self.eat("extends") {
             let mut more_bases = true;
             while more_bases {
                 let base = self.expression(0)?;
-                let program = Program::new(Arc::clone(&self.program.storage), 0);
-                let parent = std::mem::replace(&mut self.program, program);
-                let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
-                let parent_scopes = std::mem::take(&mut self.lexical_scopes);
-                let result = self.compile_expr(base, at);
-                if let Ok(input) = result.as_ref() {
-                    self.emit(Op::Return { input: *input }, at);
-                }
-                let program = std::mem::replace(&mut self.program, parent);
-                self.next_reg = parent_next_reg;
-                self.lexical_scopes = parent_scopes;
-                result?;
-                Self::check_program_limits(&program)?;
+                let program = self.compile_subprogram(0, 0, |c| {
+                    let input = c.compile_expr(base, at)?;
+                    c.emit(Op::Return { input }, at);
+                    Ok(())
+                })?;
                 bases.push(program);
                 more_bases = self.eat(",");
             }
         }
         self.expect("{")?;
-        let initializer = Program::new(Arc::clone(&self.program.storage), 0);
-        let parent = std::mem::replace(&mut self.program, initializer);
-        let parent_next_reg = std::mem::replace(&mut self.next_reg, 0);
-        let parent_top_level = std::mem::replace(&mut self.top_level, false);
-        let loops = std::mem::take(&mut self.loops);
-        let parent_scopes = std::mem::take(&mut self.lexical_scopes);
-        let (handlers, withs, unnamed) = (self.handlers, self.withs, self.unnamed_arguments);
-        self.handlers = 0;
-        self.withs = 0;
-        self.unnamed_arguments = 0;
         let mut definition = Class {
             name: name.clone(),
             bases,
@@ -1453,32 +1588,23 @@ impl Compiler {
             properties: vec![],
             initializer: None,
         };
-        let result = (|| -> Result<()> {
-            while !self.eat("}") {
-                ensure!(!self.eof(), "unterminated class body");
-                self.expr_nodes = 0;
-                if self.eat("function") {
-                    let name = self.name()?;
-                    definition.methods.push(self.function(name)?);
-                } else if self.eat("property") {
-                    definition.properties.push(self.property()?);
+        let initializer = self.compile_subprogram(0, 0, |c| {
+            while !c.eat("}") {
+                ensure!(!c.eof(), "unterminated class body");
+                c.expr_nodes = 0;
+                if c.eat("function") {
+                    let name = c.name()?;
+                    definition.methods.push(c.function(name)?);
+                } else if c.eat("property") {
+                    definition.properties.push(c.property()?);
                 } else {
                     // Field declarations and executable class-body statements
                     // run in source order for each new instance.
-                    self.statement()?;
+                    c.statement()?;
                 }
             }
             Ok(())
-        })();
-        self.lexical_scopes = parent_scopes;
-        self.handlers = handlers;
-        self.withs = withs;
-        self.unnamed_arguments = unnamed;
-        self.loops = loops;
-        self.top_level = parent_top_level;
-        self.next_reg = parent_next_reg;
-        let initializer = std::mem::replace(&mut self.program, parent);
-        result?;
+        })?;
         // TJS resolves `super` through the parent method/property context.
         // A class initializer has no such context; upstream rejects this at
         // compilation, even if the class is never instantiated.
@@ -1489,26 +1615,20 @@ impl Compiler {
                 .any(|op| matches!(op, Op::LoadSuper { .. })),
             "super is not available in a class initializer"
         );
-        Self::check_program_limits(&initializer)?;
         definition.initializer = Some(initializer);
         self.emit_declaration(
             name,
             false,
             |c, out| {
-                c.emit(
-                    Op::Class {
-                        out,
-                        definition: Arc::new(definition),
-                    },
-                    at,
-                );
+                let definition = c.program.add_class(definition);
+                c.emit(Op::Class { out, definition }, at);
             },
             at,
         );
         Ok(())
     }
 
-    fn bind_top_level_declaration(&mut self, value: usize, at: &SourceLocation) {
+    fn bind_top_level_declaration(&mut self, value: u32, at: LineCol) {
         if self.top_level {
             // Kirikiri emits CHGTHIS for named top-level functions/properties.
             // Their definition context survives storage in another object;
@@ -1552,7 +1672,7 @@ impl Compiler {
             return Ok(());
         }
         if self.eat("class") {
-            return self.class(&at);
+            return self.class(at);
         }
         if self.eat("property") {
             let definition = self.property()?;
@@ -1561,20 +1681,15 @@ impl Compiler {
                 name,
                 true,
                 |c, out| {
-                    c.emit(
-                        Op::Property {
-                            out,
-                            definition: Arc::new(definition),
-                        },
-                        &at,
-                    );
+                    let definition = c.program.add_property(definition);
+                    c.emit(Op::Property { out, definition }, at);
                 },
-                &at,
+                at,
             );
             return Ok(());
         }
         if self.eat("var") || self.eat("const") {
-            self.variables(&at)?;
+            self.variables(at)?;
             return self.end();
         }
         if self.eat("function") {
@@ -1584,91 +1699,81 @@ impl Compiler {
                 name,
                 true,
                 |c, out| {
-                    c.emit(
-                        Op::Function {
-                            out,
-                            function: Arc::new(function),
-                        },
-                        &at,
-                    );
+                    let function = c.program.add_function(function);
+                    c.emit(Op::Function { out, function }, at);
                 },
-                &at,
+                at,
             );
             return Ok(());
         }
         if self.eat("try") {
-            let saved = self.next_reg;
-            let exception = self.reg();
-            let entry = self.emit(
-                Op::Try {
-                    target: 0,
-                    exception,
-                },
-                &at,
-            );
-            self.handlers += 1;
-            self.statement()?;
-            self.handlers -= 1;
-            self.emit(Op::EndTry, &at);
-            let end = self.emit(Op::Jump { target: 0 }, &at);
-            self.expect("catch")?;
-            let name = if self.eat("(") {
-                if self.eat(")") {
-                    None
+            return self.with_temp_regs(|c| {
+                let exception = c.reg();
+                let entry = c.emit(
+                    Op::Try {
+                        target: 0,
+                        exception,
+                    },
+                    at,
+                );
+                c.handlers += 1;
+                c.statement()?;
+                c.handlers -= 1;
+                c.emit(Op::EndTry, at);
+                let end = c.emit(Op::Jump { target: 0 }, at);
+                c.expect("catch")?;
+                let name = if c.eat("(") {
+                    if c.eat(")") {
+                        None
+                    } else {
+                        let n = c.name()?;
+                        c.expect(")")?;
+                        Some(n)
+                    }
                 } else {
-                    let n = self.name()?;
-                    self.expect(")")?;
-                    Some(n)
+                    None
+                };
+                c.patch(entry);
+                c.enter_scope();
+                if let Some(name) = name
+                    && let Some(scope) = c.lexical_scopes.last_mut()
+                {
+                    scope.bindings.push((name, exception));
                 }
-            } else {
-                None
-            };
-            self.patch(entry);
-            self.enter_scope();
-            if let Some(name) = name
-                && let Some(scope) = self.lexical_scopes.last_mut()
-            {
-                scope.bindings.push((name, exception));
-            }
-            self.statement()?;
-            self.leave_scope();
-            self.patch(end);
-            self.next_reg = saved;
-            return Ok(());
+                c.statement()?;
+                c.leave_scope();
+                c.patch(end);
+                Ok(())
+            });
         }
         if self.eat("throw") {
-            let saved = self.next_reg;
-            let e = self.full_expression()?;
-            let input = self.compile_expr(e, &at)?;
-            self.emit(Op::Throw { input }, &at);
-            self.next_reg = saved;
+            self.with_temp_regs(|c| {
+                let e = c.full_expression()?;
+                let input = c.compile_expr_ref(e, at)?;
+                c.emit(Op::Throw { input }, at);
+                Ok(())
+            })?;
             return self.end();
         }
         if self.eat("with") {
-            let saved = self.next_reg;
-            self.expect("(")?;
-            let e = self.full_expression()?;
-            self.expect(")")?;
-            let input = self.compile_expr(e, &at)?;
-            self.emit(Op::EnterWith { input }, &at);
-            self.next_reg = saved;
+            let e = self.parse_paren_expr()?;
+            self.with_temp_regs(|c| {
+                let input = c.compile_expr_ref(e, at)?;
+                c.emit(Op::EnterWith { input }, at);
+                Ok(())
+            })?;
             self.withs += 1;
             self.statement()?;
             self.withs -= 1;
-            self.emit(Op::LeaveWith, &at);
+            self.emit(Op::LeaveWith, at);
             return Ok(());
         }
         if self.eat("if") {
-            let saved = self.next_reg;
-            self.expect("(")?;
-            let e = self.full_expression()?;
-            self.expect(")")?;
-            let input = self.compile_expr(e, &at)?;
-            let jump = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-            self.next_reg = saved;
+            let cond = self.parse_paren_expr()?;
+            let jump = self.emit_branch_unless(cond, at)?;
             self.statement()?;
             if self.eat("else") {
-                let end = self.emit(Op::Jump { target: 0 }, &at);
+                let end = self.emit(Op::Jump { target: 0 }, at);
                 self.patch(jump);
                 self.statement()?;
                 self.patch(end);
@@ -1678,28 +1783,25 @@ impl Compiler {
             return Ok(());
         }
         if self.eat("switch") {
-            return self.switch(&at);
+            return self.switch(at);
         }
         if self.eat("for") {
             self.enter_scope();
             self.expect("(")?;
             if self.eat("var") || self.eat("const") {
-                self.variables(&at)?;
+                self.variables(at)?;
             } else if !self.is(";") {
                 let e = self.full_expression()?;
-                self.compile_discard(e, &at)?;
+                self.compile_discard(e, at)?;
             }
             self.expect(";")?;
             let top = self.program.code.len();
-            let saved = self.next_reg;
             let test = if self.is(";") {
                 Expr::Value(Value::Integer(1))
             } else {
                 self.full_expression()?
             };
-            let input = self.compile_expr(test, &at)?;
-            let end = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-            self.next_reg = saved;
+            let end = self.emit_branch_unless(test, at)?;
             self.expect(";")?;
             let step = if self.is(")") {
                 None
@@ -1711,9 +1813,9 @@ impl Compiler {
             self.statement()?;
             let continue_at = self.program.code.len();
             if let Some(step) = step {
-                self.compile_discard(step, &at)?;
+                self.compile_discard(step, at)?;
             }
-            self.emit(Op::Jump { target: top }, &at);
+            self.emit(Op::Jump { target: top as u32 }, at);
             self.patch(end);
             self.finish_loop(continue_at);
             self.leave_scope();
@@ -1724,31 +1826,21 @@ impl Compiler {
             self.begin_loop(true);
             self.statement()?;
             self.expect("while")?;
-            self.expect("(")?;
             let continue_at = self.program.code.len();
-            let saved = self.next_reg;
-            let expression = self.full_expression()?;
-            self.expect(")")?;
-            let input = self.compile_expr(expression, &at)?;
-            let end = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-            self.next_reg = saved;
-            self.emit(Op::Jump { target: top }, &at);
+            let expression = self.parse_paren_expr()?;
+            let end = self.emit_branch_unless(expression, at)?;
+            self.emit(Op::Jump { target: top as u32 }, at);
             self.patch(end);
             self.finish_loop(continue_at);
             return self.end();
         }
         if self.eat("while") {
             let top = self.program.code.len();
-            let saved = self.next_reg;
-            self.expect("(")?;
-            let e = self.full_expression()?;
-            self.expect(")")?;
-            let input = self.compile_expr(e, &at)?;
-            let end = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-            self.next_reg = saved;
+            let cond = self.parse_paren_expr()?;
+            let end = self.emit_branch_unless(cond, at)?;
             self.begin_loop(true);
             self.statement()?;
-            self.emit(Op::Jump { target: top }, &at);
+            self.emit(Op::Jump { target: top as u32 }, at);
             self.patch(end);
             self.finish_loop(top);
             return Ok(());
@@ -1770,10 +1862,10 @@ impl Compiler {
                         handlers: state.handlers,
                         withs: state.withs,
                     },
-                    &at,
+                    at,
                 );
             }
-            let jump = self.emit(Op::Jump { target: 0 }, &at);
+            let jump = self.emit(Op::Jump { target: 0 }, at);
             let state = &mut self.loops[index];
             if is_break {
                 state.breaks.push(jump);
@@ -1783,39 +1875,38 @@ impl Compiler {
             return self.end();
         }
         if self.eat("return") {
-            let saved = self.next_reg;
-            let e = if self.is(";") || self.is("}") || self.eof() {
-                Expr::Value(Value::Void)
-            } else {
-                self.full_expression()?
-            };
-            let input = self.compile_expr(e, &at)?;
-            self.emit(Op::Return { input }, &at);
-            self.next_reg = saved;
+            self.with_temp_regs(|c| {
+                let e = if c.is(";") || c.is("}") || c.eof() {
+                    Expr::Value(Value::Void)
+                } else {
+                    c.full_expression()?
+                };
+                let input = c.compile_expr_ref(e, at)?;
+                c.emit(Op::Return { input }, at);
+                Ok(())
+            })?;
             return self.end();
         }
         let e = self.full_expression()?;
         if self.eat("if") {
-            let saved = self.next_reg;
             let test = self.full_expression()?;
-            let input = self.compile_expr(test, &at)?;
-            let end = self.emit(Op::JumpUnless { input, target: 0 }, &at);
-            self.next_reg = saved;
-            self.compile_discard(e, &at)?;
+            let end = self.emit_branch_unless(test, at)?;
+            self.compile_discard(e, at)?;
             self.patch(end);
         } else {
-            self.compile_discard(e, &at)?;
+            self.compile_discard(e, at)?;
         }
         self.end()
     }
 }
 
+#[derive(Clone, Copy)]
 enum Target {
-    Local(usize),
-    Name(HashedKey, bool),
-    Member(usize, usize, bool),
-    MemberConst(usize, HashedKey, bool),
-    Property(usize),
+    Local(u32),
+    Name(u32, bool),
+    Member(u32, u32, bool),
+    MemberConst(u32, u32, bool),
+    Property(u32),
 }
 
 pub fn compile_with_preprocessor(
@@ -1851,8 +1942,8 @@ pub fn compile_with_preprocessor(
             };
             while c.eat(";") {}
             ensure!(c.eof(), "unexpected tokens after TJS expression");
-            let input = c.compile_expr(e, &at)?;
-            c.emit(Op::Return { input }, &at);
+            let input = c.compile_expr_ref(e, at)?;
+            c.emit(Op::Return { input }, at);
         } else {
             while !c.eof() {
                 c.statement()?;
@@ -1862,9 +1953,9 @@ pub fn compile_with_preprocessor(
     })();
     result.map_err(|e| {
         let at = c.at();
-        e.context(format!("{}:{}:{}", at.storage, at.line, at.column))
+        e.context(format!("{}:{}:{}", c.program.storage, at.line, at.column))
     })?;
-    let offset = c.declarations.len();
+    let offset = c.declarations.len() as u32;
     if offset > 0 {
         for op in &mut c.program.code {
             match op {
@@ -1877,8 +1968,8 @@ pub fn compile_with_preprocessor(
                 _ => {}
             }
         }
-        let mut decl_code = Vec::with_capacity(offset + c.program.code.len());
-        let mut decl_locs = Vec::with_capacity(offset + c.program.locations.len());
+        let mut decl_code = Vec::with_capacity(offset as usize + c.program.code.len());
+        let mut decl_locs = Vec::with_capacity(offset as usize + c.program.locations.len());
         for (op, loc) in c.declarations {
             decl_code.push(op);
             decl_locs.push(loc);
@@ -1917,11 +2008,11 @@ fn constant_literal(expression: Expr) -> Result<crate::Literal> {
                 .map(|(key, value)| Ok((constant_literal(key)?, constant_literal(value)?)))
                 .collect::<Result<_>>()?,
         ),
-        Expr::Unary(op, expression) if op == "+" || op == "-" => {
+        Expr::Unary(UnaryExprOp::Op(op @ (UnaryOp::Plus | UnaryOp::Neg)), expression) => {
             let Literal::Value(value) = constant_literal(*expression)? else {
                 bail!("non-primitive constant operand");
             };
-            Literal::Value(value.unary(&op)?)
+            Literal::Value(value.unary_op(op)?)
         }
         _ => bail!("constant container requires literal values"),
     })

@@ -51,16 +51,55 @@ pub(super) fn run_process<T: serde::Serialize, R: serde::de::DeserializeOwned>(
     serde_json::from_slice(&output.stdout).context("read egui dialog result")
 }
 
-pub fn run_child() -> Result<()> {
+pub(super) fn read_stdin_json<T: serde::de::DeserializeOwned>(
+    max_bytes: usize,
+    label: &str,
+) -> Result<T> {
     let mut bytes = Vec::new();
     std::io::stdin()
-        .take(MAX_JSON_BYTES as u64 + 1)
+        .take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= MAX_JSON_BYTES,
-        "dialog request exceeds 16 MiB"
-    );
-    let request: InputDialog = serde_json::from_slice(&bytes).context("decode dialog request")?;
+    ensure!(bytes.len() <= max_bytes, "{label} request exceeds limit");
+    serde_json::from_slice(&bytes).with_context(|| format!("decode {label} request"))
+}
+
+pub(super) fn write_stdout_json<T: serde::Serialize>(
+    value: &T,
+    max_bytes: usize,
+    label: &str,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(value)?;
+    ensure!(bytes.len() <= max_bytes, "{label} result exceeds limit");
+    std::io::stdout().write_all(&bytes)?;
+    Ok(())
+}
+
+pub(super) fn run_egui_app(
+    app_name: &str,
+    viewport: egui::ViewportBuilder,
+    with_fonts: bool,
+    build: impl FnOnce(&eframe::CreationContext<'_>) -> Box<dyn eframe::App> + 'static,
+) -> Result<()> {
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Wgpu,
+        ..Default::default()
+    };
+    eframe::run_native(
+        app_name,
+        options,
+        Box::new(move |cc| {
+            if with_fonts {
+                install_fonts(&cc.egui_ctx);
+            }
+            Ok(build(cc))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("{app_name}: {error}"))
+}
+
+pub fn run_child() -> Result<()> {
+    let request: InputDialog = read_stdin_json(MAX_JSON_BYTES, "dialog")?;
     ensure!(
         !request.fields.is_empty() && request.fields.len() <= 64,
         "dialog requires 1..64 text fields"
@@ -80,27 +119,10 @@ pub fn run_child() -> Result<()> {
     if let Some([x, y]) = request.position {
         viewport = viewport.with_position([x as f32, y as f32]);
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Wgpu,
-        ..Default::default()
-    };
-    eframe::run_native(
-        "krkrz-dialog",
-        options,
-        Box::new(move |cc| {
-            install_fonts(&cc.egui_ctx);
-            Ok(Box::new(DialogApp::new(request, output)))
-        }),
-    )
-    .map_err(|error| anyhow::anyhow!("egui dialog: {error}"))?;
-    let bytes = serde_json::to_vec(&*result.borrow())?;
-    ensure!(
-        bytes.len() <= MAX_JSON_BYTES,
-        "dialog result exceeds 16 MiB"
-    );
-    std::io::stdout().write_all(&bytes)?;
-    Ok(())
+    run_egui_app("krkrz-dialog", viewport, true, move |_| {
+        Box::new(DialogApp::new(request, output))
+    })?;
+    write_stdout_json(&*result.borrow(), MAX_JSON_BYTES, "dialog")
 }
 
 pub(super) fn install_fonts(ctx: &egui::Context) {

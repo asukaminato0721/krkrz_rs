@@ -5,31 +5,36 @@ struct SummedAreaTable {
     stride: usize,
     width: usize,
     height: usize,
-    prefix: Vec<u64>,
+    // Max layer size is 16M px -> max prefix sum 16_777_216 * 255 = 4_278_190_080 < u32::MAX.
+    prefix: Vec<u32>,
 }
 
 impl SummedAreaTable {
-    fn from_fn(width: usize, height: usize, mut sample: impl FnMut(usize, usize) -> u8) -> Self {
+    fn new(width: usize, height: usize) -> Self {
         let stride = width + 1;
-        let mut prefix = vec![0u64; stride * (height + 1)];
-        for y in 0..height {
-            let prev_row = y * stride;
-            let curr_row = (y + 1) * stride;
-            let mut row_sum = 0u64;
-            for x in 0..width {
-                row_sum += u64::from(sample(x, y));
-                prefix[curr_row + x + 1] = prefix[prev_row + x + 1] + row_sum;
-            }
-        }
         Self {
             stride,
             width,
             height,
-            prefix,
+            prefix: vec![0u32; stride * (height + 1)],
         }
     }
 
-    fn rect_sum(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> u64 {
+    fn refill(&mut self, mut sample: impl FnMut(usize, usize) -> u8) {
+        let stride = self.stride;
+        for y in 0..self.height {
+            let prev_row = y * stride;
+            let curr_row = (y + 1) * stride;
+            let mut row_sum = 0u32;
+            for x in 0..self.width {
+                row_sum += u32::from(sample(x, y));
+                self.prefix[curr_row + x + 1] = self.prefix[prev_row + x + 1] + row_sum;
+            }
+        }
+    }
+
+    #[inline]
+    fn rect_sum(&self, x0: usize, y0: usize, x1: usize, y1: usize) -> u32 {
         debug_assert!(x0 <= x1 && x1 <= self.width);
         debug_assert!(y0 <= y1 && y1 <= self.height);
         let top = y0 * self.stride;
@@ -71,45 +76,56 @@ impl Services {
         let (start, end) = (left.saturating_sub(rx), (right + rx).min(width));
         let (first, last) = (top.saturating_sub(ry), (bottom + ry).min(height));
         let (columns, rows) = (end - start, last - first);
-        let pixels = (right - left) * (bottom - top);
+        let out_w = right - left;
+        let pixels = out_w * (bottom - top);
         ensure!(
             (columns + 1) * (rows + 1) * 8 + pixels * 4 <= MAX_LAYER_IMAGE_BYTES,
             "Layer.doBoxBlur temporary memory limit exceeded"
         );
-        *budget = budget
-            .checked_sub((columns * rows + pixels) as u64 * 4)
-            .ok_or_else(|| unsupported("Layer.doBoxBlur execution budget exceeded"))?;
+        crate::charge_budget(budget, (columns * rows + pixels) as u64 * 4, "Layer.doBoxBlur")?;
         let alpha = layer.draw_face() == 0;
         let mut output = vec![0; pixels * 4];
-        // One channel at a time bounds table memory; clipped edges use only available pixels.
+        let mut table = SummedAreaTable::new(columns, rows);
+        // Reuse one u32 summed-area table across all 4 channels.
         for channel in 0..4 {
-            let table = SummedAreaTable::from_fn(columns, rows, |x, y| {
+            let premul = alpha && channel != 3;
+            table.refill(|x, y| {
                 let pos = (((first + y) * width) + start + x) * 4;
                 let mut value = source.rgba[pos + channel] as u32;
-                if alpha && channel != 3 {
+                if premul {
                     let a = source.rgba[pos + 3] as u32;
                     value = (value * (a + (a >> 7))) >> 8;
                 }
                 value as u8
             });
             for y in top..bottom {
+                let t = y.saturating_sub(ry);
+                let b = (y + ry + 1).min(height);
+                let ty = t - first;
+                let by = b - first;
+                let row_h = (b - t) as u32;
+                let out_row = (y - top) * out_w;
                 for x in left..right {
                     let l = x.saturating_sub(rx);
                     let r = (x + rx + 1).min(width);
-                    let t = y.saturating_sub(ry);
-                    let b = (y + ry + 1).min(height);
-                    let count = ((r - l) * (b - t)) as u64;
-                    let sum = table.rect_sum(l - start, t - first, r - start, b - first);
-                    output[((y - top) * (right - left) + x - left) * 4 + channel] =
-                        ((sum + count / 2) / count) as u8;
+                    let count = (r - l) as u32 * row_h;
+                    let sum = table.rect_sum(l - start, ty, r - start, by);
+                    output[(out_row + x - left) * 4 + channel] =
+                        ((sum + (count >> 1)) / count) as u8;
                 }
             }
         }
         if alpha {
             for pixel in output.as_chunks_mut::<4>().0 {
                 let a = pixel[3] as u32;
-                for color in &mut pixel[..3] {
-                    *color = (*color as u32 * 255).checked_div(a).unwrap_or(0).min(255) as u8;
+                if a == 0 {
+                    pixel[0] = 0;
+                    pixel[1] = 0;
+                    pixel[2] = 0;
+                } else if a < 255 {
+                    for color in &mut pixel[..3] {
+                        *color = ((*color as u32 * 255) / a).min(255) as u8;
+                    }
                 }
             }
         }
@@ -117,7 +133,7 @@ impl Services {
         let layer = self.layers.get_mut(&id).unwrap();
         layer.prepare_image_write(available)?;
         let image = Arc::make_mut(layer.image.as_mut().unwrap());
-        for (row, data) in output.chunks_exact((right - left) * 4).enumerate() {
+        for (row, data) in output.chunks_exact(out_w * 4).enumerate() {
             let pos = ((top + row) * width + left) * 4;
             image.rgba[pos..pos + data.len()].copy_from_slice(data);
         }

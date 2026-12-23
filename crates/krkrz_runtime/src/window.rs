@@ -28,30 +28,39 @@ impl MaskRegion {
         image: &krkrz_assets::media::Image,
         threshold: i32,
     ) -> Self {
-        let w = width.max(0) as u32;
-        let h = height.max(0) as u32;
+        let w = width.max(0) as usize;
+        let h = height.max(0) as usize;
         let img_w = image.width as i64;
         let img_h = image.height as i64;
-        let mut alpha = Vec::with_capacity(w as usize * h as usize);
-        for y in 0..i64::from(h) {
-            let sy = y - i64::from(image_top);
-            for x in 0..i64::from(w) {
-                let sx = x - i64::from(image_left);
-                let sample = if (0..img_w).contains(&sx) && (0..img_h).contains(&sy) {
-                    image.rgba[(sy * img_w + sx) as usize * 4 + 3]
-                } else {
-                    0
-                };
-                alpha.push(if i32::from(sample) > threshold {
-                    255
-                } else {
-                    0
-                });
+        let default = if 0 > threshold { 255u8 } else { 0u8 };
+        let mut alpha = vec![default; w * h];
+        let y0 = 0.max(i64::from(image_top)).min(h as i64) as usize;
+        let y1 = (i64::from(image_top) + img_h).clamp(0, h as i64) as usize;
+        let x0 = 0.max(i64::from(image_left)).min(w as i64) as usize;
+        let x1 = (i64::from(image_left) + img_w).clamp(0, w as i64) as usize;
+        if x1 > x0 && y1 > y0 {
+            let sx0 = (x0 as i64 - i64::from(image_left)) as usize;
+            let len = x1 - x0;
+            let src_stride = image.width as usize * 4;
+            for y in y0..y1 {
+                let sy = (y as i64 - i64::from(image_top)) as usize;
+                let src_row =
+                    image.rgba[sy * src_stride + sx0 * 4..sy * src_stride + (sx0 + len) * 4]
+                        .as_chunks::<4>()
+                        .0;
+                let dst_row = &mut alpha[y * w + x0..y * w + x1];
+                for (dst, src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = if i32::from(src[3]) > threshold {
+                        255
+                    } else {
+                        0
+                    };
+                }
             }
         }
         Self {
-            width: w,
-            height: h,
+            width: w as u32,
+            height: h as u32,
             alpha,
         }
     }
@@ -62,17 +71,27 @@ impl MaskRegion {
 
     pub(crate) fn apply(&self, image: &mut krkrz_assets::media::Image) {
         let img_w = image.width as usize;
+        let img_h = image.height as usize;
         let mask_w = self.width as usize;
         let mask_h = self.height as usize;
-        for (index, pixel) in image.rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let x = index % img_w;
-            let y = index / img_w;
-            let visible = x < mask_w && y < mask_h && self.alpha[y * mask_w + x] != 0;
-            if visible {
-                pixel[3] = 255;
-            } else {
-                *pixel = [0, 0, 0, 0];
+        let overlap_w = img_w.min(mask_w);
+        let overlap_h = img_h.min(mask_h);
+        for y in 0..overlap_h {
+            let row = image.rgba[y * img_w * 4..(y + 1) * img_w * 4]
+                .as_chunks_mut::<4>()
+                .0;
+            let mask_row = &self.alpha[y * mask_w..y * mask_w + overlap_w];
+            for (pixel, &m) in row[..overlap_w].iter_mut().zip(mask_row) {
+                if m != 0 {
+                    pixel[3] = 255;
+                } else {
+                    *pixel = [0, 0, 0, 0];
+                }
             }
+            row[overlap_w..].fill([0, 0, 0, 0]);
+        }
+        if overlap_h < img_h {
+            image.rgba[overlap_h * img_w * 4..].fill(0);
         }
     }
 }
@@ -172,9 +191,35 @@ impl Default for WindowState {
         }
     }
 }
+define_native_props!(window_props for WindowState {
+    fields {
+        mouseCursorState => mouse_cursor_state,
+        visible,
+        caption,
+        borderStyle => border_style,
+        innerSunken => inner_sunken,
+        showScrollBars => show_scroll_bars,
+        left,
+        top,
+        layerLeft => layer_left,
+        layerTop => layer_top,
+    }
+    custom {
+        innerWidth: get(w) w.inner_width.to_tjs(), set(w, v) w.set_size(dimension(v)?, w.inner_height);
+        innerHeight: get(w) w.inner_height.to_tjs(), set(w, v) w.set_size(w.inner_width, dimension(v)?);
+        width: get(w) w.window_rect()[2].to_tjs(), set(w, v) w.set_outer_size(dimension(v)?, w.window_rect()[3]);
+        height: get(w) w.window_rect()[3].to_tjs(), set(w, v) w.set_outer_size(w.window_rect()[2], dimension(v)?);
+        zoomNumer: get(w) w.zoom_numer.to_tjs(), set(w, v) w.set_zoom(coordinate(v)?, w.zoom_denom)?;
+        zoomDenom: get(w) w.zoom_denom.to_tjs(), set(w, v) w.set_zoom(w.zoom_numer, coordinate(v)?)?;
+        primaryLayer: get(w) { ensure!(w.primary_layer != Value::NULL, "Window has no layer"); w.primary_layer.clone() };
+    }
+});
+
 pub(crate) fn register(vm: &mut Vm) -> Result<()> {
-    vm.register_class("Window", crate::NativeDomain::Window.tag())?
-        .ro_properties(&["mainWindow", "HWND", "primaryLayer"])?
+    let mut binding = vm.register_class("Window", crate::NativeDomain::Window.tag())?;
+    binding
+        .ro_properties(&["mainWindow", "HWND"])?
+        .rw_properties(&["focusedLayer", "fullScreen"])?
         .methods(&[
             "Window",
             "finalize",
@@ -207,27 +252,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
             "close",
             "hideMouseCursor",
             "postInputEvent",
-        ])?
-        .rw_properties(&[
-            "focusedLayer",
-            "mouseCursorState",
-            "fullScreen",
-            "visible",
-            "caption",
-            "borderStyle",
-            "innerSunken",
-            "showScrollBars",
-            "innerWidth",
-            "innerHeight",
-            "width",
-            "height",
-            "zoomNumer",
-            "zoomDenom",
-            "left",
-            "top",
-            "layerLeft",
-            "layerTop",
         ])?;
+    window_props::register(&mut binding)?;
     Ok(())
 }
 fn coordinate(value: &Value) -> Result<i32> {
@@ -430,27 +456,7 @@ impl WindowState {
         };
         if let Some(key) = name.strip_prefix("get:") {
             return Ok(match key {
-                "mouseCursorState" => Value::Integer(self.mouse_cursor_state.into()),
-                "visible" => Value::Integer(i64::from(self.visible)),
                 "fullScreen" => Value::Integer(self.is_full_screen().into()),
-                "caption" => Value::string(&self.caption),
-                "borderStyle" => Value::Integer(self.border_style.into()),
-                "innerSunken" => Value::Integer(self.inner_sunken.into()),
-                "showScrollBars" => Value::Integer(self.show_scroll_bars.into()),
-                "innerWidth" => Value::Integer(self.inner_width.into()),
-                "innerHeight" => Value::Integer(self.inner_height.into()),
-                "width" => Value::Integer(self.window_rect()[2].into()),
-                "height" => Value::Integer(self.window_rect()[3].into()),
-                "zoomNumer" => Value::Integer(self.zoom_numer.into()),
-                "zoomDenom" => Value::Integer(self.zoom_denom.into()),
-                "left" => Value::Integer(self.left.into()),
-                "top" => Value::Integer(self.top.into()),
-                "layerLeft" => Value::Integer(self.layer_left.into()),
-                "layerTop" => Value::Integer(self.layer_top.into()),
-                "primaryLayer" => {
-                    ensure!(self.primary_layer != Value::NULL, "Window has no layer");
-                    self.primary_layer.clone()
-                }
                 "drawDevice" => self.draw_device.clone(),
                 _ => return Err(unsupported(format!("unsupported Window property: {key}"))),
             });
@@ -476,24 +482,8 @@ impl WindowState {
                 }
             }
             "hideMouseCursor" => self.mouse_cursor_state = 1,
-            "set:mouseCursorState" => self.mouse_cursor_state = coordinate(arg(0)?)?,
-            "set:visible" => self.visible = arg(0)?.truth()?,
-            "set:caption" => self.caption = arg(0)?.text(),
-            "set:borderStyle" => self.border_style = coordinate(arg(0)?)?,
-            "set:innerSunken" => self.inner_sunken = arg(0)?.truth()?,
-            "set:showScrollBars" => self.show_scroll_bars = arg(0)?.truth()?,
-            "set:innerWidth" => self.set_size(dimension(arg(0)?)?, self.inner_height),
-            "set:innerHeight" => self.set_size(self.inner_width, dimension(arg(0)?)?),
-            "set:width" => self.set_outer_size(dimension(arg(0)?)?, self.window_rect()[3]),
-            "set:height" => self.set_outer_size(self.window_rect()[2], dimension(arg(0)?)?),
             "setSize" => self.set_outer_size(dimension(arg(0)?)?, dimension(arg(1)?)?),
-            "set:zoomNumer" => self.set_zoom(coordinate(arg(0)?)?, self.zoom_denom)?,
-            "set:zoomDenom" => self.set_zoom(self.zoom_numer, coordinate(arg(0)?)?)?,
             "setZoom" => self.set_zoom(coordinate(arg(0)?)?, coordinate(arg(1)?)?)?,
-            "set:left" => self.left = coordinate(arg(0)?)?,
-            "set:top" => self.top = coordinate(arg(0)?)?,
-            "set:layerLeft" => self.layer_left = coordinate(arg(0)?)?,
-            "set:layerTop" => self.layer_top = coordinate(arg(0)?)?,
             "setInnerSize" => self.set_size(dimension(arg(0)?)?, dimension(arg(1)?)?),
             "setPos" => {
                 self.left = coordinate(arg(0)?)?;
@@ -584,11 +574,21 @@ impl crate::Services {
     pub(crate) fn window_call(
         &mut self,
         vm: &mut Vm,
+        op_id: u16,
         operation: &str,
         context: &Value,
         args: &[Value],
         budget: &mut u64,
     ) -> Result<Value> {
+        if op_id != 0 {
+            let id = crate::NativeStore::<WindowState>::id(context)?;
+            if let Some(result) = self
+                .windows
+                .dispatch_props(id, op_id, args, window_props::dispatch)?
+            {
+                return Ok(result);
+            }
+        }
         if operation == "get:menu" {
             return self.window_menu(vm, context, budget);
         }
@@ -598,12 +598,7 @@ impl crate::Services {
         if operation == "get:mainWindow" {
             return Ok(self.main_window.map_or(Value::NULL, Value::bound_object));
         }
-        let Value::Object(reference) = context else {
-            anyhow::bail!("Window requires an object context")
-        };
-        let id = reference
-            .object()
-            .context("Window requires a non-null context")?;
+        let id = crate::NativeStore::<WindowState>::id(context)?;
         if operation == "@initialize" {
             self.windows.entry(id).or_default();
             return Ok(Value::Void);
@@ -791,19 +786,14 @@ impl crate::Services {
         }
         if let Some(keys) = crate::layer::input::window_event_keys(operation) {
             ensure!(window.constructed, "Window constructor has not run");
-            // WindowIntf's default event methods forward an event Dictionary
-            // to `action`. An absent action is ignored by the native engine.
-            let action = vm.get_member(context, &Value::string("action"), true)?;
-            if !matches!(action, Value::Void) {
-                let event = vm.new_dictionary()?;
-                vm.set_member(&event, &Value::string("type"), Value::string(operation))?;
-                vm.set_member(&event, &Value::string("target"), Value::bound_object(id))?;
-                for (key, value) in keys.iter().zip(args) {
-                    vm.set_member(&event, &Value::string(key), value.clone())?;
-                }
-                return vm.call_function(&action, context, &[event], self, budget);
-            }
-            return Ok(Value::Void);
+            let extra: Vec<_> = keys
+                .iter()
+                .zip(args)
+                .map(|(&key, value)| (key, value.clone()))
+                .collect();
+            return self.dispatch_action_event(
+                vm, context, None, operation, id, &extra, false, budget,
+            );
         }
         window.call(operation, args)
     }
@@ -815,5 +805,15 @@ impl WindowState {
         out.push(self.draw_device.clone());
         out.extend(self.registered_objects.iter().cloned());
         self.input.gc_trace(out);
+    }
+}
+
+impl crate::NativeClass for WindowState {
+    const CLASS: &'static str = "Window";
+    fn constructed(&self) -> bool {
+        self.constructed
+    }
+    fn gc_trace(&self, out: &mut Vec<Value>) {
+        WindowState::gc_trace(self, out);
     }
 }

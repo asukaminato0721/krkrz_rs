@@ -1,7 +1,7 @@
 //! PSB structured data. Format reference: GARbro ArcPSB.cs; see notices.
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(untagged)]
 pub enum Value {
@@ -23,17 +23,44 @@ pub struct Document {
     pub version: u16,
     pub root: Value,
 }
+#[derive(Clone, Copy)]
+struct IntArray<'a> {
+    bytes: &'a [u8],
+    elem: usize,
+}
+impl<'a> IntArray<'a> {
+    fn len(self) -> usize {
+        self.bytes.len() / self.elem
+    }
+    fn is_empty(self) -> bool {
+        self.bytes.is_empty()
+    }
+    fn get(self, index: usize) -> Option<u32> {
+        let start = index.checked_mul(self.elem)?;
+        let chunk = self.bytes.get(start..start + self.elem)?;
+        let mut buf = [0u8; 4];
+        buf[..self.elem].copy_from_slice(chunk);
+        Some(u32::from_le_bytes(buf))
+    }
+    fn iter(self) -> impl Iterator<Item = u32> + 'a {
+        self.bytes.chunks_exact(self.elem).map(move |chunk| {
+            let mut buf = [0u8; 4];
+            buf[..self.elem].copy_from_slice(chunk);
+            u32::from_le_bytes(buf)
+        })
+    }
+}
 struct Parser<'a> {
     data: &'a [u8],
     names: BTreeMap<u32, String>,
-    strings: Vec<u32>,
+    strings: IntArray<'a>,
     strings_data: usize,
-    chunk_offsets: Vec<u32>,
-    chunk_lengths: Vec<u32>,
+    chunk_offsets: IntArray<'a>,
+    chunk_lengths: IntArray<'a>,
     chunk_data: usize,
     remaining: usize,
     output_bytes: usize,
-    active: HashSet<usize>,
+    active: Vec<usize>,
 }
 fn slice(data: &[u8], offset: usize, length: usize) -> Result<&[u8]> {
     data.get(offset..offset.checked_add(length).context("PSB offset overflow")?)
@@ -45,7 +72,7 @@ fn uint(data: &[u8], offset: usize, width: usize) -> Result<u64> {
     bytes[..width].copy_from_slice(slice(data, offset, width)?);
     Ok(u64::from_le_bytes(bytes))
 }
-fn array(data: &[u8], offset: usize) -> Result<(Vec<u32>, usize)> {
+fn array(data: &[u8], offset: usize) -> Result<(IntArray<'_>, usize)> {
     let width = usize::from(*data.get(offset).context("missing PSB array")?)
         .checked_sub(12)
         .context("invalid PSB array type")?;
@@ -62,11 +89,7 @@ fn array(data: &[u8], offset: usize) -> Result<(Vec<u32>, usize)> {
     ensure!((1..=4).contains(&elem), "invalid PSB array element width");
     let start = offset + 2 + width;
     let bytes = slice(data, start, count * elem)?;
-    let mut result = Vec::with_capacity(count);
-    for b in bytes.chunks_exact(elem) {
-        result.push(uint(b, 0, elem)? as u32);
-    }
-    Ok((result, start + bytes.len()))
+    Ok((IntArray { bytes, elem }, start + bytes.len()))
 }
 impl Document {
     pub fn parse(data: &[u8]) -> Result<Self> {
@@ -89,14 +112,12 @@ impl Document {
             uint(data, 6, 2)? == 0,
             "encrypted PSB headers are unsupported"
         );
-        let offsets = (8..40)
-            .step_by(4)
-            .map(|i| uint(data, i, 4).map(|n| n as usize))
-            .collect::<Result<Vec<_>>>()?;
-        ensure!(
-            offsets.iter().all(|&o| o >= 40 && o <= data.len()),
-            "invalid PSB header offsets"
-        );
+        let mut offsets = [0usize; 8];
+        for (slot, i) in offsets.iter_mut().zip((8..40).step_by(4)) {
+            let offset = uint(data, i, 4)? as usize;
+            ensure!(offset >= 40 && offset <= data.len(), "invalid PSB header offsets");
+            *slot = offset;
+        }
         let [
             _,
             names,
@@ -106,9 +127,7 @@ impl Document {
             chunk_lengths,
             chunk_data,
             root,
-        ]: [usize; 8] = offsets
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid PSB header"))?;
+        ] = offsets;
         let metadata = &data[..chunk_data];
         let (bases, next) = array(metadata, names)?;
         let (parents, next) = array(metadata, next)?;
@@ -116,22 +135,17 @@ impl Document {
             version != 2 || bases.len() == parents.len(),
             "PSB name table lengths disagree"
         );
-        let mut pending = VecDeque::new();
-        if version == 2 && !bases.is_empty() {
-            pending.push_back((0usize, Vec::new()));
-        }
-        let mut seen = HashSet::new();
         let mut map = BTreeMap::new();
         let mut name_bytes = 64usize << 20;
         if version >= 3 {
-            for (id, leaf) in array(metadata, next)?.0.into_iter().enumerate() {
+            let mut name = Vec::new();
+            for (id, leaf) in array(metadata, next)?.0.iter().enumerate() {
                 let mut node = leaf as usize;
-                let mut name = Vec::new();
+                name.clear();
                 while node != 0 {
                     ensure!(name.len() < 4096, "cyclic or excessive PSB name trie");
-                    let parent =
-                        *parents.get(node).context("PSB name parent out of range")? as usize;
-                    let base = *bases.get(parent).context("PSB name base out of range")? as usize;
+                    let parent = parents.get(node).context("PSB name parent out of range")? as usize;
+                    let base = bases.get(parent).context("PSB name base out of range")? as usize;
                     name.push(u8::try_from(
                         node.checked_sub(base).context("invalid PSB name edge")?,
                     )?);
@@ -141,33 +155,40 @@ impl Document {
                     .checked_sub(name.len())
                     .context("PSB name trie allocation budget exceeded")?;
                 name.reverse();
-                map.insert(id as u32, String::from_utf8(name)?);
+                map.insert(id as u32, std::str::from_utf8(&name)?.to_owned());
             }
-        }
-        while let Some((node, prefix)) = pending.pop_front() {
-            ensure!(
-                prefix.len() <= 4096 && seen.insert(node),
-                "cyclic or excessive PSB name trie"
-            );
-            let base = *bases.get(node).context("PSB name trie node out of range")? as usize;
-            for c in 0..256usize {
-                let index = base.checked_add(c).context("PSB trie overflow")?;
-                if parents.get(index).copied() != Some(node as u32) {
-                    continue;
-                }
-                if c == 0 {
-                    let id = *bases.get(index).context("missing PSB name ID")?;
-                    ensure!(
-                        map.insert(id, String::from_utf8(prefix.clone())?).is_none(),
-                        "duplicate PSB name ID"
-                    );
+        } else if !bases.is_empty() {
+            // Iterative DFS over v2 double-array trie reusing one prefix buffer.
+            let mut seen = HashSet::new();
+            let mut prefix = Vec::new();
+            let mut stack = vec![(0usize, 0usize)];
+            ensure!(seen.insert(0), "cyclic or excessive PSB name trie");
+            while let Some((node, c)) = stack.last_mut() {
+                if *c >= 256 {
+                    stack.pop();
+                    prefix.pop();
                 } else {
-                    name_bytes = name_bytes
-                        .checked_sub(prefix.len() + 1)
-                        .context("PSB name trie allocation budget exceeded")?;
-                    let mut name = prefix.clone();
-                    name.push(c as u8);
-                    pending.push_back((index, name));
+                    let ch = *c;
+                    *c += 1;
+                    let base = bases.get(*node).context("PSB name trie node out of range")? as usize;
+                    let index = base.checked_add(ch).context("PSB trie overflow")?;
+                    if parents.get(index) == Some(*node as u32) {
+                        if ch == 0 {
+                            let id = bases.get(index).context("missing PSB name ID")?;
+                            let name = std::str::from_utf8(&prefix)?.to_owned();
+                            ensure!(map.insert(id, name).is_none(), "duplicate PSB name ID");
+                        } else {
+                            ensure!(
+                                prefix.len() < 4096 && seen.insert(index),
+                                "cyclic or excessive PSB name trie"
+                            );
+                            name_bytes = name_bytes
+                                .checked_sub(prefix.len() + 1)
+                                .context("PSB name trie allocation budget exceeded")?;
+                            prefix.push(ch as u8);
+                            stack.push((index, 0));
+                        }
+                    }
                 }
             }
         }
@@ -181,13 +202,13 @@ impl Document {
             chunk_data,
             remaining: 1_000_000,
             output_bytes: 256 << 20,
-            active: HashSet::new(),
+            active: Vec::new(),
         };
         ensure!(
             parser.chunk_offsets.len() == parser.chunk_lengths.len(),
             "PSB chunk table lengths disagree"
         );
-        for (&o, &n) in parser.chunk_offsets.iter().zip(&parser.chunk_lengths) {
+        for (o, n) in parser.chunk_offsets.iter().zip(parser.chunk_lengths.iter()) {
             slice(data, chunk_data + o as usize, n as usize)?;
         }
         let root = parser.value(root, 0)?;
@@ -208,7 +229,6 @@ impl Parser<'_> {
             "PSB object budget exceeded"
         );
         self.remaining -= 1;
-        ensure!(self.active.insert(offset), "cyclic PSB value offset");
         let tag = *self
             .data
             .get(offset)
@@ -228,7 +248,7 @@ impl Parser<'_> {
             0x15..=0x18 => {
                 let id = uint(self.data, offset + 1, (tag - 0x14) as usize)? as usize;
                 let pos = self.strings_data
-                    + *self
+                    + self
                         .strings
                         .get(id)
                         .context("PSB string ID outside table")? as usize;
@@ -245,11 +265,11 @@ impl Parser<'_> {
             }
             0x19..=0x1c => {
                 let id = uint(self.data, offset + 1, (tag - 0x18) as usize)? as usize;
-                let o = *self
+                let o = self
                     .chunk_offsets
                     .get(id)
                     .context("PSB resource ID outside table")? as usize;
-                let n = *self
+                let n = self
                     .chunk_lengths
                     .get(id)
                     .context("PSB resource length missing")? as usize;
@@ -263,6 +283,8 @@ impl Parser<'_> {
             0x1e => Value::Real(f32::from_bits(uint(self.data, offset + 1, 4)? as u32) as f64),
             0x1f => Value::Real(f64::from_bits(uint(self.data, offset + 1, 8)?)),
             0x20 => {
+                ensure!(!self.active.contains(&offset), "cyclic PSB value offset");
+                self.active.push(offset);
                 let (items, base) = array(self.data, offset + 1)?;
                 self.allocate(
                     items
@@ -271,12 +293,15 @@ impl Parser<'_> {
                         .context("PSB list allocation overflow")?,
                 )?;
                 let mut result = Vec::with_capacity(items.len());
-                for item in items {
+                for item in items.iter() {
                     result.push(self.value(base + item as usize, depth + 1)?);
                 }
+                self.active.pop();
                 Value::List(result)
             }
             0x21 => {
+                ensure!(!self.active.contains(&offset), "cyclic PSB value offset");
+                self.active.push(offset);
                 let (keys, next) = array(self.data, offset + 1)?;
                 let (values, base) = array(self.data, next)?;
                 ensure!(
@@ -289,7 +314,7 @@ impl Parser<'_> {
                         .context("PSB object allocation overflow")?,
                 )?;
                 let mut result = BTreeMap::new();
-                for (key, value) in keys.into_iter().zip(values) {
+                for (key, value) in keys.iter().zip(values.iter()) {
                     let name = self
                         .names
                         .get(&key)
@@ -302,11 +327,11 @@ impl Parser<'_> {
                         "duplicate PSB object key"
                     );
                 }
+                self.active.pop();
                 Value::Object(result)
             }
             _ => bail!("unsupported PSB type {tag:#x} at {offset:#x}"),
         };
-        self.active.remove(&offset);
         Ok(result)
     }
 }

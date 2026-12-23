@@ -16,47 +16,19 @@ impl Vm {
         }))?;
         let math_id = self.object_id(&math)?;
         self.set_global("Math", math.clone());
-        for (name, op) in [
-            ("abs", MathOp::Abs),
-            ("acos", MathOp::Acos),
-            ("asin", MathOp::Asin),
-            ("atan", MathOp::Atan),
-            ("atan2", MathOp::Atan2),
-            ("ceil", MathOp::Ceil),
-            ("cos", MathOp::Cos),
-            ("exp", MathOp::Exp),
-            ("floor", MathOp::Floor),
-            ("log", MathOp::Log),
-            ("max", MathOp::Max),
-            ("min", MathOp::Min),
-            ("pow", MathOp::Pow),
-            ("random", MathOp::Random),
-            ("round", MathOp::Round),
-            ("sin", MathOp::Sin),
-            ("sqrt", MathOp::Sqrt),
-            ("tan", MathOp::Tan),
-        ] {
+        for &op in MathOp::METHODS {
             self.register_builtin(
                 math_id,
-                name,
+                op.as_str(),
                 BuiltinFn::Math(op),
                 crate::scripts_ex::STATIC,
                 false,
             )?;
         }
-        for (name, op) in [
-            ("E", MathOp::E),
-            ("LOG2E", MathOp::Log2E),
-            ("LOG10E", MathOp::Log10E),
-            ("LN10", MathOp::Ln10),
-            ("LN2", MathOp::Ln2),
-            ("PI", MathOp::Pi),
-            ("SQRT1_2", MathOp::Sqrt1_2),
-            ("SQRT2", MathOp::Sqrt2),
-        ] {
+        for &op in MathOp::CONSTANTS {
             self.register_builtin_property(
                 math_id,
-                name,
+                op.as_str(),
                 Some(BuiltinFn::Math(op)),
                 None,
                 crate::scripts_ex::STATIC,

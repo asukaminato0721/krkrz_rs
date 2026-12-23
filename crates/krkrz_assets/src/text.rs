@@ -1,9 +1,25 @@
 use crate::{binary::Reader, xp3::inflate};
 use anyhow::{Result, ensure};
+use std::borrow::Cow;
+
 /// Decode BOM text, Kirikiri simple/compressed text, or unmarked UTF-8/Shift-JIS.
 /// Unmarked encoding detection is a tooling convenience, not a locale implementation.
 pub fn decode(bytes: &[u8]) -> Result<String> {
-    Ok(String::from_utf16(&decode_units(bytes)?)?)
+    if bytes.starts_with(&[0xfe, 0xfe])
+        || bytes.starts_with(&[0xff, 0xfe])
+        || bytes.starts_with(&[0xfe, 0xff])
+    {
+        return Ok(String::from_utf16(&decode_units(bytes)?)?);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
+        return Ok(std::str::from_utf8(rest)?.to_owned());
+    }
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return Ok(text.to_owned());
+    }
+    let (text, errors) = encoding_rs::SHIFT_JIS.decode_without_bom_handling(bytes);
+    ensure!(!errors, "invalid Shift-JIS source text");
+    Ok(text.into_owned())
 }
 
 /// Text streams retain UTF-16 code units, including isolated surrogates.
@@ -16,17 +32,17 @@ pub fn decode_units(bytes: &[u8]) -> Result<Vec<u16>> {
             r.take(2)? == [0xff, 0xfe],
             "missing UTF-16 BOM in Kirikiri text stream"
         );
-        let bytes = if mode == 2 {
+        let payload: Cow<'_, [u8]> = if mode == 2 {
             let packed = usize::try_from(r.u64()?)?;
             let raw = r.u64()?;
             let decoded = inflate(r.take(packed)?, raw, 64 << 20)?;
             ensure!(r.done(), "trailing compressed text bytes");
-            decoded
+            Cow::Owned(decoded)
         } else {
-            r.take(data.len() - r.pos)?.to_vec()
+            Cow::Borrowed(r.take(data.len() - r.pos)?)
         };
-        ensure!(bytes.len().is_multiple_of(2), "odd UTF-16 text length");
-        let units = bytes
+        ensure!(payload.len().is_multiple_of(2), "odd UTF-16 text length");
+        return Ok(payload
             .as_chunks::<2>()
             .0
             .iter()
@@ -38,13 +54,12 @@ pub fn decode_units(bytes: &[u8]) -> Result<Vec<u16>> {
                     _ => n,
                 }
             })
-            .collect::<Vec<_>>();
-        return Ok(units);
+            .collect());
     }
     if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
         ensure!(bytes.len().is_multiple_of(2), "odd UTF-16 text length");
         let le = bytes[0] == 0xff;
-        let units = bytes[2..]
+        return Ok(bytes[2..]
             .as_chunks::<2>()
             .0
             .iter()
@@ -55,8 +70,7 @@ pub fn decode_units(bytes: &[u8]) -> Result<Vec<u16>> {
                     u16::from_be_bytes(*b)
                 }
             })
-            .collect::<Vec<_>>();
-        return Ok(units);
+            .collect());
     }
     if let Some(bytes) = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]) {
         return Ok(std::str::from_utf8(bytes)?.encode_utf16().collect());
@@ -97,33 +111,36 @@ pub fn encode_units(units: &[u16], mode: &str) -> Result<Vec<u8>> {
             _ => anyhow::bail!("unsupported text write mode: {mode}"),
         }
     }
-    let mut bytes = if cipher == 0 {
-        vec![]
-    } else {
-        vec![0xfe, 0xfe, cipher as u8]
-    };
-    bytes.extend([0xff, 0xfe]);
-    let raw: Vec<_> = units
-        .iter()
-        .flat_map(|&n| {
-            let n = if cipher == 1 {
-                ((n & 0xaaaa) >> 1) | ((n & 0x5555) << 1)
-            } else {
-                n
-            };
-            n.to_le_bytes()
-        })
-        .collect();
     if cipher == 2 {
+        let mut raw = Vec::with_capacity(units.len() * 2);
+        for &n in units {
+            raw.extend_from_slice(&n.to_le_bytes());
+        }
         let mut writer =
             flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
         writer.write_all(&raw)?;
         let compressed = writer.finish()?;
-        bytes.extend((compressed.len() as u64).to_le_bytes());
-        bytes.extend((raw.len() as u64).to_le_bytes());
-        bytes.extend(compressed);
+        let mut bytes = Vec::with_capacity(21 + compressed.len());
+        bytes.extend_from_slice(&[0xfe, 0xfe, 2, 0xff, 0xfe]);
+        bytes.extend_from_slice(&(compressed.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&(raw.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&compressed);
+        return Ok(bytes);
+    }
+    let header: &[u8] = if cipher == 0 {
+        &[0xff, 0xfe]
     } else {
-        bytes.extend(raw);
+        &[0xfe, 0xfe, 1, 0xff, 0xfe]
+    };
+    let mut bytes = Vec::with_capacity(header.len() + units.len() * 2);
+    bytes.extend_from_slice(header);
+    for &n in units {
+        let n = if cipher == 1 {
+            ((n & 0xaaaa) >> 1) | ((n & 0x5555) << 1)
+        } else {
+            n
+        };
+        bytes.extend_from_slice(&n.to_le_bytes());
     }
     Ok(bytes)
 }
