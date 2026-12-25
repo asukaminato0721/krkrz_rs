@@ -1,4 +1,4 @@
-//! Bounded image, integer WAVE PCM, and Vorbis decoding.
+//! Bounded image, integer WAVE PCM / MS ADPCM, and Vorbis decoding.
 use crate::binary::Reader;
 use anyhow::{Result, ensure};
 use serde::Serialize;
@@ -284,6 +284,46 @@ fn validate_slide(bytes: &[u8], size: usize) -> Result<()> {
     ensure!(produced == size, "incomplete TLG5 plane");
     Ok(())
 }
+const MS_ADPCM_ADAPTATION_TABLE: [i32; 16] = [
+    230, 230, 230, 230, 307, 409, 512, 614, 768, 614, 512, 409, 307, 230, 230, 230,
+];
+const MS_ADPCM_MAX_DELTA: i32 = i32::MAX / 768;
+
+#[derive(Clone, Copy)]
+struct AdpcmCoef {
+    coef1: i16,
+    coef2: i16,
+}
+
+#[derive(Clone, Copy)]
+struct AdpcmChannelState {
+    coef: AdpcmCoef,
+    delta: i32,
+    samp1: i16,
+    samp2: i16,
+}
+
+impl AdpcmChannelState {
+    fn step(&mut self, nibble: u8) -> i16 {
+        let idx = usize::from(nibble & 0x0f);
+        let idelta = self.delta;
+        self.delta = ((MS_ADPCM_ADAPTATION_TABLE[idx] * idelta) >> 8).clamp(16, MS_ADPCM_MAX_DELTA);
+        let pred = ((i64::from(self.samp1) * i64::from(self.coef.coef1)
+            + i64::from(self.samp2) * i64::from(self.coef.coef2))
+            >> 8) as i32;
+        let signed = if nibble >= 8 {
+            i32::from(nibble) - 16
+        } else {
+            i32::from(nibble)
+        };
+        let current =
+            (signed * idelta + pred).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+        self.samp2 = self.samp1;
+        self.samp1 = current;
+        current
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct Audio {
     pub channels: u8,
@@ -291,7 +331,7 @@ pub struct Audio {
     pub samples: Vec<i16>,
 }
 impl Audio {
-    /// Decode integer PCM WAVE data into the mixer's signed 16-bit format.
+    /// Decode integer PCM or Microsoft ADPCM WAVE data into the mixer's signed 16-bit format.
     pub fn decode_wave(bytes: &[u8], max_frames: usize) -> Result<Self> {
         ensure!(
             bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WAVE",
@@ -313,8 +353,7 @@ impl Audio {
                 b"fmt " => {
                     ensure!(format.is_none(), "duplicate wave format chunk");
                     ensure!(body.len() >= 16, "invalid wave format chunk");
-                    ensure!(body[..2] == [1, 0], "unsupported wave PCM format");
-                    format = Some(&body[..16]);
+                    format = Some(body);
                 }
                 b"data" => {
                     ensure!(data.is_none(), "duplicate wave data chunk");
@@ -328,12 +367,45 @@ impl Audio {
         }
         let format = format.ok_or_else(|| anyhow::anyhow!("wave format chunk missing"))?;
         let data = data.ok_or_else(|| anyhow::anyhow!("wave data chunk missing"))?;
-        let mut fmt = Reader::new(&format[2..]);
+        let mut fmt = Reader::new(format);
+        let format_tag = fmt.u16()?;
         let channels = fmt.u16()?;
         let sample_rate = fmt.u32()?;
         let avg_byte_rate = fmt.u32()?;
         let block_align = fmt.u16()?;
         let bits_per_sample = fmt.u16()?;
+        match format_tag {
+            1 => Self::decode_wave_pcm(
+                channels,
+                sample_rate,
+                avg_byte_rate,
+                block_align,
+                bits_per_sample,
+                data,
+                max_frames,
+            ),
+            2 => Self::decode_wave_ms_adpcm(
+                channels,
+                sample_rate,
+                block_align,
+                bits_per_sample,
+                &mut fmt,
+                data,
+                max_frames,
+            ),
+            _ => anyhow::bail!("unsupported wave PCM format"),
+        }
+    }
+
+    fn decode_wave_pcm(
+        channels: u16,
+        sample_rate: u32,
+        avg_byte_rate: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        data: &[u8],
+        max_frames: usize,
+    ) -> Result<Self> {
         ensure!(
             matches!(bits_per_sample, 8 | 16 | 24 | 32),
             "unsupported wave PCM format"
@@ -377,6 +449,126 @@ impl Audio {
                 .map(|&[_, _, b2, b3]| i16::from_le_bytes([b2, b3]))
                 .collect(),
         };
+        Ok(Self {
+            channels: channels as u8,
+            sample_rate,
+            samples,
+        })
+    }
+
+    fn decode_wave_ms_adpcm(
+        channels: u16,
+        sample_rate: u32,
+        block_align: u16,
+        bits_per_sample: u16,
+        fmt: &mut Reader<'_>,
+        data: &[u8],
+        max_frames: usize,
+    ) -> Result<Self> {
+        ensure!(
+            channels == 1 || channels == 2,
+            "invalid MS ADPCM channel count"
+        );
+        ensure!(
+            (1..=768_000).contains(&sample_rate),
+            "invalid wave channel count or rate"
+        );
+        ensure!(bits_per_sample == 4, "unsupported MS ADPCM bit depth");
+        let cb_size = fmt.u16()?;
+        let samples_per_block = fmt.u16()?;
+        let num_coef = fmt.u16()?;
+        ensure!(
+            (1..=256).contains(&num_coef),
+            "invalid MS ADPCM coefficient count"
+        );
+        let coef_bytes = usize::from(num_coef) * 4;
+        ensure!(
+            usize::from(cb_size) >= 4 + coef_bytes,
+            "invalid MS ADPCM format extension"
+        );
+        let mut coefs = Vec::with_capacity(usize::from(num_coef));
+        for _ in 0..num_coef {
+            coefs.push(AdpcmCoef {
+                coef1: fmt.u16()? as i16,
+                coef2: fmt.u16()? as i16,
+            });
+        }
+        let ch = usize::from(channels);
+        let header_bytes = 7 * ch;
+        let block_align = usize::from(block_align);
+        let spb = usize::from(samples_per_block);
+        ensure!(
+            spb >= 2 && block_align >= header_bytes,
+            "invalid MS ADPCM block geometry"
+        );
+        let required_payload = ((spb - 2) * ch).div_ceil(2);
+        ensure!(
+            block_align - header_bytes >= required_payload,
+            "MS ADPCM block too small for samples per block"
+        );
+        let full_blocks = data.len() / block_align;
+        let rem = data.len() % block_align;
+        ensure!(rem == 0 || rem >= header_bytes, "incomplete MS ADPCM block");
+        let rem_frames = if rem >= header_bytes {
+            (2 + ((rem - header_bytes) * 2) / ch).min(spb)
+        } else {
+            0
+        };
+        let total_frames = full_blocks
+            .checked_mul(spb)
+            .and_then(|n| n.checked_add(rem_frames))
+            .ok_or_else(|| anyhow::anyhow!("MS ADPCM frame count overflow"))?;
+        ensure!(
+            total_frames <= max_frames,
+            "decoded audio exceeds frame limit"
+        );
+        let total_samples = total_frames
+            .checked_mul(ch)
+            .ok_or_else(|| anyhow::anyhow!("MS ADPCM sample count overflow"))?;
+        let mut samples = Vec::with_capacity(total_samples);
+        for block in data.chunks(block_align) {
+            let block_frames = if block.len() == block_align {
+                spb
+            } else {
+                rem_frames
+            };
+            let mut states = [AdpcmChannelState {
+                coef: coefs[0],
+                delta: 16,
+                samp1: 0,
+                samp2: 0,
+            }; 2];
+            for (c, state) in states[..ch].iter_mut().enumerate() {
+                let pred = usize::from(block[c]);
+                let coef = *coefs
+                    .get(pred)
+                    .ok_or_else(|| anyhow::anyhow!("invalid MS ADPCM predictor index"))?;
+                let delta = i16::from_le_bytes([block[ch + c * 2], block[ch + c * 2 + 1]]);
+                let samp1 = i16::from_le_bytes([block[ch * 3 + c * 2], block[ch * 3 + c * 2 + 1]]);
+                let samp2 = i16::from_le_bytes([block[ch * 5 + c * 2], block[ch * 5 + c * 2 + 1]]);
+                *state = AdpcmChannelState {
+                    coef,
+                    delta: i32::from(delta),
+                    samp1,
+                    samp2,
+                };
+            }
+            for state in &states[..ch] {
+                samples.push(state.samp2);
+            }
+            for state in &states[..ch] {
+                samples.push(state.samp1);
+            }
+            for nibble_idx in 0..(block_frames - 2) * ch {
+                let byte = block[header_bytes + nibble_idx / 2];
+                let nibble = if nibble_idx.is_multiple_of(2) {
+                    byte >> 4
+                } else {
+                    byte & 0x0f
+                };
+                samples.push(states[nibble_idx % ch].step(nibble));
+            }
+        }
         Ok(Self {
             channels: channels as u8,
             sample_rate,
@@ -541,6 +733,83 @@ mod tests {
         bytes[32..34].copy_from_slice(&4u16.to_le_bytes());
         bytes[28..32].copy_from_slice(&(44100u32 * 4).to_le_bytes());
         assert!(Audio::decode_wave(&bytes, 2).is_err());
+    }
+
+    fn ms_adpcm_wave(
+        channels: u16,
+        block_align: u16,
+        samples_per_block: u16,
+        coefs: &[(i16, i16)],
+        data: &[u8],
+    ) -> Vec<u8> {
+        let cb_size = (4 + coefs.len() * 4) as u16;
+        let fmt_size = 18 + u32::from(cb_size);
+        let riff_size = 4 + 8 + fmt_size + 8 + data.len() as u32 + (data.len() as u32 % 2);
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend(riff_size.to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(fmt_size.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(channels.to_le_bytes());
+        bytes.extend(44100u32.to_le_bytes());
+        bytes.extend(22050u32.to_le_bytes());
+        bytes.extend(block_align.to_le_bytes());
+        bytes.extend(4u16.to_le_bytes());
+        bytes.extend(cb_size.to_le_bytes());
+        bytes.extend(samples_per_block.to_le_bytes());
+        bytes.extend((coefs.len() as u16).to_le_bytes());
+        for &(c1, c2) in coefs {
+            bytes.extend(c1.to_le_bytes());
+            bytes.extend(c2.to_le_bytes());
+        }
+        bytes.extend(b"data");
+        bytes.extend((data.len() as u32).to_le_bytes());
+        bytes.extend(data);
+        if !data.len().is_multiple_of(2) {
+            bytes.push(0);
+        }
+        bytes
+    }
+
+    #[test]
+    fn wave_ms_adpcm_mono_stereo_and_bounds() {
+        let coefs = [(256, 0), (512, -256)];
+        // Mono: 1 block, 4 frames: samp2=100, samp1=200, delta=64, coef=(256,0)
+        // nibble 0 = +2 -> pred=200, cur=200+128=328, next_delta=(230*64)>>8=57
+        // nibble 1 = -1 (0xf) -> pred=328, cur=328-57=271
+        let mut mono_block = Vec::new();
+        mono_block.push(0u8);
+        mono_block.extend(64i16.to_le_bytes());
+        mono_block.extend(200i16.to_le_bytes());
+        mono_block.extend(100i16.to_le_bytes());
+        mono_block.push(0x2f);
+        let mono_wav = ms_adpcm_wave(1, 8, 4, &coefs, &mono_block);
+        let decoded = Audio::decode_wave(&mono_wav, 4).unwrap();
+        assert_eq!((decoded.channels, decoded.sample_rate), (1, 44100));
+        assert_eq!(decoded.samples, [100, 200, 328, 271]);
+        assert!(Audio::decode_wave(&mono_wav, 3).is_err());
+
+        // Stereo: 1 block, 3 frames:
+        // L: coef=(256,0), delta=32, samp2=10, samp1=20, nibble=+1 -> 20+32=52
+        // R: coef=(512,-256), delta=16, samp2=100, samp1=150, nibble=-2(0xe) -> pred=200, cur=200-32=168
+        let mut stereo_block = Vec::new();
+        stereo_block.extend([0u8, 1u8]);
+        stereo_block.extend(32i16.to_le_bytes());
+        stereo_block.extend(16i16.to_le_bytes());
+        stereo_block.extend(20i16.to_le_bytes());
+        stereo_block.extend(150i16.to_le_bytes());
+        stereo_block.extend(10i16.to_le_bytes());
+        stereo_block.extend(100i16.to_le_bytes());
+        stereo_block.push(0x1e);
+        let stereo_wav = ms_adpcm_wave(2, 15, 3, &coefs, &stereo_block);
+        let decoded = Audio::decode_wave(&stereo_wav, 3).unwrap();
+        assert_eq!(decoded.channels, 2);
+        assert_eq!(decoded.samples, [10, 100, 20, 150, 52, 168]);
+
+        // Invalid predictor index must fail cleanly.
+        mono_block[0] = 2;
+        let bad_pred = ms_adpcm_wave(1, 8, 4, &coefs, &mono_block);
+        assert!(Audio::decode_wave(&bad_pred, 4).is_err());
     }
 
     #[test]

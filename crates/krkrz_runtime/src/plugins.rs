@@ -244,8 +244,8 @@ impl Services {
                 Ok(Value::Void)
             }
             // Built-in Rust decoders / transitions / already-declared Layer exports.
-            name @ ("wuvorbis.dll" | "krmovie.dll" | "krflash.dll" | "extrans.dll"
-            | "extnagano.dll" | "layereximage.dll" | "kagparser.dll"
+            name @ ("wuvorbis.dll" | "wumsadp.dll" | "krmovie.dll" | "krflash.dll"
+            | "extrans.dll" | "extnagano.dll" | "layereximage.dll" | "kagparser.dll"
             | "kagparserex.dll") => {
                 self.loaded_plugins.insert(name.into());
                 Ok(Value::Void)
