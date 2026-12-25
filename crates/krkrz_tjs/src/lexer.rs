@@ -1,6 +1,20 @@
 use crate::{Preprocessor, Value, vm::LineCol};
 use anyhow::{Result, bail, ensure};
 use std::collections::VecDeque;
+
+// Upstream tjsLex.cpp defines TJS_iswspace / TJS_iswalpha / TJS_iswdigit without locale collation:
+// code points >= 0x100 are identifier characters and never whitespace.
+fn is_tjs_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+fn is_ident_start(c: char) -> bool {
+    c == '_' || c.is_alphabetic() || (c as u32) >= 0x100
+}
+
+fn is_ident_continue(c: char) -> bool {
+    is_ident_start(c) || c.is_ascii_digit() || c == '$'
+}
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     Name(String),
@@ -73,7 +87,7 @@ impl Lexer<'_> {
         );
         let at = self.location();
         self.bump();
-        while self.peek().is_some_and(char::is_whitespace) {
+        while self.peek().is_some_and(is_tjs_space) {
             self.bump();
         }
         let quote = self.bump().unwrap();
@@ -229,7 +243,7 @@ impl Lexer<'_> {
             ensure!(self.conditionals.pop().is_some(), "unmatched @endif");
             return Ok(true);
         }
-        while self.peek().is_some_and(char::is_whitespace) {
+        while self.peek().is_some_and(is_tjs_space) {
             self.bump();
         }
         ensure!(self.bump() == Some('('), "expected '(' after {directive}");
@@ -269,7 +283,7 @@ impl Lexer<'_> {
     fn skip(&mut self) -> Result<()> {
         let mut scanning = true;
         while scanning {
-            while self.peek().is_some_and(char::is_whitespace) {
+            while self.peek().is_some_and(is_tjs_space) {
                 self.bump();
             }
             if self.skip_comment(false)? || self.directive()? {
@@ -331,7 +345,7 @@ impl Lexer<'_> {
         };
         if c == '@'
             && self.source[self.pos + 1..]
-                .trim_start()
+                .trim_start_matches(is_tjs_space)
                 .starts_with(['\'', '"'])
         {
             let tokens = self.interpolation()?;
@@ -419,12 +433,9 @@ impl Lexer<'_> {
                     flags.push(self.bump().unwrap());
                 }
                 Kind::Regex { pattern, flags }
-            } else if c == '_' || c.is_alphabetic() {
+            } else if is_ident_start(c) {
                 let start = self.pos;
-                while self
-                    .peek()
-                    .is_some_and(|c| c == '_' || c == '$' || c.is_alphanumeric())
-                {
+                while self.peek().is_some_and(is_ident_continue) {
                     self.bump();
                 }
                 match &self.source[start..self.pos] {
@@ -510,7 +521,7 @@ impl Lexer<'_> {
                         // Upstream joins only matching quotes separated by whitespace.
                         // A comment or a different delimiter ends the literal.
                         let remaining = &self.source[self.pos..];
-                        let trimmed = remaining.trim_start_matches(char::is_whitespace);
+                        let trimmed = remaining.trim_start_matches(is_tjs_space);
                         if trimmed.starts_with(c) {
                             let next = self.pos + remaining.len() - trimmed.len();
                             while self.pos < next {
@@ -680,5 +691,13 @@ mod tests {
         for s in ["'bad", "/* missing"] {
             assert!(lex("t", s).is_err());
         }
+    }
+    #[test]
+    fn non_ascii_symbol_identifiers() {
+        let t = lex("t", "kag.tagHandlers.― = function() { return 1; };").unwrap();
+        assert_eq!(t[4].kind, Kind::Name("―".into()));
+        let t2 = lex("t", "a―1 + ☆♪").unwrap();
+        assert_eq!(t2[0].kind, Kind::Name("a―1".into()));
+        assert_eq!(t2[2].kind, Kind::Name("☆♪".into()));
     }
 }
