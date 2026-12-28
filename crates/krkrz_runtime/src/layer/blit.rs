@@ -141,7 +141,15 @@ impl Services {
                 SourcePixels::Snapshot(buf) => &buf[sample * 4..(sample + count) * 4],
             };
             if op == "operateRect" {
-                blend_row(row, source_row, (dx + left) as usize, face, mode, opacity, hold);
+                blend_row(
+                    row,
+                    source_row,
+                    (dx + left) as usize,
+                    face,
+                    mode,
+                    opacity,
+                    hold,
+                );
             } else if direct_copy {
                 row.copy_from_slice(source_row);
             } else if face == 3 {
@@ -176,14 +184,8 @@ impl Services {
 /// rewritten as `(d * (256 - alpha) + s * alpha) >> 8` in four 16-bit lanes.
 #[inline(always)]
 pub(super) fn swar_lerp_rgba(d: [u8; 4], s: [u8; 4], alpha: u64) -> [u8; 4] {
-    let dl = (d[0] as u64)
-        | ((d[1] as u64) << 16)
-        | ((d[2] as u64) << 32)
-        | ((d[3] as u64) << 48);
-    let sl = (s[0] as u64)
-        | ((s[1] as u64) << 16)
-        | ((s[2] as u64) << 32)
-        | ((s[3] as u64) << 48);
+    let dl = (d[0] as u64) | ((d[1] as u64) << 16) | ((d[2] as u64) << 32) | ((d[3] as u64) << 48);
+    let sl = (s[0] as u64) | ((s[1] as u64) << 16) | ((s[2] as u64) << 32) | ((s[3] as u64) << 48);
     let res = (dl * (256 - alpha) + sl * alpha) >> 8;
     [
         res as u8,

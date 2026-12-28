@@ -204,11 +204,7 @@ impl Services {
                 args.len() >= names.len(),
                 "video event has missing arguments"
             );
-            let extra: Vec<_> = names
-                .iter()
-                .copied()
-                .zip(args.iter().cloned())
-                .collect();
+            let extra: Vec<_> = names.iter().copied().zip(args.iter().cloned()).collect();
             self.dispatch_action_event(vm, &owner, None, operation, id, &extra, true, budget)?;
             return Ok(Value::Void);
         }
@@ -726,7 +722,13 @@ mod task_tests {
         )
         .unwrap();
         let mut session = Session::open(project.path(), Some(saves.path()), None, 100_000).unwrap();
-        let active = |s: &Session| s.services.videos.values().filter(|v| v.is_playing()).count();
+        let active = |s: &Session| {
+            s.services
+                .videos
+                .values()
+                .filter(|v| v.is_playing())
+                .count()
+        };
         session.evaluate(r#"Scripts.exec('global.w=new Window();global.v=new VideoOverlay(w);v.open("movie.mpg");v.play();')"#).unwrap();
         assert_eq!(active(&session), 1);
         session.advance_clock(40).unwrap();

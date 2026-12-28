@@ -627,7 +627,10 @@ impl Compiler {
                 let infix = match &self.tokens[self.pos].kind {
                     Kind::Symbol("=") => Some((1, Infix::Assign(AssignOp::Set))),
                     Kind::Symbol("<->") => Some((1, Infix::Assign(AssignOp::Swap))),
-                    Kind::Symbol(s) if s.ends_with('=') && !matches!(*s, "==" | "!=" | "===" | "!==" | "<=" | ">=") => {
+                    Kind::Symbol(s)
+                        if s.ends_with('=')
+                            && !matches!(*s, "==" | "!=" | "===" | "!==" | "<=" | ">=") =>
+                    {
                         BinaryOp::parse(s.trim_end_matches('='))
                             .ok()
                             .map(|b| (1, Infix::Assign(AssignOp::Compound(b))))
@@ -837,7 +840,11 @@ impl Compiler {
                     self.fn_state.program.uses_arguments = true;
                     Ok(Argument::ForwardFrom(self.fn_state.unnamed_arguments))
                 }
-                Expr::Spread(e) => Ok(Argument::Spread(self.compile_operand(*e, !pure_after, at)?)),
+                Expr::Spread(e) => Ok(Argument::Spread(self.compile_operand(
+                    *e,
+                    !pure_after,
+                    at,
+                )?)),
                 e => Ok(Argument::Value(self.compile_operand(e, !pure_after, at)?)),
             })
             .collect()
@@ -865,9 +872,7 @@ impl Compiler {
                 self.write_target(right, old_left, at);
             }
             // Fast paths for direct local variable mutation in statement position.
-            Expr::Assign(target, AssignOp::Set, value)
-                if self.local_reg(&target).is_some() =>
-            {
+            Expr::Assign(target, AssignOp::Set, value) if self.local_reg(&target).is_some() => {
                 let reg = self.local_reg(&target).unwrap();
                 let input = self.compile_expr_ref(*value, at)?;
                 if input != reg {
@@ -879,18 +884,45 @@ impl Compiler {
             {
                 let reg = self.local_reg(&target).unwrap();
                 let right = self.compile_expr_ref(*value, at)?;
-                self.emit(Op::Binary { out: reg, op, left: reg, right }, at);
+                self.emit(
+                    Op::Binary {
+                        out: reg,
+                        op,
+                        left: reg,
+                        right,
+                    },
+                    at,
+                );
             }
             Expr::Update(target, increment, _) if self.local_reg(&target).is_some() => {
                 let reg = self.local_reg(&target).unwrap();
                 let right = self.compile_expr(Expr::Value(Value::Integer(1)), at)?;
-                let op = if increment { BinaryOp::Add } else { BinaryOp::Sub };
-                self.emit(Op::Binary { out: reg, op, left: reg, right }, at);
+                let op = if increment {
+                    BinaryOp::Add
+                } else {
+                    BinaryOp::Sub
+                };
+                self.emit(
+                    Op::Binary {
+                        out: reg,
+                        op,
+                        left: reg,
+                        right,
+                    },
+                    at,
+                );
             }
             Expr::Eval(e) => {
                 let input = self.compile_expr_ref(*e, at)?;
                 let out = self.reg();
-                self.emit(Op::Eval { out, input, result_needed: false }, at);
+                self.emit(
+                    Op::Eval {
+                        out,
+                        input,
+                        result_needed: false,
+                    },
+                    at,
+                );
             }
             e => {
                 let out = self.compile_expr(e, at)?;
@@ -931,7 +963,14 @@ impl Compiler {
                 literal.validate(0)?;
                 let identity = NEXT_LITERAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let index = self.fn_state.program.add_literal(identity, literal);
-                self.emit(Op::Make { out, kind: MakeKind::Literal, index }, at);
+                self.emit(
+                    Op::Make {
+                        out,
+                        kind: MakeKind::Literal,
+                        index,
+                    },
+                    at,
+                );
             }
             Expr::ForwardArguments | Expr::ForwardTail | Expr::Spread(_) => {
                 bail!("argument expansion outside call")
@@ -941,7 +980,13 @@ impl Compiler {
                 self.emit(Op::Constant { out, constant }, at);
             }
             Expr::With => {
-                self.emit(Op::LoadSpecial { out, kind: SpecialReg::With }, at);
+                self.emit(
+                    Op::LoadSpecial {
+                        out,
+                        kind: SpecialReg::With,
+                    },
+                    at,
+                );
             }
             Expr::Array(items) => {
                 let items: Vec<u32> = items
@@ -961,7 +1006,14 @@ impl Compiler {
             }
             Expr::Function(function) => {
                 let index = self.fn_state.program.add_function(*function);
-                self.emit(Op::Make { out, kind: MakeKind::Function, index }, at);
+                self.emit(
+                    Op::Make {
+                        out,
+                        kind: MakeKind::Function,
+                        index,
+                    },
+                    at,
+                );
             }
             Expr::Assign(target, op, value) => {
                 ensure!(
@@ -976,7 +1028,15 @@ impl Compiler {
                     AssignOp::Set => self.emit(Op::Move { out, input }, at),
                     AssignOp::Compound(op) => {
                         let left = self.read_target(&target, at);
-                        self.emit(Op::Binary { out, op, left, right: input }, at)
+                        self.emit(
+                            Op::Binary {
+                                out,
+                                op,
+                                left,
+                                right: input,
+                            },
+                            at,
+                        )
                     }
                     AssignOp::Swap => unreachable!(),
                 };
@@ -987,10 +1047,28 @@ impl Compiler {
                 let old = self.read_target(&target, at);
                 let one = self.compile_expr(Expr::Value(Value::Integer(1)), at)?;
                 let new = self.reg();
-                let op = if increment { BinaryOp::Add } else { BinaryOp::Sub };
-                self.emit(Op::Binary { out: new, op, left: old, right: one }, at);
+                let op = if increment {
+                    BinaryOp::Add
+                } else {
+                    BinaryOp::Sub
+                };
+                self.emit(
+                    Op::Binary {
+                        out: new,
+                        op,
+                        left: old,
+                        right: one,
+                    },
+                    at,
+                );
                 self.write_target(target, new, at);
-                self.emit(Op::Move { out, input: if prefix { new } else { old } }, at);
+                self.emit(
+                    Op::Move {
+                        out,
+                        input: if prefix { new } else { old },
+                    },
+                    at,
+                );
             }
             Expr::Unary(UnaryExprOp::Delete, e) => match *e {
                 Expr::Name(name) => {
@@ -1033,7 +1111,15 @@ impl Compiler {
             }
             Expr::Binary(BinaryExprOp::Op(op), left, right) => {
                 let (left, right) = self.compile_pair(*left, *right, at)?;
-                self.emit(Op::Binary { out, op, left, right }, at);
+                self.emit(
+                    Op::Binary {
+                        out,
+                        op,
+                        left,
+                        right,
+                    },
+                    at,
+                );
             }
             Expr::Call(callee, args) => {
                 let pure_args = args.iter().all(|a| self.is_pure_expr(a));
@@ -1053,17 +1139,19 @@ impl Compiler {
                         let callee = self.reg();
                         self.emit_get(callee, object, *key, MemberFlags::NONE, at)?;
                         let compiled_args = self.compile_args(args, at)?;
-                        let site = self.fn_state.program.add_call_site(
-                            Some(object),
-                            &compiled_args,
-                            true,
-                        );
+                        let site =
+                            self.fn_state
+                                .program
+                                .add_call_site(Some(object), &compiled_args, true);
                         self.emit(Op::Call { out, callee, site }, at);
                     }
                 } else {
                     let callee = self.compile_operand(*callee, !pure_args, at)?;
                     let compiled_args = self.compile_args(args, at)?;
-                    let site = self.fn_state.program.add_call_site(None, &compiled_args, true);
+                    let site = self
+                        .fn_state
+                        .program
+                        .add_call_site(None, &compiled_args, true);
                     self.emit(Op::Call { out, callee, site }, at);
                 }
             }
@@ -1071,11 +1159,26 @@ impl Compiler {
                 let callee = self.compile_expr(*callee, at)?;
                 let args = self.compile_args(args, at)?;
                 let (args_start, args_len) = self.fn_state.program.add_args(&args);
-                self.emit(Op::Construct { out, callee, args_start, args_len }, at);
+                self.emit(
+                    Op::Construct {
+                        out,
+                        callee,
+                        args_start,
+                        args_len,
+                    },
+                    at,
+                );
             }
             Expr::Eval(e) => {
                 let input = self.compile_expr(*e, at)?;
-                self.emit(Op::Eval { out, input, result_needed: true }, at);
+                self.emit(
+                    Op::Eval {
+                        out,
+                        input,
+                        result_needed: true,
+                    },
+                    at,
+                );
             }
             Expr::Conditional(test, yes, no) => {
                 let test = self.compile_expr(*test, at)?;
@@ -1129,7 +1232,12 @@ impl Compiler {
         let op = match *target {
             Target::Local(input) => Op::Move { out, input },
             Target::Name(name, flags) => Op::Load { out, name, flags },
-            Target::Member { object, key, flags } => Op::Get { out, object, key, flags },
+            Target::Member { object, key, flags } => Op::Get {
+                out,
+                object,
+                key,
+                flags,
+            },
             Target::Property(input) => Op::ReadProperty { out, input },
         };
         self.emit(op, at);
@@ -1140,7 +1248,12 @@ impl Compiler {
         let op = match target {
             Target::Local(out) => Op::Move { out, input },
             Target::Name(name, flags) => Op::Store { name, input, flags },
-            Target::Member { object, key, flags } => Op::Set { object, key, input, flags },
+            Target::Member { object, key, flags } => Op::Set {
+                object,
+                key,
+                input,
+                flags,
+            },
             Target::Property(property) => Op::WriteProperty { property, input },
         };
         self.emit(op, at);
@@ -1183,9 +1296,20 @@ impl Compiler {
                 // Kirikiri emits CHGTHIS for named top-level functions/properties.
                 // Their definition context survives storage in another object.
                 let right = self.reg();
-                self.emit(Op::LoadSpecial { out: right, kind: SpecialReg::This }, at);
                 self.emit(
-                    Op::Binary { out, op: BinaryOp::InContextOf, left: out, right },
+                    Op::LoadSpecial {
+                        out: right,
+                        kind: SpecialReg::This,
+                    },
+                    at,
+                );
+                self.emit(
+                    Op::Binary {
+                        out,
+                        op: BinaryOp::InContextOf,
+                        left: out,
+                        right,
+                    },
                     at,
                 );
             }
@@ -1302,7 +1426,12 @@ impl Compiler {
                         let right = c.compile_expr_ref(expression, at)?;
                         let input = c.reg();
                         c.emit(
-                            Op::Binary { out: input, op: BinaryOp::Eq, left: reference, right },
+                            Op::Binary {
+                                out: input,
+                                op: BinaryOp::Eq,
+                                left: reference,
+                                right,
+                            },
                             at,
                         );
                         Ok(c.emit_branch(input, false, at))
@@ -1370,7 +1499,11 @@ impl Compiler {
             setter.as_ref().is_none_or(|f| f.parameters.len() == 1),
             "setter requires one parameter"
         );
-        Ok(Property { name, getter, setter })
+        Ok(Property {
+            name,
+            getter,
+            setter,
+        })
     }
 
     fn class(&mut self, at: LineCol) -> Result<()> {
@@ -1418,10 +1551,13 @@ impl Compiler {
         // A class initializer has no such context; upstream rejects this at
         // compilation, even if the class is never instantiated.
         ensure!(
-            !initializer
-                .code
-                .iter()
-                .any(|op| matches!(op, Op::LoadSpecial { kind: SpecialReg::Super, .. })),
+            !initializer.code.iter().any(|op| matches!(
+                op,
+                Op::LoadSpecial {
+                    kind: SpecialReg::Super,
+                    ..
+                }
+            )),
             "super is not available in a class initializer"
         );
         definition.initializer = Some(initializer);
@@ -1430,7 +1566,14 @@ impl Compiler {
             false,
             |c, out| {
                 let index = c.fn_state.program.add_class(definition);
-                c.emit(Op::Make { out, kind: MakeKind::Class, index }, at);
+                c.emit(
+                    Op::Make {
+                        out,
+                        kind: MakeKind::Class,
+                        index,
+                    },
+                    at,
+                );
             },
             at,
         );
@@ -1462,7 +1605,14 @@ impl Compiler {
                 true,
                 |c, out| {
                     let index = c.fn_state.program.add_property(definition);
-                    c.emit(Op::Make { out, kind: MakeKind::Property, index }, at);
+                    c.emit(
+                        Op::Make {
+                            out,
+                            kind: MakeKind::Property,
+                            index,
+                        },
+                        at,
+                    );
                 },
                 at,
             );
@@ -1480,7 +1630,14 @@ impl Compiler {
                 true,
                 |c, out| {
                     let index = c.fn_state.program.add_function(function);
-                    c.emit(Op::Make { out, kind: MakeKind::Function, index }, at);
+                    c.emit(
+                        Op::Make {
+                            out,
+                            kind: MakeKind::Function,
+                            index,
+                        },
+                        at,
+                    );
                 },
                 at,
             );
@@ -1489,7 +1646,13 @@ impl Compiler {
         if self.eat("try") {
             return self.with_temp_regs(|c| {
                 let exception = c.reg();
-                let entry = c.emit(Op::Try { target: 0, exception }, at);
+                let entry = c.emit(
+                    Op::Try {
+                        target: 0,
+                        exception,
+                    },
+                    at,
+                );
                 c.fn_state.handlers += 1;
                 c.statement()?;
                 c.fn_state.handlers -= 1;
@@ -1571,7 +1734,9 @@ impl Compiler {
             };
             let end = self.emit_branch_unless(test, at)?;
             self.expect(";")?;
-            let step = (!self.is(")")).then(|| self.full_expression()).transpose()?;
+            let step = (!self.is(")"))
+                .then(|| self.full_expression())
+                .transpose()?;
             self.expect(")")?;
             self.begin_loop(true);
             self.statement()?;
@@ -1682,7 +1847,11 @@ fn binary_precedence(op: BinaryOp) -> u8 {
 enum Target {
     Local(u32),
     Name(u32, MemberFlags),
-    Member { object: u32, key: u32, flags: MemberFlags },
+    Member {
+        object: u32,
+        key: u32,
+        flags: MemberFlags,
+    },
     Property(u32),
 }
 

@@ -492,7 +492,11 @@ impl Services {
     ) -> Result<Value> {
         if op_id != 0 {
             let id = id(context)?;
-            if let Some(value) = self.menus.items.dispatch_props(id, op_id, args, menu_props::dispatch)? {
+            if let Some(value) =
+                self.menus
+                    .items
+                    .dispatch_props(id, op_id, args, menu_props::dispatch)?
+            {
                 return Ok(value);
             }
         }
@@ -744,8 +748,16 @@ impl Services {
             }
             "onClick" => {
                 let owner = item.action_owner.clone();
-                return self
-                    .dispatch_action_event(vm, &owner, None, "onClick", id, &[], true, budget);
+                return self.dispatch_action_event(
+                    vm,
+                    &owner,
+                    None,
+                    "onClick",
+                    id,
+                    &[],
+                    true,
+                    budget,
+                );
             }
             "fireClick" => {
                 let mut ancestor = Some(id);

@@ -64,7 +64,10 @@ impl Services {
         budget: &mut u64,
     ) -> Result<Value> {
         let id = NativeStore::<Font>::id(context)?;
-        if let Some(value) = self.font_objects.dispatch_props(id, op_id, args, font_props::dispatch)? {
+        if let Some(value) =
+            self.font_objects
+                .dispatch_props(id, op_id, args, font_props::dispatch)?
+        {
             return Ok(value);
         }
         if let Some(value) = self.font_objects.lifecycle(id, op) {

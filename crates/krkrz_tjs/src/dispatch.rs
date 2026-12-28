@@ -114,10 +114,16 @@ impl Vm {
                         owned_str = key.to_tjs_string()?;
                         owned_str.as_slice()
                     };
-                    if crate::vm::match_ascii_utf16(units, |s| (s == "length").then_some(())).is_some() {
+                    if crate::vm::match_ascii_utf16(units, |s| (s == "length").then_some(()))
+                        .is_some()
+                    {
                         return Ok(MemberLookup::Found(Value::Integer(bytes.len() as i64)));
                     }
-                    if matches!(key, Value::String(_)) && units.first().is_some_and(|&c| (b'0' as u16..=b'9' as u16).contains(&c)) {
+                    if matches!(key, Value::String(_))
+                        && units
+                            .first()
+                            .is_some_and(|&c| (b'0' as u16..=b'9' as u16).contains(&c))
+                    {
                         let name = String::from_utf16_lossy(units);
                         let digits = name.bytes().take_while(u8::is_ascii_digit).count();
                         Some(name[..digits].parse::<i64>()? as i32)
@@ -158,7 +164,9 @@ impl Vm {
                     owned_str.as_slice()
                 }
             };
-            if crate::vm::match_ascii_utf16(units, |name| (name == "length").then_some(())).is_some() {
+            if crate::vm::match_ascii_utf16(units, |name| (name == "length").then_some(()))
+                .is_some()
+            {
                 return Ok(MemberLookup::Found(Value::Integer(s.len() as i64)));
             }
             if let Some(method) = crate::vm::match_ascii_utf16(units, StringMethod::parse) {

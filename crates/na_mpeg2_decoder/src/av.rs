@@ -54,17 +54,14 @@ impl MpegAudioPipeline {
             match pkt.stream_type {
                 StreamType::MpegAudio => {
                     let pts_ms = pkt.pts_90k.map(pts90k_to_ms);
-                    if let Err(err) =
-                        self.adec
-                            .push_with(&pkt.data, pts_ms, |ch: MpaAudioChunk| {
-                                on_audio(MpegAudioF32 {
-                                    pts_ms: ch.pts_ms,
-                                    sample_rate: ch.sample_rate,
-                                    channels: ch.channels,
-                                    samples: ch.samples,
-                                });
-                            })
-                        && debug_trace_enabled()
+                    if let Err(err) = self.adec.push_with(&pkt.data, pts_ms, |ch: MpaAudioChunk| {
+                        on_audio(MpegAudioF32 {
+                            pts_ms: ch.pts_ms,
+                            sample_rate: ch.sample_rate,
+                            channels: ch.channels,
+                            samples: ch.samples,
+                        });
+                    }) && debug_trace_enabled()
                     {
                         eprintln!("[SG_DEBUG][MOV] mpa.audio_packet.drop: {err}");
                     }
@@ -74,18 +71,17 @@ impl MpegAudioPipeline {
                     if let Some((&substream_id, rest)) = pkt.data.split_first() {
                         if (0x80..=0x87).contains(&substream_id) {
                             let payload = if rest.len() >= 3 { &rest[3..] } else { rest };
-                            if let Err(err) = self.ac3dec.push_with(
-                                payload,
-                                Some(pts_ms),
-                                |ch: Ac3AudioChunk| {
-                                    on_audio(MpegAudioF32 {
-                                        pts_ms: ch.pts_ms,
-                                        sample_rate: ch.sample_rate,
-                                        channels: ch.channels,
-                                        samples: ch.samples,
-                                    });
-                                },
-                            ) && debug_trace_enabled()
+                            if let Err(err) =
+                                self.ac3dec
+                                    .push_with(payload, Some(pts_ms), |ch: Ac3AudioChunk| {
+                                        on_audio(MpegAudioF32 {
+                                            pts_ms: ch.pts_ms,
+                                            sample_rate: ch.sample_rate,
+                                            channels: ch.channels,
+                                            samples: ch.samples,
+                                        });
+                                    })
+                                && debug_trace_enabled()
                             {
                                 eprintln!("[SG_DEBUG][MOV] ac3.audio_packet.drop: {err}");
                             }

@@ -67,7 +67,10 @@ fn mc_rows<const AVG: bool>(
                 let s0 = &src[yy * src_stride..yy * src_stride + bw + 1];
                 let s1 = &src[(yy + 1) * src_stride..(yy + 1) * src_stride + bw + 1];
                 for xx in 0..bw {
-                    store::<AVG>(&mut d[xx], interp_4tap(s0[xx], s0[xx + 1], s1[xx], s1[xx + 1]));
+                    store::<AVG>(
+                        &mut d[xx],
+                        interp_4tap(s0[xx], s0[xx + 1], s1[xx], s1[xx + 1]),
+                    );
                 }
             }
         }
@@ -138,12 +141,24 @@ impl MotionCompensator {
         };
 
         match op {
-            MotionOp::Put => {
-                mc_rows::<false>(&mut dst[dst_off..], dst_stride, mc_src, mc_stride, bw, bh, dxy)
-            }
-            MotionOp::Avg => {
-                mc_rows::<true>(&mut dst[dst_off..], dst_stride, mc_src, mc_stride, bw, bh, dxy)
-            }
+            MotionOp::Put => mc_rows::<false>(
+                &mut dst[dst_off..],
+                dst_stride,
+                mc_src,
+                mc_stride,
+                bw,
+                bh,
+                dxy,
+            ),
+            MotionOp::Avg => mc_rows::<true>(
+                &mut dst[dst_off..],
+                dst_stride,
+                mc_src,
+                mc_stride,
+                bw,
+                bh,
+                dxy,
+            ),
         }
     }
 
@@ -191,20 +206,42 @@ impl MotionCompensator {
         };
 
         let (base_y, stride_y) = if field_based {
-            (if bottom_field { cur.linesize_y } else { 0 }, cur.linesize_y * 2)
+            (
+                if bottom_field { cur.linesize_y } else { 0 },
+                cur.linesize_y * 2,
+            )
         } else {
             (0, cur.linesize_y)
         };
         let (base_uv, stride_uv) = if field_based {
-            (if bottom_field { cur.linesize_u } else { 0 }, cur.linesize_u * 2)
+            (
+                if bottom_field { cur.linesize_u } else { 0 },
+                cur.linesize_u * 2,
+            )
         } else {
             (0, cur.linesize_u)
         };
 
-        let ref_stride_y = if field_based { ref_frame.linesize_y * 2 } else { ref_frame.linesize_y };
-        let ref_stride_uv = if field_based { ref_frame.linesize_u * 2 } else { ref_frame.linesize_u };
-        let ref_base_y = if field_select { ref_frame.linesize_y } else { 0 };
-        let ref_base_uv = if field_select { ref_frame.linesize_u } else { 0 };
+        let ref_stride_y = if field_based {
+            ref_frame.linesize_y * 2
+        } else {
+            ref_frame.linesize_y
+        };
+        let ref_stride_uv = if field_based {
+            ref_frame.linesize_u * 2
+        } else {
+            ref_frame.linesize_u
+        };
+        let ref_base_y = if field_select {
+            ref_frame.linesize_y
+        } else {
+            0
+        };
+        let ref_base_uv = if field_select {
+            ref_frame.linesize_u
+        } else {
+            0
+        };
 
         let dst_x = mb_x * 16;
         let dst_y = if field_based { mb_y * 8 } else { mb_y * 16 };

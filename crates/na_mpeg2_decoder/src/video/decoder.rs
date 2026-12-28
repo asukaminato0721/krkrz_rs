@@ -1161,7 +1161,10 @@ impl Decoder {
                 let bi = by * 2 + bx;
                 let x = base_x + bx * 8;
                 let y = base_y + by * 8;
-                if (!INTER || self.block_last_index[bi] >= 0) && x + 8 <= cur.width && y + 8 <= cur.height {
+                if (!INTER || self.block_last_index[bi] >= 0)
+                    && x + 8 <= cur.width
+                    && y + 8 <= cur.height
+                {
                     let off = y * cur.linesize_y + x;
                     idct(&mut cur.data_y[off..], cur.linesize_y, &mut self.blocks[bi]);
                 }
@@ -1174,11 +1177,19 @@ impl Decoder {
                 let y = self.mb_y * 8;
                 if !INTER || self.block_last_index[4] >= 0 {
                     let off_u = y * cur.linesize_u + x;
-                    idct(&mut cur.data_u[off_u..], cur.linesize_u, &mut self.blocks[4]);
+                    idct(
+                        &mut cur.data_u[off_u..],
+                        cur.linesize_u,
+                        &mut self.blocks[4],
+                    );
                 }
                 if !INTER || self.block_last_index[5] >= 0 {
                     let off_v = y * cur.linesize_v + x;
-                    idct(&mut cur.data_v[off_v..], cur.linesize_v, &mut self.blocks[5]);
+                    idct(
+                        &mut cur.data_v[off_v..],
+                        cur.linesize_v,
+                        &mut self.blocks[5],
+                    );
                 }
             }
             PixelFormat::Yuv422p => {
@@ -1188,12 +1199,20 @@ impl Decoder {
                     let idx_u = 4 + by;
                     if !INTER || self.block_last_index[idx_u] >= 0 {
                         let off_u = (y + by * 8) * cur.linesize_u + x;
-                        idct(&mut cur.data_u[off_u..], cur.linesize_u, &mut self.blocks[idx_u]);
+                        idct(
+                            &mut cur.data_u[off_u..],
+                            cur.linesize_u,
+                            &mut self.blocks[idx_u],
+                        );
                     }
                     let idx_v = 6 + by;
                     if !INTER || self.block_last_index[idx_v] >= 0 {
                         let off_v = (y + by * 8) * cur.linesize_v + x;
-                        idct(&mut cur.data_v[off_v..], cur.linesize_v, &mut self.blocks[idx_v]);
+                        idct(
+                            &mut cur.data_v[off_v..],
+                            cur.linesize_v,
+                            &mut self.blocks[idx_v],
+                        );
                     }
                 }
             }

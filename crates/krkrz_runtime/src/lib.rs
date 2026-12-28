@@ -180,28 +180,52 @@ pub(crate) trait NativePropCodec: Sized {
     fn from_tjs(value: &Value) -> Result<Self>;
 }
 impl NativePropCodec for i32 {
-    fn to_tjs(&self) -> Value { Value::Integer((*self).into()) }
-    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.integer()? as i32) }
+    fn to_tjs(&self) -> Value {
+        Value::Integer((*self).into())
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        Ok(v.integer()? as i32)
+    }
 }
 impl NativePropCodec for i64 {
-    fn to_tjs(&self) -> Value { Value::Integer(*self) }
-    fn from_tjs(v: &Value) -> Result<Self> { v.integer() }
+    fn to_tjs(&self) -> Value {
+        Value::Integer(*self)
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        v.integer()
+    }
 }
 impl NativePropCodec for bool {
-    fn to_tjs(&self) -> Value { Value::Integer(i64::from(*self)) }
-    fn from_tjs(v: &Value) -> Result<Self> { v.truth() }
+    fn to_tjs(&self) -> Value {
+        Value::Integer(i64::from(*self))
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        v.truth()
+    }
 }
 impl NativePropCodec for String {
-    fn to_tjs(&self) -> Value { Value::string(self) }
-    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.text()) }
+    fn to_tjs(&self) -> Value {
+        Value::string(self)
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        Ok(v.text())
+    }
 }
 impl NativePropCodec for f32 {
-    fn to_tjs(&self) -> Value { Value::Real((*self).into()) }
-    fn from_tjs(v: &Value) -> Result<Self> { Ok(v.real()? as f32) }
+    fn to_tjs(&self) -> Value {
+        Value::Real((*self).into())
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        Ok(v.real()? as f32)
+    }
 }
 impl NativePropCodec for f64 {
-    fn to_tjs(&self) -> Value { Value::Real(*self) }
-    fn from_tjs(v: &Value) -> Result<Self> { v.real() }
+    fn to_tjs(&self) -> Value {
+        Value::Real(*self)
+    }
+    fn from_tjs(v: &Value) -> Result<Self> {
+        v.real()
+    }
 }
 
 /// Single-source-of-truth declaration for native object properties.
@@ -644,9 +668,7 @@ impl Host for Services {
             Some(NativeDomain::Font) => self.font_call(op_id, name, context, args, budget),
             Some(NativeDomain::Timer) => self.timer_call(vm, name, context, args, budget),
             Some(NativeDomain::AsyncTrigger) => self.async_call(vm, name, context, args, budget),
-            Some(NativeDomain::KagParser) => {
-                self.kag_call(vm, op_id, name, context, args, budget)
-            }
+            Some(NativeDomain::KagParser) => self.kag_call(vm, op_id, name, context, args, budget),
             Some(NativeDomain::WaveSoundBuffer) => {
                 if op_id == 0 && name == "getSample" {
                     self.sample_call(vm, name, context, args, budget, result_needed)

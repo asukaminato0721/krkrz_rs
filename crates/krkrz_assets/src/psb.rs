@@ -115,7 +115,10 @@ impl Document {
         let mut offsets = [0usize; 8];
         for (slot, i) in offsets.iter_mut().zip((8..40).step_by(4)) {
             let offset = uint(data, i, 4)? as usize;
-            ensure!(offset >= 40 && offset <= data.len(), "invalid PSB header offsets");
+            ensure!(
+                offset >= 40 && offset <= data.len(),
+                "invalid PSB header offsets"
+            );
             *slot = offset;
         }
         let [
@@ -144,7 +147,8 @@ impl Document {
                 name.clear();
                 while node != 0 {
                     ensure!(name.len() < 4096, "cyclic or excessive PSB name trie");
-                    let parent = parents.get(node).context("PSB name parent out of range")? as usize;
+                    let parent =
+                        parents.get(node).context("PSB name parent out of range")? as usize;
                     let base = bases.get(parent).context("PSB name base out of range")? as usize;
                     name.push(u8::try_from(
                         node.checked_sub(base).context("invalid PSB name edge")?,
@@ -170,7 +174,10 @@ impl Document {
                 } else {
                     let ch = *c;
                     *c += 1;
-                    let base = bases.get(*node).context("PSB name trie node out of range")? as usize;
+                    let base = bases
+                        .get(*node)
+                        .context("PSB name trie node out of range")?
+                        as usize;
                     let index = base.checked_add(ch).context("PSB trie overflow")?;
                     if parents.get(index) == Some(*node as u32) {
                         if ch == 0 {

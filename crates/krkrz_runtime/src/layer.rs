@@ -560,8 +560,7 @@ impl Layer {
                                 + (((color[k] as i32 - pixel[k] as i32) * weight) >> 8))
                                 as u8;
                         }
-                        pixel[3] =
-                            (255 - ((255 - pixel[3] as i32) * (255 - strength) / 255)) as u8;
+                        pixel[3] = (255 - ((255 - pixel[3] as i32) * (255 - strength) / 255)) as u8;
                     }
                 } else if face == 1 {
                     let inv = 255 - strength;

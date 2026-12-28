@@ -236,8 +236,7 @@ impl Vm {
                                 .and_then(|table| table.get(&key));
                             if entry.is_none_or(|e| e.flags != HIDDEN) {
                                 call_args[0] = Value::String(key.text);
-                                call_args[1] =
-                                    entry.map_or(Value::Void, |e| e.value.clone());
+                                call_args[1] = entry.map_or(Value::Void, |e| e.value.clone());
                                 let result =
                                     self.invoke(callback, context, &call_args, host, budget)?;
                                 if !matches!(result, Value::Void) {

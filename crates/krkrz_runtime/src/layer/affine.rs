@@ -193,8 +193,8 @@ impl Services {
         for (alpha, target) in [(false, &mut colors), (true, &mut alphas)] {
             let dst_px = input.data_mut().as_chunks_mut::<4>().0;
             for y in 0..bh {
-                let s_row = src.rgba[((by0 + y) * src_stride + bx0) * 4
-                    ..((by0 + y) * src_stride + bx0 + bw) * 4]
+                let s_row = src.rgba
+                    [((by0 + y) * src_stride + bx0) * 4..((by0 + y) * src_stride + bx0 + bw) * 4]
                     .as_chunks::<4>()
                     .0;
                 let d_row = &mut dst_px[y * bw..(y + 1) * bw];

@@ -75,7 +75,8 @@ impl Vm {
     ) -> Result<Value> {
         let mut make = |function: &Option<crate::Function>| -> Result<Option<Value>> {
             if let Some(function) = function {
-                let (id, value) = self.allocate_id(ObjectKind::Function(Arc::new(function.clone())))?;
+                let (id, value) =
+                    self.allocate_id(ObjectKind::Function(Arc::new(function.clone())))?;
                 self.objects[id].owner = owner;
                 Ok(Some(value))
             } else {
@@ -472,54 +473,56 @@ impl Vm {
                 | ObjectKind::Namespace
         ) {
             self.sync_hash_generation(id);
-            let existing_prop: Option<Value> =
-                if let Some(table) = self.objects[id].members.as_deref_mut()
-                    && let Some(entry) = table.get_touch_mut(hashed)
-                {
-                    let prop = (!raw)
-                        .then_some(&entry.value)
-                        .and_then(|v| match v {
-                            Value::Object(r) => r.object(),
-                            _ => None,
-                        });
-                    if let Some(prop_id) = prop {
-                        // Release mutable borrow to check `self.objects[prop_id]`.
-                        let prop_val = entry.value.clone();
-                        if self.objects.get(prop_id).is_some_and(crate::object::Object::is_property) {
-                            if let Some(t) = self.objects[id].members.as_deref_mut()
-                                && t.set_flags(hashed, flags)
-                            {
-                                self.objects[id].class_template_cache = None;
-                            }
-                            return self.write_property(&prop_val, receiver, value, host, budget);
-                        }
+            let existing_prop: Option<Value> = if let Some(table) =
+                self.objects[id].members.as_deref_mut()
+                && let Some(entry) = table.get_touch_mut(hashed)
+            {
+                let prop = (!raw).then_some(&entry.value).and_then(|v| match v {
+                    Value::Object(r) => r.object(),
+                    _ => None,
+                });
+                if let Some(prop_id) = prop {
+                    // Release mutable borrow to check `self.objects[prop_id]`.
+                    let prop_val = entry.value.clone();
+                    if self
+                        .objects
+                        .get(prop_id)
+                        .is_some_and(crate::object::Object::is_property)
+                    {
                         if let Some(t) = self.objects[id].members.as_deref_mut()
-                            && let Some(e) = t.get_mut(hashed)
+                            && t.set_flags(hashed, flags)
                         {
-                            e.value = value;
-                            e.flags = flags;
+                            self.objects[id].class_template_cache = None;
                         }
-                        self.objects[id].class_template_cache = None;
-                        return Ok(());
+                        return self.write_property(&prop_val, receiver, value, host, budget);
                     }
-                    entry.value = value;
-                    entry.flags = flags;
+                    if let Some(t) = self.objects[id].members.as_deref_mut()
+                        && let Some(e) = t.get_mut(hashed)
+                    {
+                        e.value = value;
+                        e.flags = flags;
+                    }
                     self.objects[id].class_template_cache = None;
                     return Ok(());
-                } else if !raw
-                    && let Some(template) = &self.objects[id].template
-                    && let Some(entry) = template.get(hashed)
-                    && let Value::Object(mut reference) = entry.value
-                    && reference
-                        .object()
-                        .and_then(|oid| self.objects.get(oid))
-                        .is_some_and(crate::object::Object::is_property)
-                {
-                    reference.set_context(Some(id));
-                    Some(Value::Object(reference))
-                } else {
-                    None
-                };
+                }
+                entry.value = value;
+                entry.flags = flags;
+                self.objects[id].class_template_cache = None;
+                return Ok(());
+            } else if !raw
+                && let Some(template) = &self.objects[id].template
+                && let Some(entry) = template.get(hashed)
+                && let Value::Object(mut reference) = entry.value
+                && reference
+                    .object()
+                    .and_then(|oid| self.objects.get(oid))
+                    .is_some_and(crate::object::Object::is_property)
+            {
+                reference.set_context(Some(id));
+                Some(Value::Object(reference))
+            } else {
+                None
+            };
             if let Some(prop) = existing_prop {
                 if self.objects[id]
                     .template

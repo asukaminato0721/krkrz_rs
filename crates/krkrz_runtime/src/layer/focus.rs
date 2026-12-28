@@ -642,14 +642,9 @@ impl Services {
                         args.len() >= keys.len(),
                         "Layer.{op}: missing event arguments"
                     );
-                    let extra: Vec<_> = keys
-                        .iter()
-                        .copied()
-                        .zip(args.iter().cloned())
-                        .collect();
-                    result = self.dispatch_action_event(
-                        vm, &owner, None, op, id, &extra, true, budget,
-                    )?;
+                    let extra: Vec<_> = keys.iter().copied().zip(args.iter().cloned()).collect();
+                    result =
+                        self.dispatch_action_event(vm, &owner, None, op, id, &extra, true, budget)?;
                 }
                 if matches!(
                     op,

@@ -92,7 +92,10 @@ impl Services {
         budget: &mut u64,
     ) -> Result<Value> {
         let id = NativeStore::<Player>::id(context)?;
-        if let Some(value) = self.alpha_movies.dispatch_props(id, op_id, args, alpha_props::dispatch)? {
+        if let Some(value) =
+            self.alpha_movies
+                .dispatch_props(id, op_id, args, alpha_props::dispatch)?
+        {
             return Ok(value);
         }
         if let Some(value) = self.alpha_movies.lifecycle(id, operation) {

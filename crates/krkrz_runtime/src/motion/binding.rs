@@ -132,7 +132,10 @@ fn number(value: &Value) -> Result<f64> {
 }
 fn seek_tick(player: &mut Player, value: &Value, scale: f64) -> Result<()> {
     let tick = number(value)? / scale;
-    ensure!(tick >= 0.0 && tick.is_finite(), "invalid Motion seek position");
+    ensure!(
+        tick >= 0.0 && tick.is_finite(),
+        "invalid Motion seek position"
+    );
     if let Some(current) = &mut player.current {
         current.tick = tick;
         current.first_progress = false;
@@ -244,25 +247,27 @@ impl Services {
                         "too many loaded motion files"
                     );
                     let existing = self.motion.resources(id)?.loaded.get(&path).cloned();
-                    let model =
-                        if let Some(model) = existing {
-                            model
-                        } else if let Some(model) =
-                            self.motion.resources(id)?.cached.peek(&path).cloned()
-                        {
-                            model
-                        } else {
-                            let bytes = self.read_storage(&name)?;
-                            crate::charge_budget(budget, bytes.len() as u64 / 64 + 1, "Motion PSB load")?;
-                            let model = Arc::new(Model::parse(&bytes, budget)?);
-                            ensure!(
-                                model.bytes
-                                    <= (256usize << 20)
-                                        .saturating_sub(self.motion.retained_bytes()),
-                                "session motion resources exceed 256 MiB"
-                            );
-                            model
-                        };
+                    let model = if let Some(model) = existing {
+                        model
+                    } else if let Some(model) =
+                        self.motion.resources(id)?.cached.peek(&path).cloned()
+                    {
+                        model
+                    } else {
+                        let bytes = self.read_storage(&name)?;
+                        crate::charge_budget(
+                            budget,
+                            bytes.len() as u64 / 64 + 1,
+                            "Motion PSB load",
+                        )?;
+                        let model = Arc::new(Model::parse(&bytes, budget)?);
+                        ensure!(
+                            model.bytes
+                                <= (256usize << 20).saturating_sub(self.motion.retained_bytes()),
+                            "session motion resources exceed 256 MiB"
+                        );
+                        model
+                    };
                     let root = vm.new_readonly_data(model.root.clone(), model.alive.clone())?;
                     let resources = self.motion.resources_mut(id)?;
                     resources.cached.pop(&path);

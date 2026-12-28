@@ -144,13 +144,34 @@ string_enum! {
 
 impl MathOp {
     pub const METHODS: &'static [Self] = &[
-        Self::Abs, Self::Acos, Self::Asin, Self::Atan, Self::Atan2, Self::Ceil,
-        Self::Cos, Self::Exp, Self::Floor, Self::Log, Self::Max, Self::Min,
-        Self::Pow, Self::Random, Self::Round, Self::Sin, Self::Sqrt, Self::Tan,
+        Self::Abs,
+        Self::Acos,
+        Self::Asin,
+        Self::Atan,
+        Self::Atan2,
+        Self::Ceil,
+        Self::Cos,
+        Self::Exp,
+        Self::Floor,
+        Self::Log,
+        Self::Max,
+        Self::Min,
+        Self::Pow,
+        Self::Random,
+        Self::Round,
+        Self::Sin,
+        Self::Sqrt,
+        Self::Tan,
     ];
     pub const CONSTANTS: &'static [Self] = &[
-        Self::E, Self::Log2E, Self::Log10E, Self::Ln10, Self::Ln2, Self::Pi,
-        Self::Sqrt1_2, Self::Sqrt2,
+        Self::E,
+        Self::Log2E,
+        Self::Log10E,
+        Self::Ln10,
+        Self::Ln2,
+        Self::Pi,
+        Self::Sqrt1_2,
+        Self::Sqrt2,
     ];
 }
 

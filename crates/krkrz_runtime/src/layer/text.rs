@@ -149,8 +149,7 @@ impl TextGlyph {
             let dst_x_off = (dx + radius as i32) as usize;
             for y in 0..self.height {
                 let src_row = &self.coverage[y * self.width..(y + 1) * self.width];
-                let dst_row =
-                    &mut result.coverage[(y + dst_y_off) * result.width + dst_x_off..];
+                let dst_row = &mut result.coverage[(y + dst_y_off) * result.width + dst_x_off..];
                 for (x, &src) in src_row.iter().enumerate() {
                     if src != 0 {
                         let d = &mut dst_row[x];

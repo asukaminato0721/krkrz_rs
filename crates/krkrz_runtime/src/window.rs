@@ -44,10 +44,10 @@ impl MaskRegion {
             let src_stride = image.width as usize * 4;
             for y in y0..y1 {
                 let sy = (y as i64 - i64::from(image_top)) as usize;
-                let src_row =
-                    image.rgba[sy * src_stride + sx0 * 4..sy * src_stride + (sx0 + len) * 4]
-                        .as_chunks::<4>()
-                        .0;
+                let src_row = image.rgba
+                    [sy * src_stride + sx0 * 4..sy * src_stride + (sx0 + len) * 4]
+                    .as_chunks::<4>()
+                    .0;
                 let dst_row = &mut alpha[y * w + x0..y * w + x1];
                 for (dst, src) in dst_row.iter_mut().zip(src_row) {
                     *dst = if i32::from(src[3]) > threshold {
@@ -582,9 +582,9 @@ impl crate::Services {
     ) -> Result<Value> {
         if op_id != 0 {
             let id = crate::NativeStore::<WindowState>::id(context)?;
-            if let Some(result) = self
-                .windows
-                .dispatch_props(id, op_id, args, window_props::dispatch)?
+            if let Some(result) =
+                self.windows
+                    .dispatch_props(id, op_id, args, window_props::dispatch)?
             {
                 return Ok(result);
             }
@@ -791,9 +791,8 @@ impl crate::Services {
                 .zip(args)
                 .map(|(&key, value)| (key, value.clone()))
                 .collect();
-            return self.dispatch_action_event(
-                vm, context, None, operation, id, &extra, false, budget,
-            );
+            return self
+                .dispatch_action_event(vm, context, None, operation, id, &extra, false, budget);
         }
         window.call(operation, args)
     }
