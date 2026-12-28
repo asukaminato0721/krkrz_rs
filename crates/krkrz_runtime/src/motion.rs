@@ -55,7 +55,11 @@ pub(crate) fn register(vm: &mut Vm) -> Result<()> {
             }
             if name == "Player" {
                 binding::player_props::register(&mut binding)?;
-                binding.property("motion", Some("Player.get:motion"), Some("Player.set:motion"))?;
+                binding.property(
+                    "motion",
+                    Some("Player.get:motion"),
+                    Some("Player.set:motion"),
+                )?;
             }
             binding.value()
         };

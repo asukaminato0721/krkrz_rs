@@ -355,7 +355,8 @@ impl Writer<'_> {
                 }
             }
             if self.core {
-                self.units.resize(self.units.len() + indent + 1, b' ' as u16);
+                self.units
+                    .resize(self.units.len() + indent + 1, b' ' as u16);
             }
             if let Some(key) = key {
                 self.quote(key, self.core)?;

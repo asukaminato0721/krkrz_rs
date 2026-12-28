@@ -567,7 +567,11 @@ impl Transition {
         let rx_map: Vec<usize> = (0..width)
             .map(|x| (origin[0] + x as i64).rem_euclid(rule.width as i64) as usize)
             .collect();
-        let dst_rows = destination.rgba.as_chunks_mut::<4>().0.chunks_exact_mut(width);
+        let dst_rows = destination
+            .rgba
+            .as_chunks_mut::<4>()
+            .0
+            .chunks_exact_mut(width);
         let src_rows = source.rgba.as_chunks::<4>().0.chunks_exact(width);
         for (y, (dst_row, src_row)) in dst_rows.zip(src_rows).enumerate().take(height) {
             let ry = (origin[1] + y as i64).rem_euclid(rule.height as i64) as usize;
@@ -599,8 +603,8 @@ impl Transition {
                         let a2 = (s[3] as i32 * weight) >> 8;
                         let color = straight_alpha_weight(a1 as u8, a2 as u8);
                         for c in 0..3 {
-                            d[c] = (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * color) >> 8))
-                                as u8;
+                            d[c] =
+                                (d[c] as i32 + (((s[c] as i32 - d[c] as i32) * color) >> 8)) as u8;
                         }
                         d[3] = if fast_switch {
                             (255 - (255 - a1) * (255 - a2) / 255) as u8

@@ -22,7 +22,11 @@ pub(super) fn resize(
         (pixels + intermediate) * 4 + tables <= MAX_LAYER_IMAGE_BYTES as u64,
         "resize temporary memory limit exceeded"
     );
-    crate::charge_budget(budget, (source_pixels + intermediate + pixels) * 8, "resize")?;
+    crate::charge_budget(
+        budget,
+        (source_pixels + intermediate + pixels) * 8,
+        "resize",
+    )?;
     let input = ImageRef::new(source.width, source.height, &source.rgba, PixelType::U8x4)?;
     let mut output = ResizeImage::new(width, height, PixelType::U8x4);
     // copy operations sample all four stored channels independently. Premultiplying

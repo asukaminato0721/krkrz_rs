@@ -126,40 +126,149 @@ pub enum MakeKind {
 /// Variable-sized payloads live in `Program` side tables referenced by `u32` indices.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub enum Op {
-    ParameterRest { out: u32, index: u32 },
-    DeleteName { out: u32, name: u32 },
+    ParameterRest {
+        out: u32,
+        index: u32,
+    },
+    DeleteName {
+        out: u32,
+        name: u32,
+    },
     DeleteLocalError,
-    DeleteMember { out: u32, object: u32, key: u32 },
-    Constant { out: u32, constant: u32 },
-    LoadSpecial { out: u32, kind: SpecialReg },
-    Load { out: u32, name: u32, flags: MemberFlags },
-    Store { name: u32, input: u32, flags: MemberFlags },
-    Declare { name: u32, input: u32 },
-    Move { out: u32, input: u32 },
-    Unary { out: u32, input: u32, op: UnaryOp },
-    ToBool { out: u32, input: u32 },
-    Binary { out: u32, left: u32, right: u32, op: BinaryOp },
-    Get { out: u32, object: u32, key: u32, flags: MemberFlags },
-    TypeOfMember { out: u32, object: u32, key: u32 },
-    Set { object: u32, key: u32, input: u32, flags: MemberFlags },
-    Array { out: u32, start: u32, len: u32 },
-    Dictionary { out: u32, start: u32, len: u32 },
-    Make { out: u32, kind: MakeKind, index: u32 },
-    Call { out: u32, callee: u32, site: u32 },
-    CallMethod { out: u32, object: u32, site: u32 },
-    Construct { out: u32, callee: u32, args_start: u32, args_len: u16 },
-    ReadProperty { out: u32, input: u32 },
-    WriteProperty { property: u32, input: u32 },
-    Eval { out: u32, input: u32, result_needed: bool },
-    Jump { target: u32 },
-    JumpIf { input: u32, target: u32, when: bool },
-    EnterWith { input: u32 },
+    DeleteMember {
+        out: u32,
+        object: u32,
+        key: u32,
+    },
+    Constant {
+        out: u32,
+        constant: u32,
+    },
+    LoadSpecial {
+        out: u32,
+        kind: SpecialReg,
+    },
+    Load {
+        out: u32,
+        name: u32,
+        flags: MemberFlags,
+    },
+    Store {
+        name: u32,
+        input: u32,
+        flags: MemberFlags,
+    },
+    Declare {
+        name: u32,
+        input: u32,
+    },
+    Move {
+        out: u32,
+        input: u32,
+    },
+    Unary {
+        out: u32,
+        input: u32,
+        op: UnaryOp,
+    },
+    ToBool {
+        out: u32,
+        input: u32,
+    },
+    Binary {
+        out: u32,
+        left: u32,
+        right: u32,
+        op: BinaryOp,
+    },
+    Get {
+        out: u32,
+        object: u32,
+        key: u32,
+        flags: MemberFlags,
+    },
+    TypeOfMember {
+        out: u32,
+        object: u32,
+        key: u32,
+    },
+    Set {
+        object: u32,
+        key: u32,
+        input: u32,
+        flags: MemberFlags,
+    },
+    Array {
+        out: u32,
+        start: u32,
+        len: u32,
+    },
+    Dictionary {
+        out: u32,
+        start: u32,
+        len: u32,
+    },
+    Make {
+        out: u32,
+        kind: MakeKind,
+        index: u32,
+    },
+    Call {
+        out: u32,
+        callee: u32,
+        site: u32,
+    },
+    CallMethod {
+        out: u32,
+        object: u32,
+        site: u32,
+    },
+    Construct {
+        out: u32,
+        callee: u32,
+        args_start: u32,
+        args_len: u16,
+    },
+    ReadProperty {
+        out: u32,
+        input: u32,
+    },
+    WriteProperty {
+        property: u32,
+        input: u32,
+    },
+    Eval {
+        out: u32,
+        input: u32,
+        result_needed: bool,
+    },
+    Jump {
+        target: u32,
+    },
+    JumpIf {
+        input: u32,
+        target: u32,
+        when: bool,
+    },
+    EnterWith {
+        input: u32,
+    },
     LeaveWith,
-    Try { target: u32, exception: u32 },
+    Try {
+        target: u32,
+        exception: u32,
+    },
     EndTry,
-    Unwind { handlers: u32, withs: u32 },
-    Throw { input: u32 },
-    Return { input: u32 },
+    Unwind {
+        handlers: u32,
+        withs: u32,
+    },
+    Throw {
+        input: u32,
+    },
+    Return {
+        input: u32,
+    },
 }
 
 impl Op {
@@ -167,9 +276,9 @@ impl Op {
     #[inline]
     pub(crate) fn target_mut(&mut self) -> Option<&mut u32> {
         match self {
-            Self::Jump { target }
-            | Self::JumpIf { target, .. }
-            | Self::Try { target, .. } => Some(target),
+            Self::Jump { target } | Self::JumpIf { target, .. } | Self::Try { target, .. } => {
+                Some(target)
+            }
             _ => None,
         }
     }
@@ -250,27 +359,69 @@ impl Program {
         }
     }
 
-    pub(crate) fn add_constant(&mut self, value: Value) -> u32 { push_idx(&mut self.constants, value) }
-    pub(crate) fn add_key(&mut self, key: HashedKey) -> u32 { push_idx(&mut self.keys, key) }
+    pub(crate) fn add_constant(&mut self, value: Value) -> u32 {
+        push_idx(&mut self.constants, value)
+    }
+    pub(crate) fn add_key(&mut self, key: HashedKey) -> u32 {
+        push_idx(&mut self.keys, key)
+    }
     pub(crate) fn add_args(&mut self, args: &[Argument]) -> (u32, u16) {
         let (start, len) = push_slice(&mut self.args, args);
         (start, len as u16)
     }
-    pub(crate) fn add_call_site(&mut self, context: Option<u32>, args: &[Argument], result_needed: bool) -> u32 {
+    pub(crate) fn add_call_site(
+        &mut self,
+        context: Option<u32>,
+        args: &[Argument],
+        result_needed: bool,
+    ) -> u32 {
         let (args_start, args_len) = self.add_args(args);
-        push_idx(&mut self.call_sites, CallSite { context, args_start, args_len, result_needed })
+        push_idx(
+            &mut self.call_sites,
+            CallSite {
+                context,
+                args_start,
+                args_len,
+                result_needed,
+            },
+        )
     }
-    pub(crate) fn add_method_site(&mut self, method: HashedKey, args: &[Argument], result_needed: bool) -> u32 {
+    pub(crate) fn add_method_site(
+        &mut self,
+        method: HashedKey,
+        args: &[Argument],
+        result_needed: bool,
+    ) -> u32 {
         let method = self.add_key(method);
         let (args_start, args_len) = self.add_args(args);
-        push_idx(&mut self.method_sites, MethodSite { method, args_start, args_len, result_needed })
+        push_idx(
+            &mut self.method_sites,
+            MethodSite {
+                method,
+                args_start,
+                args_len,
+                result_needed,
+            },
+        )
     }
-    pub(crate) fn add_reg_items(&mut self, items: &[u32]) -> (u32, u32) { push_slice(&mut self.reg_items, items) }
-    pub(crate) fn add_dict_pairs(&mut self, pairs: &[(u32, u32)]) -> (u32, u32) { push_slice(&mut self.dict_pairs, pairs) }
-    pub(crate) fn add_literal(&mut self, identity: u64, literal: crate::Literal) -> u32 { push_idx(&mut self.literals, (identity, literal)) }
-    pub(crate) fn add_function(&mut self, function: Function) -> u32 { push_idx(&mut self.functions, Arc::new(function)) }
-    pub(crate) fn add_class(&mut self, class: Class) -> u32 { push_idx(&mut self.classes, Arc::new(class)) }
-    pub(crate) fn add_property(&mut self, property: Property) -> u32 { push_idx(&mut self.properties, Arc::new(property)) }
+    pub(crate) fn add_reg_items(&mut self, items: &[u32]) -> (u32, u32) {
+        push_slice(&mut self.reg_items, items)
+    }
+    pub(crate) fn add_dict_pairs(&mut self, pairs: &[(u32, u32)]) -> (u32, u32) {
+        push_slice(&mut self.dict_pairs, pairs)
+    }
+    pub(crate) fn add_literal(&mut self, identity: u64, literal: crate::Literal) -> u32 {
+        push_idx(&mut self.literals, (identity, literal))
+    }
+    pub(crate) fn add_function(&mut self, function: Function) -> u32 {
+        push_idx(&mut self.functions, Arc::new(function))
+    }
+    pub(crate) fn add_class(&mut self, class: Class) -> u32 {
+        push_idx(&mut self.classes, Arc::new(class))
+    }
+    pub(crate) fn add_property(&mut self, property: Property) -> u32 {
+        push_idx(&mut self.properties, Arc::new(property))
+    }
 }
 
 /// Request context for a host native operation invocation.
@@ -985,9 +1136,7 @@ impl Vm {
             let expanded: &[Value] = match arg {
                 Argument::Value(r) => std::slice::from_ref(&registers[r as usize]),
                 Argument::Forward => forwarded,
-                Argument::ForwardFrom(start) => {
-                    forwarded.get(start as usize..).unwrap_or_default()
-                }
+                Argument::ForwardFrom(start) => forwarded.get(start as usize..).unwrap_or_default(),
                 Argument::Spread(r) => {
                     let id = self.object_id(&registers[r as usize])?;
                     let ObjectKind::Array(items) = &self.objects[id].kind else {
@@ -1130,7 +1279,10 @@ impl Vm {
                 withs: frame.withs.len(),
             }),
             Op::EndTry => {
-                frame.handlers.pop().context("TJS handler stack underflow")?;
+                frame
+                    .handlers
+                    .pop()
+                    .context("TJS handler stack underflow")?;
             }
             Op::Unwind { handlers, withs } => {
                 let (handlers, withs) = (handlers as usize, withs as usize);
@@ -1446,7 +1598,11 @@ impl Vm {
                 let k = self.reg(base, key).clone();
                 let (value, found) =
                     self.get_property_hashed(&receiver, &k, None, true, false, host, budget)?;
-                let name = if !found { "undefined" } else { value.type_name() };
+                let name = if !found {
+                    "undefined"
+                } else {
+                    value.type_name()
+                };
                 self.set_reg(base, out, Value::string(name));
             }
             Op::Set {

@@ -341,11 +341,7 @@ impl Archive {
             .with_context(|| format!("{}: missing {name}", self.path.display()))?;
         self.store.read_entry(entry, offset, size, cipher)
     }
-    pub(crate) fn verify_normalized(
-        &mut self,
-        name: &str,
-        cipher: Option<&Cipher>,
-    ) -> Result<()> {
+    pub(crate) fn verify_normalized(&mut self, name: &str, cipher: Option<&Cipher>) -> Result<()> {
         let bytes = self.read_normalized(name, cipher)?;
         let entry = &self.entries[name];
         ensure!(

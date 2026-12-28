@@ -194,12 +194,14 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
         .services
         .set_modal_window_handler(move || crate::modal_window::Process::start(wait.clone()));
     let wait = dialog_wait.clone();
-    session
-        .services
-        .set_input_dialog_handler(move |request| timed(&wait, || crate::input_dialog::show(request)));
+    session.services.set_input_dialog_handler(move |request| {
+        timed(&wait, || crate::input_dialog::show(request))
+    });
     let wait = dialog_wait.clone();
     session.services.set_file_dialog_handler(move |request| {
-        timed(&wait, || crate::input_dialog::run_process("--file-dialog", request))
+        timed(&wait, || {
+            crate::input_dialog::run_process("--file-dialog", request)
+        })
     });
     let wait = dialog_wait.clone();
     session
@@ -210,7 +212,9 @@ pub fn run(session: &mut Session, audio_enabled: bool, icon: Option<Icon>) -> Re
     session
         .services
         .set_shell_execute_handler(move |target, parameters| {
-            timed(&wait, || crate::shell_execute::execute(&project, target, parameters))
+            timed(&wait, || {
+                crate::shell_execute::execute(&project, target, parameters)
+            })
         });
     let mut host = Host {
         session,

@@ -82,7 +82,11 @@ impl Services {
             (columns + 1) * (rows + 1) * 8 + pixels * 4 <= MAX_LAYER_IMAGE_BYTES,
             "Layer.doBoxBlur temporary memory limit exceeded"
         );
-        crate::charge_budget(budget, (columns * rows + pixels) as u64 * 4, "Layer.doBoxBlur")?;
+        crate::charge_budget(
+            budget,
+            (columns * rows + pixels) as u64 * 4,
+            "Layer.doBoxBlur",
+        )?;
         let alpha = layer.draw_face() == 0;
         let mut output = vec![0; pixels * 4];
         let mut table = SummedAreaTable::new(columns, rows);

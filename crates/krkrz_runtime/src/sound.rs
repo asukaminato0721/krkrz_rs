@@ -179,7 +179,10 @@ impl Services {
     ) -> Result<Value> {
         if op_id != 0 {
             let id = crate::NativeStore::<Sound>::id(context)?;
-            if let Some(value) = self.sounds.dispatch_props(id, op_id, args, sound_props::dispatch)? {
+            if let Some(value) =
+                self.sounds
+                    .dispatch_props(id, op_id, args, sound_props::dispatch)?
+            {
                 return Ok(value);
             }
         }
@@ -348,16 +351,8 @@ impl Services {
                     "onStatusChanged" => vec![("status", arg(0)?.clone())],
                     _ => Vec::new(),
                 };
-                return self.dispatch_action_event(
-                    vm,
-                    &owner,
-                    None,
-                    operation,
-                    id,
-                    &extra,
-                    false,
-                    budget,
-                );
+                return self
+                    .dispatch_action_event(vm, &owner, None, operation, id, &extra, false, budget);
             }
             _ => {
                 return Err(unsupported(format!(

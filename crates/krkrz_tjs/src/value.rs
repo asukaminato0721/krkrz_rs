@@ -28,49 +28,80 @@ macro_rules! impl_arc_slice {
         impl $name {
             pub fn empty() -> Self {
                 static EMPTY: OnceLock<$name> = OnceLock::new();
-                EMPTY.get_or_init(|| Self(Arc::from([] as [$elem; 0]))).clone()
+                EMPTY
+                    .get_or_init(|| Self(Arc::from([] as [$elem; 0])))
+                    .clone()
             }
             pub fn $from_slice(items: &[$elem]) -> Self {
-                if items.is_empty() { Self::empty() } else { Self(Arc::from(items)) }
+                if items.is_empty() {
+                    Self::empty()
+                } else {
+                    Self(Arc::from(items))
+                }
             }
             pub fn $from_vec(items: Vec<$elem>) -> Self {
-                if items.is_empty() { Self::empty() } else { Self(Arc::from(items)) }
+                if items.is_empty() {
+                    Self::empty()
+                } else {
+                    Self(Arc::from(items))
+                }
             }
             #[inline]
-            pub fn as_slice(&self) -> &[$elem] { &self.0 }
+            pub fn as_slice(&self) -> &[$elem] {
+                &self.0
+            }
         }
         impl Default for $name {
-            fn default() -> Self { Self::empty() }
+            fn default() -> Self {
+                Self::empty()
+            }
         }
         impl Deref for $name {
             type Target = [$elem];
             #[inline]
-            fn deref(&self) -> &[$elem] { &self.0 }
+            fn deref(&self) -> &[$elem] {
+                &self.0
+            }
         }
         impl AsRef<[$elem]> for $name {
             #[inline]
-            fn as_ref(&self) -> &[$elem] { &self.0 }
+            fn as_ref(&self) -> &[$elem] {
+                &self.0
+            }
         }
         impl fmt::Debug for $name {
-            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.as_slice().fmt(f) }
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.as_slice().fmt(f)
+            }
         }
         impl PartialEq for $name {
             #[inline]
-            fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0 }
+            fn eq(&self, other: &Self) -> bool {
+                Arc::ptr_eq(&self.0, &other.0) || *self.0 == *other.0
+            }
         }
         impl From<Vec<$elem>> for $name {
-            fn from(items: Vec<$elem>) -> Self { Self::$from_vec(items) }
+            fn from(items: Vec<$elem>) -> Self {
+                Self::$from_vec(items)
+            }
         }
         impl From<&[$elem]> for $name {
-            fn from(items: &[$elem]) -> Self { Self::$from_slice(items) }
+            fn from(items: &[$elem]) -> Self {
+                Self::$from_slice(items)
+            }
         }
         impl Serialize for $name {
-            fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+            fn serialize<S: serde::Serializer>(
+                &self,
+                s: S,
+            ) -> std::result::Result<S::Ok, S::Error> {
                 self.as_slice().serialize(s)
             }
         }
         impl<'de> Deserialize<'de> for $name {
-            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                d: D,
+            ) -> std::result::Result<Self, D::Error> {
                 Ok(Self::$from_vec(Vec::<$elem>::deserialize(d)?))
             }
         }
@@ -463,7 +494,9 @@ impl Value {
                 let mut cur = std::io::Cursor::new(&mut buf[..]);
                 let _ = write!(cur, "{n}");
                 let len = cur.position() as usize;
-                Ok(TjsString(Arc::from_iter(buf[..len].iter().map(|&b| u16::from(b)))))
+                Ok(TjsString(Arc::from_iter(
+                    buf[..len].iter().map(|&b| u16::from(b)),
+                )))
             }
             _ => Ok(TjsString::from_str_value(&self.text())),
         }

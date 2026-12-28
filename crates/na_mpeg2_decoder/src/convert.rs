@@ -18,11 +18,7 @@ pub fn frame_to_rgba_bt601_limited(frame: &Frame, out_rgba: &mut [u8]) {
         if cx == 1 {
             let (y_pairs, y_tail) = y_row.as_chunks::<2>();
             let (out_pairs, out_tail) = out_row.as_chunks_mut::<8>();
-            for (((&[y0, y1], &u), &v), dst) in y_pairs
-                .iter()
-                .zip(u_row)
-                .zip(v_row)
-                .zip(out_pairs)
+            for (((&[y0, y1], &u), &v), dst) in y_pairs.iter().zip(u_row).zip(v_row).zip(out_pairs)
             {
                 let d = i32::from(u) - 128;
                 let e = i32::from(v) - 128;

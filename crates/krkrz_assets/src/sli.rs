@@ -65,10 +65,7 @@ impl LoopInfo {
                     .context("missing legacy SLI field")?
                     .1
                     .trim_start();
-                let digits = tail
-                    .bytes()
-                    .take_while(u8::is_ascii_digit)
-                    .count();
+                let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
                 tail[..digits].parse().context("invalid legacy SLI integer")
             };
             let to = field("LoopStart=")?;

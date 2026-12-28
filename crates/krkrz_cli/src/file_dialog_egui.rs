@@ -11,12 +11,9 @@ pub fn show(request: FileDialog) -> Result<Option<FileSelection>> {
         .with_title(&request.title)
         .with_inner_size([720.0, 520.0])
         .with_min_inner_size([440.0, 300.0]);
-    crate::input_dialog::run_egui_app(
-        "krkrz-file-dialog",
-        viewport,
-        true,
-        move |_| Box::new(FileApp::new(request, output)),
-    )?;
+    crate::input_dialog::run_egui_app("krkrz-file-dialog", viewport, true, move |_| {
+        Box::new(FileApp::new(request, output))
+    })?;
     Ok(result.take())
 }
 
